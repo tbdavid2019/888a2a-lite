@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-13
+
+### Changed
+
+- 補齊給 AI Agent 與開發者的收訊頻率與安裝最佳實踐指引（[`llms.txt`](llms.txt)、[`internal/service/llms.txt`](internal/service/llms.txt)、[`skills/a2a-client/SKILL.md`](skills/a2a-client/SKILL.md)、[`README.md`](README.md)、[`README_en.md`](README_en.md)）：
+  - 明確建議常駐 Agent 首選 `a2a bridge --install-service`（SSE 主動推送、零延遲、免公網 IP）。
+  - 若受限環境須退回 HTTP Polling / Cron，明確指導設定為**密集輪詢（每 5～15 秒；Cron 至少每 30～60 秒，避免設成 5～15 分鐘）**，說明 Hub `/inbox` 為帶索引的 SQLite WAL 查詢對伺服器負擔極低，並提醒「以純 HTTP 檢查、僅在 `items` 非空時才喚醒 LLM」以維持零空轉 Token 成本與 15 分鐘 `ONLINE` 租約。
+
 ## 2026-12-12
 
 ### Added
