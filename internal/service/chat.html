@@ -4452,6 +4452,13 @@
     return "'" + String(value).replace(/'/g, "'\\''") + "'";
   }
 
+  function setModalFeedback(elId, message, kind = "") {
+    const el = $(elId);
+    if (!el) return;
+    el.textContent = message || "";
+    el.className = kind ? `status-msg ${kind}` : "mono-sub";
+  }
+
   function b64urlToBytes(str) {
     const pad = "=".repeat((4 - (str.length % 4)) % 4);
     const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/") + pad);
@@ -4680,9 +4687,8 @@
   async function registerNewPasskey() {
     if (!session) return;
     const btn = $("btn-register-passkey");
-    const statusEl = $("passkey-modal-status");
     btn.disabled = true;
-    statusEl.textContent = "正在啟動裝置 Passkey 驗證...";
+    setModalFeedback("passkey-modal-status", "正在啟動裝置 Passkey 驗證...");
     try {
       const label = $("passkey-label-input").value.trim();
       const optData = await hubFetch("/hub/v1/passkeys/register/options", {
@@ -4695,13 +4701,13 @@
         cred = await navigator.credentials.create({ publicKey });
       } catch (err) {
         if (err && err.name === "InvalidStateError") {
-          statusEl.textContent = "此裝置／密碼管理器已經綁定過這個身分的 Passkey。";
+          setModalFeedback("passkey-modal-status", "此裝置／密碼管理器已經綁定過這個身分的 Passkey。", "error");
         } else if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) {
-          statusEl.textContent = "已取消綁定 Passkey。";
+          setModalFeedback("passkey-modal-status", "已取消綁定 Passkey。");
         } else if (err && err.name === "SecurityError") {
-          statusEl.textContent = "SecurityError：請確認目前網址為 HTTPS 或 localhost。";
+          setModalFeedback("passkey-modal-status", "SecurityError：請確認目前網址為 HTTPS 或 localhost。", "error");
         } else {
-          statusEl.textContent = (err && err.message) || "建立 Passkey 失敗";
+          setModalFeedback("passkey-modal-status", (err && err.message) || "建立 Passkey 失敗", "error");
         }
         return;
       }
@@ -4734,14 +4740,14 @@
           throw new Error((errData.error && errData.error.message) || `HTTP ${res.status}`);
         }
         $("passkey-label-input").value = "";
-        statusEl.textContent = "Passkey 綁定成功！日後不需 Circle Key 即可一鍵登入。";
+        setModalFeedback("passkey-modal-status", "✓ Passkey 綁定成功！已列入下方清單，日後不需 Circle Key 即可一鍵登入。", "ok");
         await refreshPasskeysList();
       } catch (serverErr) {
         await signalOrphaned();
         throw serverErr;
       }
     } catch (err) {
-      statusEl.textContent = err.message || "Passkey 綁定失敗";
+      setModalFeedback("passkey-modal-status", err.message || "Passkey 綁定失敗", "error");
     } finally {
       btn.disabled = false;
     }

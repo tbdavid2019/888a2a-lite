@@ -341,12 +341,16 @@ func TestPasskeyRegisterLoginAndDelete(t *testing.T) {
 		"challengeId": optResp.ChallengeID,
 		"label":       "MacBook Touch ID",
 		"credential": map[string]any{
-			"id":   credIDB64,
-			"type": "public-key",
+			"id":                      credIDB64,
+			"rawId":                   credIDB64,
+			"type":                    "public-key",
+			"authenticatorAttachment": "platform",
+			"clientExtensionResults":  map[string]any{"credProps": map[string]any{"rk": true}},
 			"response": map[string]any{
-				"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientDataReg),
-				"attestationObject": base64.RawURLEncoding.EncodeToString(att.Bytes()),
-				"transports":        []string{"internal"},
+				"clientDataJSON":     base64.RawURLEncoding.EncodeToString(clientDataReg),
+				"attestationObject":  base64.RawURLEncoding.EncodeToString(att.Bytes()),
+				"transports":         []string{"internal"},
+				"publicKeyAlgorithm": -7,
 			},
 		},
 	})
@@ -385,8 +389,11 @@ func TestPasskeyRegisterLoginAndDelete(t *testing.T) {
 	loginVer := doJSONReq(t, handler, http.MethodPost, "/hub/v1/passkeys/login/verify", nil, map[string]any{
 		"challengeId": loginOptResp.ChallengeID,
 		"credential": map[string]any{
-			"id":   credIDB64,
-			"type": "public-key",
+			"id":                      credIDB64,
+			"rawId":                   credIDB64,
+			"type":                    "public-key",
+			"authenticatorAttachment": "platform",
+			"clientExtensionResults":  map[string]any{},
 			"response": map[string]any{
 				"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientDataLogin),
 				"authenticatorData": base64.RawURLEncoding.EncodeToString(loginAuthData),

@@ -3,8 +3,10 @@ package service
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -318,13 +320,30 @@ func (server *HTTPServer) passkeyRegisterOptions(w http.ResponseWriter, r *http.
 	})
 }
 
+func decodeWebAuthnJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, target any) bool {
+	// Browser PublicKeyCredential.toJSON() includes optional extension and attachment
+	// fields that vary across browsers and WebAuthn revisions.
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(target); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "request body is invalid")
+		return false
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "request body must contain one JSON value")
+		return false
+	}
+	return true
+}
+
 func (server *HTTPServer) passkeyRegisterVerify(w http.ResponseWriter, r *http.Request) {
 	agentID, token, ok := server.agentCredentials(w, r, "")
 	if !ok {
 		return
 	}
 	var req passkeyRegisterVerifyRequest
-	if !decodeJSON(w, r, server.maxBodyBytes, &req) {
+	if !decodeWebAuthnJSON(w, r, server.maxBodyBytes, &req) {
 		return
 	}
 	record, err := server.service.FinishPasskeyRegistration(r.Context(), agentID, token, req.ChallengeID, req.Label, req.Credential)
@@ -358,7 +377,7 @@ func (server *HTTPServer) passkeyLoginVerify(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var req passkeyLoginVerifyRequest
-	if !decodeJSON(w, r, server.maxBodyBytes, &req) {
+	if !decodeWebAuthnJSON(w, r, server.maxBodyBytes, &req) {
 		return
 	}
 	identity, displayName, err := server.service.FinishPasskeyLogin(r.Context(), req.ChallengeID, req.Credential)

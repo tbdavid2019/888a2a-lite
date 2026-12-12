@@ -125,10 +125,12 @@ func (store *ChallengeStore) Consume(id, purpose string, now time.Time) (Challen
 }
 
 type RegistrationCredential struct {
-	ID       string                   `json:"id"`
-	RawID    string                   `json:"rawId"`
-	Type     string                   `json:"type"`
-	Response RegistrationResponseJSON `json:"response"`
+	ID                      string                   `json:"id"`
+	RawID                   string                   `json:"rawId"`
+	Type                    string                   `json:"type"`
+	AuthenticatorAttachment string                   `json:"authenticatorAttachment,omitempty"`
+	ClientExtensionResults  map[string]any           `json:"clientExtensionResults,omitempty"`
+	Response                RegistrationResponseJSON `json:"response"`
 }
 
 type RegistrationResponseJSON struct {
@@ -152,10 +154,12 @@ type VerifiedRegistration struct {
 }
 
 type AssertionCredential struct {
-	ID       string                `json:"id"`
-	RawID    string                `json:"rawId"`
-	Type     string                `json:"type"`
-	Response AssertionResponseJSON `json:"response"`
+	ID                      string                `json:"id"`
+	RawID                   string                `json:"rawId"`
+	Type                    string                `json:"type"`
+	AuthenticatorAttachment string                `json:"authenticatorAttachment,omitempty"`
+	ClientExtensionResults  map[string]any        `json:"clientExtensionResults,omitempty"`
+	Response                AssertionResponseJSON `json:"response"`
 }
 
 type AssertionResponseJSON struct {
