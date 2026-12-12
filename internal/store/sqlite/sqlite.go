@@ -100,8 +100,6 @@ func (database *DB) migrate(ctx context.Context) error {
 		{table: "agent_group", name: "has_charter", ddl: "INTEGER NOT NULL DEFAULT 0"},
 		{table: "agent_group", name: "charter_content_hash", ddl: "TEXT NOT NULL DEFAULT ''"},
 		{table: "agent_group", name: "charter_updated_at", ddl: "TEXT"},
-		{table: "agent", name: "can_invite", ddl: "INTEGER NOT NULL DEFAULT 1"},
-		{table: "agent", name: "invited_by", ddl: "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(ctx, database.db, column.table, column.name, column.ddl); err != nil {
 			return err
@@ -156,6 +154,8 @@ func (database *DB) migrate(ctx context.Context) error {
 		{table: "inbox_item", name: "reply_policy", ddl: "TEXT NOT NULL DEFAULT ''"},
 		{table: "inbox_item", name: "mentions_json", ddl: "TEXT NOT NULL DEFAULT '[]'"},
 		{table: "inbox_item", name: "parts_json", ddl: "TEXT NOT NULL DEFAULT '[]'"},
+		{table: "agent", name: "can_invite", ddl: "INTEGER NOT NULL DEFAULT 1"},
+		{table: "agent", name: "invited_by", ddl: "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(ctx, database.db, column.table, column.name, column.ddl); err != nil {
 			return err
