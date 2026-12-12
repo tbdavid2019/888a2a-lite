@@ -189,7 +189,8 @@ type PasskeyStore interface {
 	FindPasskey(context.Context, string, string) (hub.AgentPasskey, error)
 	ListPasskeysByAgent(context.Context, string, string) ([]hub.AgentPasskey, error)
 	UpdatePasskeyUsage(context.Context, string, string, uint32, bool, time.Time) error
-	DeletePasskey(context.Context, string, string, string) error
+	CompletePasskeyLogin(context.Context, string, string, string, uint32, bool, string, time.Time, time.Time) error
+	DeletePasskey(context.Context, string, string, string, time.Time) error
 	CreateSessionToken(context.Context, string, string, string, string, time.Time, time.Time) error
 	RevokeSessionTokensByPasskey(context.Context, string, string, time.Time) error
 }

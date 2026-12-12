@@ -2306,6 +2306,10 @@
   }
 
   async function connectWithSession(newSession) {
+    if (typeof passkeyAutofillController !== "undefined" && passkeyAutofillController) {
+      passkeyAutofillController.abort();
+      passkeyAutofillController = new AbortController();
+    }
     sessionEpoch += 1;
     const myEpoch = sessionEpoch;
     stopLoops();
@@ -4435,6 +4439,19 @@
   let passkeySupported = false;
   let passkeyAutofillController = new AbortController();
 
+  function escapeHtml(value) {
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function shellQuote(value) {
+    return "'" + String(value).replace(/'/g, "'\\''") + "'";
+  }
+
   function b64urlToBytes(str) {
     const pad = "=".repeat((4 - (str.length % 4)) % 4);
     const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/") + pad);
@@ -4566,7 +4583,7 @@
         signal: passkeyAutofillController.signal,
         mediation: "conditional",
       });
-      if (!cred) return;
+      if (!cred || session) return;
       await completePasskeyLoginVerify(optData.challengeId, publicKey, serializeCredentialCompat(cred));
     } catch (err) {
       if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) return;
@@ -4637,7 +4654,16 @@
           try {
             await hubFetch(`/hub/v1/passkeys/${encodeURIComponent(pk.credentialId)}`, { method: "DELETE" }, session);
             $("passkey-modal-status").textContent = "已移除 Passkey。";
-            await refreshPasskeysList();
+            try {
+              await refreshPasskeysList();
+            } catch (refreshErr) {
+              if (refreshErr && refreshErr.status === 401) {
+                $("passkey-modal").close();
+                resetDisconnectedUI("已移除目前裝置使用的 Passkey，請重新登入。", "ok");
+                return;
+              }
+              throw refreshErr;
+            }
           } catch (err) {
             $("passkey-modal-status").textContent = err.message || "移除失敗";
           }
@@ -4681,6 +4707,17 @@
       }
       if (!cred) return;
       const encoded = serializeCredentialCompat(cred);
+      let signaledUnknown = false;
+      const signalOrphaned = async () => {
+        if (signaledUnknown) return;
+        signaledUnknown = true;
+        if (window.PublicKeyCredential && typeof PublicKeyCredential.signalUnknownCredential === "function") {
+          await PublicKeyCredential.signalUnknownCredential({
+            rpId: publicKey.rp.id,
+            credentialId: encoded.id,
+          }).catch(() => {});
+        }
+      };
       try {
         const res = await fetch("/hub/v1/passkeys/register/verify", {
           method: "POST",
@@ -4692,12 +4729,7 @@
           body: JSON.stringify({ challengeId: optData.challengeId, label, credential: encoded }),
         });
         if (!res.ok) {
-          if (window.PublicKeyCredential && typeof PublicKeyCredential.signalUnknownCredential === "function") {
-            await PublicKeyCredential.signalUnknownCredential({
-              rpId: publicKey.rp.id,
-              credentialId: encoded.id,
-            }).catch(() => {});
-          }
+          await signalOrphaned();
           const errData = await res.json().catch(() => ({}));
           throw new Error((errData.error && errData.error.message) || `HTTP ${res.status}`);
         }
@@ -4705,12 +4737,7 @@
         statusEl.textContent = "Passkey 綁定成功！日後不需 Circle Key 即可一鍵登入。";
         await refreshPasskeysList();
       } catch (serverErr) {
-        if (window.PublicKeyCredential && typeof PublicKeyCredential.signalUnknownCredential === "function") {
-          await PublicKeyCredential.signalUnknownCredential({
-            rpId: publicKey.rp.id,
-            credentialId: encoded.id,
-          }).catch(() => {});
-        }
+        await signalOrphaned();
         throw serverErr;
       }
     } catch (err) {
@@ -4781,7 +4808,7 @@
       }, session);
       const token = data.inviteToken || "";
       const origin = window.location.origin;
-      const nameArg = label ? ` --name "${label.replace(/"/g, '\\"')}"` : "";
+      const nameArg = label ? ` --name ${shellQuote(label)}` : "";
       $("invite-agent-cmd").value = `請閱讀 ${origin}/llms.txt 並執行：\na2a bridge${nameArg} --invite ${token}`;
       $("invite-web-url").value = `${origin}/#invite=${token}`;
       $("invite-raw-token").value = token;

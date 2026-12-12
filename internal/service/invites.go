@@ -185,6 +185,9 @@ func (service *Service) AdminCreateCircleInvite(ctx context.Context, operatorTok
 	if circleID == "" {
 		return CircleInviteCreateResult{}, fmt.Errorf("%w: circleId is required", ErrValidation)
 	}
+	if service.circleResolver.Mode() == circle.ModeMulti && circleID == circle.PublicID {
+		return CircleInviteCreateResult{}, fmt.Errorf("%w: public circle does not require invite tokens", ErrValidation)
+	}
 	circleRecord, err := service.store.Circles().FindCircle(ctx, circleID)
 	if err != nil {
 		return CircleInviteCreateResult{}, err
@@ -208,13 +211,6 @@ func (service *Service) createCircleInviteForCircle(ctx context.Context, hubID, 
 		}
 	}
 	now := service.now().UTC()
-	activeCount, err := service.store.CircleInvites().CountActiveCircleInvites(ctx, hubID, circleID, now)
-	if err != nil {
-		return CircleInviteCreateResult{}, err
-	}
-	if activeCount >= hub.MaxActiveInvitesPerCircle {
-		return CircleInviteCreateResult{}, store.ErrLimitReached
-	}
 	inviteID, err := hub.GenerateInviteID()
 	if err != nil {
 		return CircleInviteCreateResult{}, err
@@ -236,7 +232,17 @@ func (service *Service) createCircleInviteForCircle(ctx context.Context, hubID, 
 		ExpiresAt: now.Add(ttl),
 		CreatedAt: now,
 	}
-	if err := service.store.CircleInvites().CreateCircleInvite(ctx, invite); err != nil {
+	err = service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		activeCount, countErr := tx.CircleInvites().CountActiveCircleInvites(ctx, hubID, circleID, now)
+		if countErr != nil {
+			return countErr
+		}
+		if activeCount >= hub.MaxActiveInvitesPerCircle {
+			return store.ErrLimitReached
+		}
+		return tx.CircleInvites().CreateCircleInvite(ctx, invite)
+	})
+	if err != nil {
 		return CircleInviteCreateResult{}, err
 	}
 	service.audit(ctx, hub.Event{
@@ -323,11 +329,8 @@ func inviteTokenFromRequest(r *http.Request) string {
 	if candidate := strings.TrimSpace(r.Header.Get("X-Invite-Token")); candidate != "" {
 		return candidate
 	}
-	if candidate := strings.TrimSpace(r.URL.Query().Get("invite")); candidate != "" {
+	if candidate := strings.TrimSpace(r.Header.Get("X-Hub-Key")); hub.IsInviteToken(candidate) {
 		return candidate
-	}
-	if shared := sharedKeyFromRequest(r); hub.IsInviteToken(shared) {
-		return shared
 	}
 	return ""
 }

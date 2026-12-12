@@ -2033,7 +2033,8 @@
         const data = await res.json();
         if (!res.ok) throw new Error((data.error && data.error.message) || `HTTP ${res.status}`);
         const tok = data.inviteToken || "";
-        const nameArg = label.trim() ? ` --name "${label.trim().replace(/"/g, '\\"')}"` : "";
+        const trimmedLabel = label.trim();
+        const nameArg = trimmedLabel ? ` --name '${trimmedLabel.replace(/'/g, "'\\''")}'` : "";
         out.classList.remove("hidden");
         out.textContent = `Circle: ${circleId} (一次性、15 分鐘有效)\nAI Agent 指令:\na2a bridge${nameArg} --invite ${tok}\n人類網頁連結:\n${window.location.origin}/#invite=${tok}`;
       } catch (err) {

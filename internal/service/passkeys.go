@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/tbdavid2019/888a2a-lite/internal/circle"
 	"github.com/tbdavid2019/888a2a-lite/internal/hub"
 	"github.com/tbdavid2019/888a2a-lite/internal/store"
 	"github.com/tbdavid2019/888a2a-lite/internal/webauthn"
@@ -160,6 +161,13 @@ func (service *Service) FinishPasskeyRegistration(ctx context.Context, agentID, 
 		Label:         label,
 		CreatedAt:     now,
 	}
+	existing, err := service.store.Passkeys().ListPasskeysByAgent(ctx, agent.HubID, agent.AgentID)
+	if err != nil {
+		return hub.AgentPasskey{}, err
+	}
+	if len(existing) >= hub.MaxPasskeysPerAgent {
+		return hub.AgentPasskey{}, store.ErrLimitReached
+	}
 	if err := service.store.Passkeys().CreatePasskey(ctx, record); err != nil {
 		return hub.AgentPasskey{}, err
 	}
@@ -219,7 +227,14 @@ func (service *Service) FinishPasskeyLogin(ctx context.Context, challengeID stri
 		return hub.AgentIdentity{}, "", ErrUnauthenticated
 	}
 	circleRecord, circleErr := service.store.Circles().FindCircle(ctx, agent.CircleID)
-	if circleErr == nil && circleRecord.State == hub.CircleStateDisabled {
+	if circleErr != nil {
+		if !errors.Is(circleErr, store.ErrNotFound) {
+			return hub.AgentIdentity{}, "", ErrUnauthenticated
+		}
+		if service.circleResolver.Mode() == circle.ModeMulti && agent.CircleID != circle.PublicID {
+			return hub.AgentIdentity{}, "", ErrCircleDisabled
+		}
+	} else if circleRecord.State == hub.CircleStateDisabled {
 		return hub.AgentIdentity{}, "", ErrCircleDisabled
 	}
 
@@ -234,10 +249,12 @@ func (service *Service) FinishPasskeyLogin(ctx context.Context, challengeID stri
 		return hub.AgentIdentity{}, "", err
 	}
 	newExpiresAt := now.Add(policy.RegistrationTTL)
-	if err := service.store.Passkeys().CreateSessionToken(ctx, agent.HubID, agent.AgentID, stored.CredentialID, hub.HashToken(newToken), now, newExpiresAt); err != nil {
+	if err := service.store.Passkeys().CompletePasskeyLogin(ctx, agent.HubID, agent.AgentID, stored.CredentialID, verified.SignCount, verified.BackedUp, hub.HashToken(newToken), now, newExpiresAt); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return hub.AgentIdentity{}, "", ErrUnauthenticated
+		}
 		return hub.AgentIdentity{}, "", err
 	}
-	_ = service.store.Passkeys().UpdatePasskeyUsage(ctx, stored.HubID, stored.CredentialID, verified.SignCount, verified.BackedUp, now)
 	service.audit(ctx, hub.Event{
 		Type:         hub.EventPasskeyAuthenticated,
 		CircleID:     agent.CircleID,
@@ -267,10 +284,9 @@ func (service *Service) DeletePasskey(ctx context.Context, agentID, token, crede
 		return err
 	}
 	credentialID = strings.TrimSpace(credentialID)
-	if err := service.store.Passkeys().DeletePasskey(ctx, agent.HubID, agent.AgentID, credentialID); err != nil {
+	if err := service.store.Passkeys().DeletePasskey(ctx, agent.HubID, agent.AgentID, credentialID, service.now().UTC()); err != nil {
 		return err
 	}
-	_ = service.store.Passkeys().RevokeSessionTokensByPasskey(ctx, agent.HubID, credentialID, service.now().UTC())
 	service.audit(ctx, hub.Event{
 		Type:         hub.EventPasskeyDeleted,
 		CircleID:     agent.CircleID,

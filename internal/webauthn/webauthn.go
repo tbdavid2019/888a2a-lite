@@ -260,7 +260,7 @@ func VerifyAssertion(cred AssertionCredential, expected ChallengeRecord, spkiB64
 	if err := verifyAuthDataFlags(parsed, expected); err != nil {
 		return VerifiedAssertion{}, err
 	}
-	if storedSignCount > 0 && parsed.signCount > 0 && parsed.signCount <= storedSignCount {
+	if (storedSignCount > 0 || parsed.signCount > 0) && parsed.signCount <= storedSignCount {
 		return VerifiedAssertion{}, fmt.Errorf("%w: authenticator sign count did not advance", ErrVerification)
 	}
 	sigBytes, err := decodeBase64URL(cred.Response.Signature)
@@ -464,7 +464,7 @@ func parseCOSEPublicKey(raw []byte) (any, int, error) {
 		}
 		n := new(big.Int).SetBytes(nBytes)
 		e := int(new(big.Int).SetBytes(eBytes).Int64())
-		if e < 3 || n.BitLen() < 2048 {
+		if e < 3 || e%2 == 0 || e > (1<<31-1) || n.BitLen() < 2048 {
 			return nil, 0, errors.New("invalid RSA key size or exponent")
 		}
 		return &rsa.PublicKey{N: n, E: e}, AlgRS256, nil

@@ -4130,8 +4130,8 @@ def run_mcp_server(hub_client, agent_name, out_stream=None, skill_cache=None, re
                     )
                     inv_tok = res.get("inviteToken", "")
                     lbl = str(args.get("label") or "").strip()
-                    name_flag = f' --name "{lbl}"' if lbl else ""
-                    res["agentCommand"] = f"a2a bridge{name_flag} --invite {inv_tok}"
+                    name_flag = f" --name {shlex.quote(lbl)}" if lbl else ""
+                    res["agentCommand"] = f"a2a bridge{name_flag} --invite {shlex.quote(inv_tok)}"
                     res["webInviteUrl"] = f"{hub_client.hub_url}/#invite={inv_tok}"
                     resp["result"] = {
                         "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
@@ -6403,7 +6403,7 @@ def filter_service_args(args, strip_secrets=False):
             if a in secret_value_flags:
                 i += 2
                 continue
-            if any(a.startswith(flag + "=") for flag in secret_value_flags):
+            if any(a.startswith(flag + "=") for flag in secret_value_flags) or (a.startswith("-k") and len(a) > 2):
                 i += 1
                 continue
         clean.append(a)
@@ -6701,8 +6701,9 @@ def run_invite_cli(argv):
         res = hub_client.create_circle_invite(label=iargs.name, ttl_seconds=iargs.ttl)
         inv_tok = res.get("inviteToken", "")
         inv = res.get("invite", {})
-        name_flag = f' --name "{iargs.name}"' if iargs.name.strip() else ""
-        agent_cmd = f"a2a bridge{name_flag} --invite {inv_tok}"
+        lbl = iargs.name.strip()
+        name_flag = f" --name {shlex.quote(lbl)}" if lbl else ""
+        agent_cmd = f"a2a bridge{name_flag} --invite {shlex.quote(inv_tok)}"
         web_url = f"{hub_client.hub_url}/#invite={inv_tok}"
         if iargs.json:
             res["agentCommand"] = agent_cmd

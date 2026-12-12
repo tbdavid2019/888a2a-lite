@@ -26,7 +26,10 @@
 - 修復 `a2a_bridge.py`（`examples/worker/a2a_bridge.py` 與 `internal/service/a2a_bridge.py`）多項共享金鑰安全細節：
   - 啟動 Banner 與日誌不再印出明文 `Key:` / `Private Key:`。
   - 註冊取得 `circleId` 後，SSE 長連線重連時不再將 `X-Hub-Key` 帶入請求標頭。
-  - `--install-service` 改為先完成註冊並以 `0600` 權限儲存單一 Agent 憑證檔，再將 `--invite` / `--key` / `--private` / `--token` 從 launchd `.plist` 與 systemd `.service` 參數中濾除，僅以 `--credentials` 啟動常駐服務。
+  - `--install-service` 改為先完成註冊並以 `0600` 權限儲存單一 Agent 憑證檔，再將 `--invite` / `--key` / `-k<secret>` / `--private` / `--token` 從 launchd `.plist` 與 systemd `.service` 參數中濾除，僅以 `--credentials` 啟動常駐服務。
+- 依據 **Codex CLI + OpenCode CLI** 雙重獨立 Code Review 補強安全性與邊界處理：
+  - **Passkey 交易原子性與防重放**：`CompletePasskeyLogin` 與 `DeletePasskey` 全面收斂至單一 SQLite 交易（原子驗證憑證存在、`sign_count` 單調遞增、展延過期 `agent.expires_at` 並簽發裝置 Session Token；移除 Passkey 同步撤銷對應裝置 Session）；補強 `storedSignCount > 0` 回報 `0` 之複製偵測、`FindCircle` 失敗 fail-closed 與 RSA 公鑰指數校驗。
+  - **邀請碼與前端安全修復**：移除 `?invite=` URL Query 接收僅保留 Header 傳遞、管理員建立邀請碼比照阻擋 `public` Circle、邀請上限檢查改為交易原子執行；補齊 `chat.html` 遺漏之 `escapeHtml`、POSIX 單引號／`shlex.quote` 轉義 `--name` 防止 Shell 展開、消除重複 `signalUnknownCredential` 呼叫、於連線建立時中止背景 Conditional UI，並同步更新 `README.md`、`README_en.md` 與 `skills/a2a-client/SKILL.md`。
 
 ## 2026-11-18
 

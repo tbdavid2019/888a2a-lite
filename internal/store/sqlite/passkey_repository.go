@@ -116,17 +116,55 @@ WHERE hub_id = ? AND credential_id = ?`,
 	return nil
 }
 
-func (repository *Repository) DeletePasskey(ctx context.Context, hubID, agentID, credentialID string) error {
-	res, err := repository.executor().ExecContext(ctx, `
+func (repository *Repository) CompletePasskeyLogin(ctx context.Context, hubID, agentID, credentialID string, signCount uint32, backedUp bool, tokenHash string, now, expiresAt time.Time) error {
+	return repository.withTransaction(ctx, func(tx *Repository) error {
+		// Atomically ensure passkey still exists and sign_count advances if nonzero.
+		res, err := tx.executor().ExecContext(ctx, `
+UPDATE agent_passkey
+SET sign_count = ?, backed_up = ?, last_used_at = ?
+WHERE hub_id = ? AND agent_id = ? AND credential_id = ?
+  AND ((sign_count = 0 AND ? = 0) OR ? > sign_count)`,
+			signCount, boolInt(backedUp), formatTime(now), hubID, agentID, credentialID, signCount, signCount)
+		if err != nil {
+			return err
+		}
+		if affected, _ := res.RowsAffected(); affected != 1 {
+			return ErrNotFound
+		}
+		// Renew agent expiry if needed so passkey login never returns a token for an expired agent.
+		agentRes, err := tx.executor().ExecContext(ctx, `
+UPDATE agent
+SET expires_at = CASE WHEN expires_at < ? THEN ? ELSE expires_at END,
+    last_seen_at = ?,
+    state = 'ONLINE'
+WHERE hub_id = ? AND agent_id = ? AND revoked_at IS NULL`,
+			formatTime(expiresAt), formatTime(expiresAt), formatTime(now), hubID, agentID)
+		if err != nil {
+			return err
+		}
+		if affected, _ := agentRes.RowsAffected(); affected != 1 {
+			return ErrNotFound
+		}
+		if err := tx.CreateSessionToken(ctx, hubID, agentID, credentialID, tokenHash, now, expiresAt); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+func (repository *Repository) DeletePasskey(ctx context.Context, hubID, agentID, credentialID string, revokedAt time.Time) error {
+	return repository.withTransaction(ctx, func(tx *Repository) error {
+		res, err := tx.executor().ExecContext(ctx, `
 DELETE FROM agent_passkey
 WHERE hub_id = ? AND agent_id = ? AND credential_id = ?`, hubID, agentID, credentialID)
-	if err != nil {
-		return err
-	}
-	if affected, _ := res.RowsAffected(); affected != 1 {
-		return ErrNotFound
-	}
-	return nil
+		if err != nil {
+			return err
+		}
+		if affected, _ := res.RowsAffected(); affected != 1 {
+			return ErrNotFound
+		}
+		return tx.RevokeSessionTokensByPasskey(ctx, hubID, credentialID, revokedAt)
+	})
 }
 
 func migrateAgentSessionTokens(ctx context.Context, database *sql.DB) error {
