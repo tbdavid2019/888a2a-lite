@@ -27,6 +27,7 @@ type AgentStore interface {
 	CountAgentsInCircle(context.Context, string) (int, error)
 	AuthenticateAgent(context.Context, string, string) (hub.RegisteredAgent, error)
 	AuthenticateAgentByToken(context.Context, string) (hub.RegisteredAgent, error)
+	RotateAgentToken(context.Context, string, string, time.Time, time.Time) (hub.RegisteredAgent, error)
 	HeartbeatAgent(context.Context, string, time.Time, time.Time) (hub.RegisteredAgent, error)
 	DisconnectAgent(context.Context, string, time.Time) error
 	RevokeAgent(context.Context, string, string, time.Time) error
@@ -170,6 +171,27 @@ type TxStore interface {
 	Workflows() WorkflowStore
 	CircleSkills() CircleSkillStore
 	CircleResources() CircleResourceStore
+	CircleInvites() CircleInviteStore
+	Passkeys() PasskeyStore
+}
+
+type CircleInviteStore interface {
+	CreateCircleInvite(context.Context, hub.CircleInvite) error
+	FindCircleInviteByTokenHash(context.Context, string) (hub.CircleInvite, error)
+	ListCircleInvites(context.Context, string, string) ([]hub.CircleInvite, error)
+	CountActiveCircleInvites(context.Context, string, string, time.Time) (int, error)
+	ConsumeCircleInvite(context.Context, string, string, string, time.Time) (hub.CircleInvite, error)
+	RevokeCircleInvite(context.Context, string, string, string, time.Time) error
+}
+
+type PasskeyStore interface {
+	CreatePasskey(context.Context, hub.AgentPasskey) error
+	FindPasskey(context.Context, string, string) (hub.AgentPasskey, error)
+	ListPasskeysByAgent(context.Context, string, string) ([]hub.AgentPasskey, error)
+	UpdatePasskeyUsage(context.Context, string, string, uint32, bool, time.Time) error
+	DeletePasskey(context.Context, string, string, string) error
+	CreateSessionToken(context.Context, string, string, string, string, time.Time, time.Time) error
+	RevokeSessionTokensByPasskey(context.Context, string, string, time.Time) error
 }
 
 type CircleSkillStore interface {

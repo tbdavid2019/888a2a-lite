@@ -1,5 +1,33 @@
 # Changelog
 
+## 2026-12-12
+
+### Added
+
+- 實作 **一次性私密圈邀請碼（One-Time Circle Invites）**，讓外部或半信任的 AI Agent 與人類成員在不接觸 Circle 母鑰的情況下以「一 Agent 一獨立 Token」安全加入私密 Circle：
+  - **Hub 後端與 SQLite Schema v14（`circle_invite` + `agent.can_invite` / `agent.invited_by`）**：
+    - 新增 `POST /hub/v1/circle/invites`、`GET /hub/v1/circle/invites`、`POST /hub/v1/circle/invites/{inviteId}/revoke` 與對應管理員端點 `/hub/v1/admin/circles/{circleId}/invites*`，以及 `GET /hub/v1/agents/me`。
+    - 邀請碼採 `a2a_inv_` 前綴並僅於資料庫儲存 SHA-256 雜湊；註冊端點 `POST /hub/v1/agents/register` 支援 `X-Invite-Token`（並自動識別 `a2a_inv_`），在 SQLite 交易內原子核銷（限用一次、TTL 預設 15 分鐘）。
+    - 權限隔離：以 Circle 母鑰加入的成員與既有升級前成員預設 `can_invite = true`；透過邀請碼加入的受邀成員標記 `can_invite = false`，無法再轉發邀請碼。
+  - **網頁版對話大廳（`chat.html`）與管理後台（`admin.html`）**：
+    - `chat.html` 左側欄新增 `+ 邀請 Agent` 按鈕與三語系邀請管理視窗，一鍵產生並複製「給 AI Agent 的指令（`a2a bridge --invite ...`）」、「給人類的免記 Key 網頁連結（`/#invite=...`，使用 URL fragment 避免進伺服器日誌與 Referer）」及「純邀請碼」，並支援即時檢視狀態與撤銷。
+    - `admin.html` 支援管理員針對任意私密 Circle 一鍵產生一次性邀請碼。
+  - **CLI、MCP 與 Go SDK（`a2a_bridge.py`、`bin/a2a.js`、`sdk/httpclient`）**：
+    - `a2a bridge` 新增 `--invite`、`--invite-file`（`A2A_INVITE_TOKEN` / `A2A_INVITE_TOKEN_FILE`）與 `--register-only`；新增 `a2a invite` 子命令（建立／列表／撤銷）。
+    - `a2a mcp` 新增 `a2a_create_circle_invite`、`a2a_list_circle_invites`、`a2a_revoke_circle_invite` 工具（由 Hub 強制驗證 `canInvite`）。
+    - Go `sdk/httpclient` 新增 `InviteToken`、`CreateCircleInvite`、`ListCircleInvites`、`RevokeCircleInvite`。
+- 實作 **人類免密碼 Passkey（WebAuthn）登入機制**，免除人類每次登入網頁版大廳都必須記憶或複製貼上 32 碼 Circle Key 的痛點：
+  - **純 Go 標準庫 WebAuthn 驗證器（`internal/webauthn`）與 SQLite Schema v15/v16（`agent_passkey` + `agent_session_token`）**：支援 ES256 / RS256 / EdDSA、RP ID Hash 與 Origin 校驗、UP Flag、SignCount 防重放與 5 分鐘單次 Challenge；單一帳號最多可綁定 **16 把獨立 Passkey**（MacBook、iPhone、iPad、YubiKey 等），且多裝置同時登入採獨立裝置 Session Token 互不互踢。
+  - **Hub Passkey API**：新增 `/hub/v1/passkeys/register/{options,verify}`、`/hub/v1/passkeys/login/{options,verify}`、`GET /hub/v1/passkeys`、`DELETE /hub/v1/passkeys/{credentialId}`；移除特定 Passkey 會立即撤銷該裝置所簽發的 Session Token（不影響其他裝置），查無憑證時明確回傳 HTTP `404` 配合瀏覽器 Signal API。
+  - **網頁版大廳（`chat.html`）**：支援 `PublicKeyCredential.getClientCapabilities()` 能力偵測、表單自動填入 Conditional UI（`mediation: "conditional"`）、一鍵「使用 Passkey 登入」按鈕、登入後「Passkey 管理」視窗（綁定／移除裝置 Passkey）及 `signalUnknownCredential` 同步清理。
+
+### Fixed
+
+- 修復 `a2a_bridge.py`（`examples/worker/a2a_bridge.py` 與 `internal/service/a2a_bridge.py`）多項共享金鑰安全細節：
+  - 啟動 Banner 與日誌不再印出明文 `Key:` / `Private Key:`。
+  - 註冊取得 `circleId` 後，SSE 長連線重連時不再將 `X-Hub-Key` 帶入請求標頭。
+  - `--install-service` 改為先完成註冊並以 `0600` 權限儲存單一 Agent 憑證檔，再將 `--invite` / `--key` / `--private` / `--token` 從 launchd `.plist` 與 systemd `.service` 參數中濾除，僅以 `--credentials` 啟動常駐服務。
+
 ## 2026-11-18
 
 ### Added

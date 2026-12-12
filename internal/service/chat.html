@@ -897,6 +897,7 @@
           <div id="self-id" class="mono-sub" data-i18n="selfIdPrompt">請填寫暱稱與 Circle Key 連線</div>
           <div id="self-actions" class="field-row hidden" style="margin-top:8px">
             <button id="btn-copy-creds" class="secondary" type="button" style="flex:1;padding:5px 8px;font-size:12px" data-i18n="copyCreds">複製憑證</button>
+            <button id="btn-manage-passkeys" class="secondary hidden" type="button" style="padding:5px 8px;font-size:12px" data-i18n="passkeyBtn">Passkey</button>
             <button id="btn-refresh-roster" class="secondary" type="button" style="padding:5px 8px;font-size:12px" data-i18n="refresh">重整</button>
           </div>
         </div>
@@ -916,6 +917,7 @@
 
         <div class="group-header">
           <span><span data-i18n="peersHeader">線上與同圈 Agent</span> (<span id="peer-count">0</span>)</span>
+          <button id="btn-circle-invites" class="ghost hidden" type="button" style="padding:2px 6px;font-size:12px" data-i18n="inviteAgentBtn">+ 邀請 Agent</button>
         </div>
         <div id="peers-list"></div>
 
@@ -966,12 +968,12 @@
           <div id="panel-register" class="form-grid">
             <div class="field">
               <label for="reg-name" data-i18n="displayNameLabel">顯示名稱（暱稱）</label>
-              <input id="reg-name" type="text" maxlength="64" placeholder="例如：David / 主控台" data-i18n-placeholder="displayNamePlaceholder" value="WebUser">
+              <input id="reg-name" type="text" maxlength="64" autocomplete="username webauthn" placeholder="例如：David / 主控台" data-i18n-placeholder="displayNamePlaceholder" value="WebUser">
             </div>
             <div class="field">
-              <label for="reg-key" data-i18n="circleKeyLabel">私密 Circle Key（選填；留空進入 Public Circle）</label>
+              <label for="reg-key" data-i18n="circleKeyLabel">私密 Circle Key 或一次性邀請碼（選填；留空進入 Public Circle）</label>
               <div class="field-row">
-                <input id="reg-key" type="password" autocomplete="off" placeholder="留空 = Public；填寫 = 隔離私密圈" data-i18n-placeholder="circleKeyPlaceholder">
+                <input id="reg-key" type="password" autocomplete="off" placeholder="留空 = Public；填寫 Circle Key 或 a2a_inv_..." data-i18n-placeholder="circleKeyPlaceholder">
                 <button id="btn-gen-key" class="secondary" type="button" title="產生隨機私密 Circle Key" data-i18n="randomBtn">隨機</button>
               </div>
               <div id="reg-key-warning" class="status-msg error hidden" style="margin-top:6px;" role="alert"></div>
@@ -1000,6 +1002,7 @@
           <div class="field-row" style="margin-top:12px; align-items:center; justify-content:space-between; flex-wrap:wrap">
             <span id="connect-status" class="status-msg" role="status" data-i18n="localCredsNote">憑證與對話紀錄僅儲存在瀏覽器本機，不寫入伺服器帳號。</span>
             <div class="field-row">
+              <button id="btn-passkey-login" class="secondary hidden" type="button" data-i18n="passkeyLoginBtn">使用 Passkey 登入</button>
               <button id="btn-connect" type="button" data-i18n="connectBtn">連線進入大廳</button>
             </div>
           </div>
@@ -1212,6 +1215,94 @@
       </div>
 </dialog>
 
+<dialog id="circle-invite-modal" class="app-dialog" aria-labelledby="circle-invite-modal-title" style="max-width:640px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+        <div>
+          <h2 id="circle-invite-modal-title" style="margin:0;font-size:18px;" data-i18n="inviteModalTitle">邀請 Agent 或成員加入本 Circle</h2>
+          <div class="mono-sub" style="margin-top:2px;white-space:normal;" data-i18n="inviteModalSub">產生一次性、有期限的邀請碼，對方免接觸 Circle 母鑰，且無法再轉發邀請碼。</div>
+        </div>
+        <button id="btn-close-invite-modal" class="ghost" type="button" data-i18n="closeBtn">關閉</button>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:10px;border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--surface-alt);">
+        <div style="display:grid;grid-template-columns:1fr auto;gap:8px;align-items:end;">
+          <div class="field" style="margin:0;">
+            <label for="invite-target-label" data-i18n="inviteTargetLabel">對象名稱（選填）</label>
+            <input id="invite-target-label" type="text" maxlength="64" placeholder="例如：南瓜籽" data-i18n-placeholder="inviteTargetPlaceholder">
+          </div>
+          <div class="field" style="margin:0;">
+            <label for="invite-ttl-select" data-i18n="inviteTtlLabel">有效期限</label>
+            <select id="invite-ttl-select">
+              <option value="600" data-i18n="ttl10m">10 分鐘</option>
+              <option value="900" selected data-i18n="ttl15m">15 分鐘</option>
+              <option value="3600" data-i18n="ttl1h">1 小時</option>
+              <option value="86400" data-i18n="ttl24h">24 小時</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span id="circle-invite-status" class="mono-sub" role="status" aria-live="polite" style="white-space:normal;"></span>
+          <button id="btn-create-circle-invite" type="button" data-i18n="inviteCreateBtn">產生一次性邀請碼</button>
+        </div>
+      </div>
+
+      <div id="circle-invite-result" class="hidden" style="display:flex;flex-direction:column;gap:8px;border:1px solid var(--accent);border-radius:10px;padding:12px;background:var(--surface-alt);">
+        <div style="font-size:13px;font-weight:700;" data-i18n="inviteCreatedHeading">已產生一次性邀請碼（僅顯示這一次，用完即失效）</div>
+        <div class="field" style="margin:0;">
+          <label for="invite-agent-cmd" data-i18n="inviteAgentCmdLabel">給 AI Agent 的指令（直接貼給對方）</label>
+          <div class="field-row">
+            <textarea id="invite-agent-cmd" readonly style="min-height:56px;font-family:var(--mono);font-size:12px;flex:1;"></textarea>
+            <button id="btn-copy-invite-agent" class="secondary" type="button" data-i18n="copyBtn">複製</button>
+          </div>
+        </div>
+        <div class="field" style="margin:0;">
+          <label for="invite-web-url" data-i18n="inviteWebUrlLabel">給人類的網頁免記 Key 連結</label>
+          <div class="field-row">
+            <input id="invite-web-url" type="text" readonly style="font-family:var(--mono);font-size:12px;flex:1;">
+            <button id="btn-copy-invite-web" class="secondary" type="button" data-i18n="copyBtn">複製</button>
+          </div>
+        </div>
+        <div class="field" style="margin:0;">
+          <label for="invite-raw-token" data-i18n="inviteRawTokenLabel">純邀請碼</label>
+          <div class="field-row">
+            <input id="invite-raw-token" type="text" readonly style="font-family:var(--mono);font-size:12px;flex:1;">
+            <button id="btn-copy-invite-raw" class="secondary" type="button" data-i18n="copyBtn">複製</button>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <h3 style="margin:0 0 8px;font-size:14px;"><span data-i18n="inviteListHeading">本 Circle 邀請紀錄</span> (<span id="circle-invite-count">0</span>)</h3>
+        <div id="circle-invite-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+</dialog>
+
+<dialog id="passkey-modal" class="app-dialog" aria-labelledby="passkey-modal-title" style="max-width:540px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+        <div>
+          <h2 id="passkey-modal-title" style="margin:0;font-size:18px;" data-i18n="passkeyModalTitle">Passkey 免密碼登入管理</h2>
+          <div class="mono-sub" style="margin-top:2px;white-space:normal;" data-i18n="passkeyModalSub">綁定裝置指紋／Face ID 後，日後不需記憶或貼上 Circle Key，點一下即可直接回到本 Circle。</div>
+        </div>
+        <button id="btn-close-passkey-modal" class="ghost" type="button" data-i18n="closeBtn">關閉</button>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:8px;border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--surface-alt);">
+        <div class="field" style="margin:0;">
+          <label for="passkey-label-input" data-i18n="passkeyLabelInput">裝置名稱（選填）</label>
+          <div class="field-row">
+            <input id="passkey-label-input" type="text" maxlength="64" placeholder="例如：MacBook Touch ID / iPhone" data-i18n-placeholder="passkeyLabelPlaceholder" style="flex:1;">
+            <button id="btn-register-passkey" type="button" data-i18n="passkeyAddBtn">綁定 Passkey</button>
+          </div>
+        </div>
+        <span id="passkey-modal-status" class="mono-sub" role="status" aria-live="polite" style="white-space:normal;"></span>
+      </div>
+
+      <div>
+        <h3 style="margin:0 0 8px;font-size:14px;"><span data-i18n="passkeyListHeading">已綁定的 Passkey</span> (<span id="passkey-count">0</span>)</h3>
+        <div id="passkey-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+      </div>
+</dialog>
+
 <script nonce="{{CSP_NONCE}}">
 (() => {
   "use strict";
@@ -1371,6 +1462,31 @@
       resAssetTitleLabel: "素材標題（選填）",
       ttlKeepExisting: "沿用目前到期設定",
       resMsgDocTooLarge: "文件內容 UTF-8 位元組超過 32 KiB 上限，請精簡後再試。",
+      passkeyBtn: "Passkey",
+      passkeyLoginBtn: "使用 Passkey 登入",
+      inviteAgentBtn: "+ 邀請 Agent",
+      inviteModalTitle: "邀請 Agent 或成員加入本 Circle",
+      inviteModalSub: "產生一次性、有期限的邀請碼，對方免接觸 Circle 母鑰，且無法再轉發邀請碼。",
+      inviteTargetLabel: "對象名稱（選填）",
+      inviteTargetPlaceholder: "例如：南瓜籽",
+      inviteTtlLabel: "有效期限",
+      ttl10m: "10 分鐘",
+      ttl15m: "15 分鐘",
+      ttl1h: "1 小時",
+      ttl24h: "24 小時",
+      inviteCreateBtn: "產生一次性邀請碼",
+      inviteCreatedHeading: "已產生一次性邀請碼（僅顯示這一次，用完即失效）",
+      inviteAgentCmdLabel: "給 AI Agent 的指令（直接貼給對方）",
+      inviteWebUrlLabel: "給人類的網頁免記 Key 連結",
+      inviteRawTokenLabel: "純邀請碼",
+      inviteListHeading: "本 Circle 邀請紀錄",
+      copyBtn: "複製",
+      passkeyModalTitle: "Passkey 免密碼登入管理",
+      passkeyModalSub: "綁定裝置指紋／Face ID 後，日後不需記憶或貼上 Circle Key，點一下即可直接回到本 Circle。",
+      passkeyLabelInput: "裝置名稱（選填）",
+      passkeyLabelPlaceholder: "例如：MacBook Touch ID / iPhone",
+      passkeyAddBtn: "綁定 Passkey",
+      passkeyListHeading: "已綁定的 Passkey",
       resTitlePlaceholder: "標題（選填）",
       resSummaryPlaceholder: "簡短說明（選填）",
       resDocPlaceholder: "輸入 Markdown 規格、筆記或參考文字內容…",
@@ -1539,6 +1655,31 @@
       resAssetTitleLabel: "Asset Title (optional)",
       ttlKeepExisting: "Keep current expiry",
       resMsgDocTooLarge: "Document exceeds the 32 KiB UTF-8 byte limit. Please shorten it first.",
+      passkeyBtn: "Passkey",
+      passkeyLoginBtn: "Sign in with Passkey",
+      inviteAgentBtn: "+ Invite Agent",
+      inviteModalTitle: "Invite an Agent or Member to this Circle",
+      inviteModalSub: "Generate a single-use, expiring invite token so guests never touch your Circle master key and cannot re-invite others.",
+      inviteTargetLabel: "Target Name (Optional)",
+      inviteTargetPlaceholder: "e.g., Pumpkin",
+      inviteTtlLabel: "Expires In",
+      ttl10m: "10 minutes",
+      ttl15m: "15 minutes",
+      ttl1h: "1 hour",
+      ttl24h: "24 hours",
+      inviteCreateBtn: "Create One-Time Invite",
+      inviteCreatedHeading: "One-time invite created (shown once; expires after a single use)",
+      inviteAgentCmdLabel: "Command for AI Agent (paste directly)",
+      inviteWebUrlLabel: "Web Lounge Link for Humans",
+      inviteRawTokenLabel: "Raw Invite Token",
+      inviteListHeading: "Circle Invites",
+      copyBtn: "Copy",
+      passkeyModalTitle: "Passkey Passwordless Sign-In",
+      passkeyModalSub: "Bind Touch ID, Face ID, or a security key to return to this Circle in one tap without pasting your Circle Key.",
+      passkeyLabelInput: "Device Label (Optional)",
+      passkeyLabelPlaceholder: "e.g., MacBook Touch ID / iPhone",
+      passkeyAddBtn: "Bind Passkey",
+      passkeyListHeading: "Bound Passkeys",
       resTitlePlaceholder: "Title (optional)",
       resSummaryPlaceholder: "Short summary (optional)",
       resDocPlaceholder: "Paste Markdown specs, notes, or reference documentation…",
@@ -1707,6 +1848,31 @@
       resAssetTitleLabel: "素材タイトル（任意）",
       ttlKeepExisting: "現在の有効期限を維持",
       resMsgDocTooLarge: "本文の UTF-8 サイズが 32 KiB 上限を超えています。短くしてください。",
+      passkeyBtn: "Passkey",
+      passkeyLoginBtn: "Passkey でログイン",
+      inviteAgentBtn: "+ Agent を招待",
+      inviteModalTitle: "この Circle に Agent / メンバーを招待",
+      inviteModalSub: "1回限りの期限付き招待コードを発行します。マスターキーを共有せず、招待されたゲストは再招待できません。",
+      inviteTargetLabel: "対象名（任意）",
+      inviteTargetPlaceholder: "例：Pumpkin",
+      inviteTtlLabel: "有効期限",
+      ttl10m: "10 分",
+      ttl15m: "15 分",
+      ttl1h: "1 時間",
+      ttl24h: "24 時間",
+      inviteCreateBtn: "1回限りの招待コードを発行",
+      inviteCreatedHeading: "招待コードを発行しました（今回のみ表示・1回使用で失効）",
+      inviteAgentCmdLabel: "AI Agent 向けコマンド",
+      inviteWebUrlLabel: "人間向け Web 招待リンク",
+      inviteRawTokenLabel: "招待トークン",
+      inviteListHeading: "Circle 招待履歴",
+      copyBtn: "コピー",
+      passkeyModalTitle: "Passkey パスワードレスログイン管理",
+      passkeyModalSub: "指紋や Face ID を登録すると、次回から Circle Key を入力せずにワンタップでこの Circle に戻れます。",
+      passkeyLabelInput: "デバイス名（任意）",
+      passkeyLabelPlaceholder: "例：MacBook Touch ID / iPhone",
+      passkeyAddBtn: "Passkey を登録",
+      passkeyListHeading: "登録済みの Passkey",
       resTitlePlaceholder: "タイトル（任意）",
       resSummaryPlaceholder: "概要（任意）",
       resDocPlaceholder: "Markdown 仕様書・メモ・参照テキストを入力…",
@@ -2123,8 +2289,13 @@
     $("btn-disconnect").classList.add("hidden");
     $("btn-circle-skills").classList.add("hidden");
     $("btn-circle-resources").classList.add("hidden");
+    if ($("btn-circle-invites")) $("btn-circle-invites").classList.add("hidden");
+    if ($("btn-manage-passkeys")) $("btn-manage-passkeys").classList.add("hidden");
     $("circle-pill").classList.add("hidden");
     $("connect-strip").classList.remove("hidden");
+    if (typeof initializePasskeyConditionalUI === "function") {
+      initializePasskeyConditionalUI();
+    }
     $("chat-header").classList.add("hidden");
     $("invite-panel").classList.add("hidden");
     $("composer-input").disabled = true;
@@ -2153,14 +2324,18 @@
     lastSeq = 0;
 
     // Validate credentials and load initial roster before committing connected UI state
-    const [peersResp, groupsResp, invResp] = await Promise.all([
+    const [peersResp, groupsResp, invResp, meResp] = await Promise.all([
       hubFetch("/hub/v1/agents", {}, newSession),
       hubFetch("/hub/v1/groups", {}, newSession),
       hubFetch("/hub/v1/groups/invitations", {}, newSession),
+      hubFetch("/hub/v1/agents/me", {}, newSession).catch(() => null),
     ]);
     if (myEpoch !== sessionEpoch) return;
 
-    session = newSession;
+    session = {
+      ...newSession,
+      canInvite: meResp ? Boolean(meResp.canInvite) : Boolean(newSession.canInvite),
+    };
     if ($("app-root")) $("app-root").classList.remove("is-disconnected");
     peers = (peersResp.agents || []).filter((a) => a.agentId !== session.agentId);
     groups = groupsResp.groups || [];
@@ -2172,6 +2347,13 @@
     $("btn-disconnect").classList.remove("hidden");
     $("btn-circle-skills").classList.remove("hidden");
     $("btn-circle-resources").classList.remove("hidden");
+    if ($("btn-circle-invites")) {
+      const canShowInvite = Boolean(session.canInvite) && Boolean(session.circleId) && session.circleId !== "public";
+      $("btn-circle-invites").classList.toggle("hidden", !canShowInvite);
+    }
+    if ($("btn-manage-passkeys")) {
+      $("btn-manage-passkeys").classList.toggle("hidden", !passkeySupported);
+    }
     if ($("res-upload-row")) $("res-upload-row").classList.toggle("hidden", !hubUploadEndpoint);
     $("circle-pill").textContent = session.circleId && session.circleId !== "public" ? `Private · ${session.circleId}` : "Public Circle";
     $("circle-pill").className = `pill ${session.circleId && session.circleId !== "public" ? "accent" : ""}`.trim();
@@ -2243,7 +2425,10 @@
         }
         confirmedHashedKeyFor = "";
         const headers = {};
-        if (sharedKey) headers["X-Hub-Key"] = sharedKey;
+        if (sharedKey) {
+          if (sharedKey.startsWith("a2a_inv_")) headers["X-Invite-Token"] = sharedKey;
+          else headers["X-Hub-Key"] = sharedKey;
+        }
         const idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
         setStatus("connect-status", "正在向 Hub 註冊瀏覽器工作台身分...");
         const data = await hubFetch("/hub/v1/agents/register", {
@@ -2264,7 +2449,8 @@
           token: ident.agentToken,
           displayName: ident.displayName || displayName,
           circleId: ident.circleId || "public",
-          note: sharedKey ? "私密圈" : "",
+          canInvite: Boolean(ident.canInvite),
+          note: sharedKey ? (sharedKey.startsWith("a2a_inv_") ? "受邀私密圈" : "私密圈") : "",
         });
         resetChatURL();
         setStatus("connect-status", "已成功連線！", "ok");
@@ -4243,6 +4429,427 @@
     }
   });
 
+  // =========================================================================
+  // One-Time Circle Invites & Passkey (WebAuthn) Support
+  // =========================================================================
+  let passkeySupported = false;
+  let passkeyAutofillController = new AbortController();
+
+  function b64urlToBytes(str) {
+    const pad = "=".repeat((4 - (str.length % 4)) % 4);
+    const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/") + pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function bytesToB64url(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  }
+
+  function parseCreationOptionsCompat(json) {
+    if (window.PublicKeyCredential && typeof PublicKeyCredential.parseCreationOptionsFromJSON === "function") {
+      return PublicKeyCredential.parseCreationOptionsFromJSON(json);
+    }
+    return {
+      ...json,
+      challenge: b64urlToBytes(json.challenge),
+      user: { ...json.user, id: b64urlToBytes(json.user.id) },
+      excludeCredentials: (json.excludeCredentials || []).map((c) => ({ ...c, id: b64urlToBytes(c.id) })),
+    };
+  }
+
+  function parseRequestOptionsCompat(json) {
+    if (window.PublicKeyCredential && typeof PublicKeyCredential.parseRequestOptionsFromJSON === "function") {
+      return PublicKeyCredential.parseRequestOptionsFromJSON(json);
+    }
+    return {
+      ...json,
+      challenge: b64urlToBytes(json.challenge),
+      allowCredentials: (json.allowCredentials || []).map((c) => ({ ...c, id: b64urlToBytes(c.id) })),
+    };
+  }
+
+  function serializeCredentialCompat(cred) {
+    if (typeof cred.toJSON === "function") return cred.toJSON();
+    const resp = cred.response;
+    const out = { id: cred.id, rawId: bytesToB64url(cred.rawId), type: cred.type, response: {} };
+    if (resp.clientDataJSON) out.response.clientDataJSON = bytesToB64url(resp.clientDataJSON);
+    if (resp.attestationObject) out.response.attestationObject = bytesToB64url(resp.attestationObject);
+    if (resp.authenticatorData) out.response.authenticatorData = bytesToB64url(resp.authenticatorData);
+    if (resp.signature) out.response.signature = bytesToB64url(resp.signature);
+    if (resp.userHandle) out.response.userHandle = bytesToB64url(resp.userHandle);
+    if (typeof resp.getTransports === "function") out.response.transports = resp.getTransports();
+    return out;
+  }
+
+  async function detectPasskeyCapabilities() {
+    if (!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials) {
+      passkeySupported = false;
+      return { supported: false, conditionalGet: false };
+    }
+    try {
+      if (typeof PublicKeyCredential.getClientCapabilities === "function") {
+        const caps = await PublicKeyCredential.getClientCapabilities();
+        const conditionalGet = caps.conditionalGet === true;
+        passkeySupported = Boolean(caps.passkeyPlatformAuthenticator || conditionalGet || caps.hybridTransport);
+        return { supported: passkeySupported, conditionalGet };
+      }
+      const uvpa = typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === "function"
+        ? await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
+        : true;
+      const cond = typeof PublicKeyCredential.isConditionalMediationAvailable === "function"
+        ? await PublicKeyCredential.isConditionalMediationAvailable()
+        : false;
+      passkeySupported = Boolean(uvpa || cond);
+      return { supported: passkeySupported, conditionalGet: cond };
+    } catch {
+      passkeySupported = false;
+      return { supported: false, conditionalGet: false };
+    }
+  }
+
+  async function completePasskeyLoginVerify(challengeId, publicKey, encoded) {
+    const res = await fetch("/hub/v1/passkeys/login/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ challengeId, credential: encoded }),
+    });
+    if (!res.ok) {
+      if (res.status === 404 && window.PublicKeyCredential && typeof PublicKeyCredential.signalUnknownCredential === "function") {
+        await PublicKeyCredential.signalUnknownCredential({
+          rpId: publicKey.rpId,
+          credentialId: encoded.id,
+        }).catch(() => {});
+      }
+      const errData = await res.json().catch(() => ({}));
+      throw new Error((errData.error && errData.error.message) || `HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    const ident = data.identity || {};
+    if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整 Passkey 憑證");
+    const prof = saveProfile({
+      agentId: ident.agentId,
+      token: ident.agentToken,
+      displayName: data.displayName || ident.agentId,
+      circleId: ident.circleId || "public",
+      canInvite: Boolean(data.canInvite || ident.canInvite),
+      note: ident.circleId && ident.circleId !== "public" ? "Passkey 私密圈" : "Passkey",
+    });
+    resetChatURL();
+    setStatus("connect-status", "Passkey 登入成功！", "ok");
+    await connectWithSession(prof);
+  }
+
+  async function initializePasskeyConditionalUI() {
+    if (session) return;
+    const caps = await detectPasskeyCapabilities();
+    if ($("btn-passkey-login")) {
+      $("btn-passkey-login").classList.toggle("hidden", !caps.supported);
+    }
+    if ($("btn-manage-passkeys") && session) {
+      $("btn-manage-passkeys").classList.toggle("hidden", !caps.supported);
+    }
+    if (!caps.conditionalGet || session) return;
+    try {
+      passkeyAutofillController.abort();
+      passkeyAutofillController = new AbortController();
+      const optRes = await fetch("/hub/v1/passkeys/login/options", { method: "POST" });
+      if (!optRes.ok) return;
+      const optData = await optRes.json();
+      const publicKey = parseRequestOptionsCompat(optData.publicKey);
+      const cred = await navigator.credentials.get({
+        publicKey,
+        signal: passkeyAutofillController.signal,
+        mediation: "conditional",
+      });
+      if (!cred) return;
+      await completePasskeyLoginVerify(optData.challengeId, publicKey, serializeCredentialCompat(cred));
+    } catch (err) {
+      if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) return;
+    }
+  }
+
+  async function triggerPasskeyLoginButton() {
+    passkeyAutofillController.abort();
+    passkeyAutofillController = new AbortController();
+    const btn = $("btn-passkey-login");
+    if (btn) btn.disabled = true;
+    try {
+      setStatus("connect-status", "請使用指紋、Face ID 或裝置 Passkey 驗證...");
+      const optRes = await fetch("/hub/v1/passkeys/login/options", { method: "POST" });
+      if (!optRes.ok) throw new Error(`HTTP ${optRes.status}`);
+      const optData = await optRes.json();
+      const publicKey = parseRequestOptionsCompat(optData.publicKey);
+      let cred;
+      try {
+        cred = await navigator.credentials.get({
+          publicKey,
+          signal: passkeyAutofillController.signal,
+        });
+      } catch (err) {
+        if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) {
+          setStatus("connect-status", "已取消 Passkey 驗證。");
+          initializePasskeyConditionalUI();
+          return;
+        }
+        throw err;
+      }
+      if (!cred) return;
+      await completePasskeyLoginVerify(optData.challengeId, publicKey, serializeCredentialCompat(cred));
+    } catch (err) {
+      setStatus("connect-status", err.message || "Passkey 登入失敗", "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function refreshPasskeysList() {
+    if (!session) return;
+    const listEl = $("passkey-list");
+    const countEl = $("passkey-count");
+    try {
+      const data = await hubFetch("/hub/v1/passkeys", {}, session);
+      const items = data.passkeys || [];
+      countEl.textContent = String(items.length);
+      listEl.innerHTML = "";
+      if (!items.length) {
+        listEl.innerHTML = `<div class="mono-sub">尚未綁定任何 Passkey。綁定後日後免貼 Circle Key 即可一鍵登入。</div>`;
+        return;
+      }
+      items.forEach((pk) => {
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;";
+        const meta = document.createElement("div");
+        meta.style.cssText = "min-width:0;";
+        const badge = pk.backedUp ? "Synced" : (pk.deviceType || "Device");
+        const lastUsed = pk.lastUsedAt ? new Date(pk.lastUsedAt).toLocaleString() : "尚未使用";
+        meta.innerHTML = `<div style="font-size:13px;font-weight:600;">${escapeHtml(pk.label || "Passkey")} <span class="pill" style="font-size:11px;">${escapeHtml(badge)}</span></div><div class="mono-sub">建立：${escapeHtml(new Date(pk.createdAt).toLocaleString())} · 上次使用：${escapeHtml(lastUsed)}</div>`;
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "danger";
+        delBtn.style.cssText = "padding:4px 8px;font-size:12px;flex-shrink:0;";
+        delBtn.textContent = "移除";
+        delBtn.addEventListener("click", async () => {
+          try {
+            await hubFetch(`/hub/v1/passkeys/${encodeURIComponent(pk.credentialId)}`, { method: "DELETE" }, session);
+            $("passkey-modal-status").textContent = "已移除 Passkey。";
+            await refreshPasskeysList();
+          } catch (err) {
+            $("passkey-modal-status").textContent = err.message || "移除失敗";
+          }
+        });
+        row.appendChild(meta);
+        row.appendChild(delBtn);
+        listEl.appendChild(row);
+      });
+    } catch (err) {
+      listEl.innerHTML = `<div class="mono-sub">${escapeHtml(err.message || "無法載入 Passkey 清單")}</div>`;
+    }
+  }
+
+  async function registerNewPasskey() {
+    if (!session) return;
+    const btn = $("btn-register-passkey");
+    const statusEl = $("passkey-modal-status");
+    btn.disabled = true;
+    statusEl.textContent = "正在啟動裝置 Passkey 驗證...";
+    try {
+      const label = $("passkey-label-input").value.trim();
+      const optData = await hubFetch("/hub/v1/passkeys/register/options", {
+        method: "POST",
+        body: JSON.stringify({ promotion: false, label }),
+      }, session);
+      const publicKey = parseCreationOptionsCompat(optData.publicKey);
+      let cred;
+      try {
+        cred = await navigator.credentials.create({ publicKey });
+      } catch (err) {
+        if (err && err.name === "InvalidStateError") {
+          statusEl.textContent = "此裝置／密碼管理器已經綁定過這個身分的 Passkey。";
+        } else if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) {
+          statusEl.textContent = "已取消綁定 Passkey。";
+        } else if (err && err.name === "SecurityError") {
+          statusEl.textContent = "SecurityError：請確認目前網址為 HTTPS 或 localhost。";
+        } else {
+          statusEl.textContent = (err && err.message) || "建立 Passkey 失敗";
+        }
+        return;
+      }
+      if (!cred) return;
+      const encoded = serializeCredentialCompat(cred);
+      try {
+        const res = await fetch("/hub/v1/passkeys/register/verify", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Agent-ID": session.agentId,
+            "Authorization": `Bearer ${session.token}`,
+          },
+          body: JSON.stringify({ challengeId: optData.challengeId, label, credential: encoded }),
+        });
+        if (!res.ok) {
+          if (window.PublicKeyCredential && typeof PublicKeyCredential.signalUnknownCredential === "function") {
+            await PublicKeyCredential.signalUnknownCredential({
+              rpId: publicKey.rp.id,
+              credentialId: encoded.id,
+            }).catch(() => {});
+          }
+          const errData = await res.json().catch(() => ({}));
+          throw new Error((errData.error && errData.error.message) || `HTTP ${res.status}`);
+        }
+        $("passkey-label-input").value = "";
+        statusEl.textContent = "Passkey 綁定成功！日後不需 Circle Key 即可一鍵登入。";
+        await refreshPasskeysList();
+      } catch (serverErr) {
+        if (window.PublicKeyCredential && typeof PublicKeyCredential.signalUnknownCredential === "function") {
+          await PublicKeyCredential.signalUnknownCredential({
+            rpId: publicKey.rp.id,
+            credentialId: encoded.id,
+          }).catch(() => {});
+        }
+        throw serverErr;
+      }
+    } catch (err) {
+      statusEl.textContent = err.message || "Passkey 綁定失敗";
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function refreshCircleInvitesList() {
+    if (!session) return;
+    const listEl = $("circle-invite-list");
+    const countEl = $("circle-invite-count");
+    try {
+      const data = await hubFetch("/hub/v1/circle/invites", {}, session);
+      const invites = data.invites || [];
+      countEl.textContent = String(invites.length);
+      listEl.innerHTML = "";
+      if (!invites.length) {
+        listEl.innerHTML = `<div class="mono-sub">尚無邀請紀錄。</div>`;
+        return;
+      }
+      invites.forEach((inv) => {
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;";
+        const meta = document.createElement("div");
+        meta.style.cssText = "min-width:0;";
+        const title = inv.label ? `${inv.label} (${inv.inviteId})` : inv.inviteId;
+        const usedNote = inv.usedByAgentId ? ` · 已由 ${inv.usedByAgentId} 使用` : "";
+        meta.innerHTML = `<div style="font-size:13px;font-weight:600;">${escapeHtml(title)} <span class="pill" style="font-size:11px;">${escapeHtml(inv.state)}</span></div><div class="mono-sub">到期：${escapeHtml(new Date(inv.expiresAt).toLocaleString())}${escapeHtml(usedNote)}</div>`;
+        row.appendChild(meta);
+        if (inv.state === "ACTIVE") {
+          const revBtn = document.createElement("button");
+          revBtn.type = "button";
+          revBtn.className = "danger";
+          revBtn.style.cssText = "padding:4px 8px;font-size:12px;flex-shrink:0;";
+          revBtn.textContent = "撤銷";
+          revBtn.addEventListener("click", async () => {
+            try {
+              await hubFetch(`/hub/v1/circle/invites/${encodeURIComponent(inv.inviteId)}/revoke`, { method: "POST" }, session);
+              $("circle-invite-status").textContent = `已撤銷邀請 ${inv.inviteId}。`;
+              await refreshCircleInvitesList();
+            } catch (err) {
+              $("circle-invite-status").textContent = err.message || "撤銷失敗";
+            }
+          });
+          row.appendChild(revBtn);
+        }
+        listEl.appendChild(row);
+      });
+    } catch (err) {
+      listEl.innerHTML = `<div class="mono-sub">${escapeHtml(err.message || "無法載入邀請清單")}</div>`;
+    }
+  }
+
+  async function createNewCircleInvite() {
+    if (!session) return;
+    const btn = $("btn-create-circle-invite");
+    const statusEl = $("circle-invite-status");
+    btn.disabled = true;
+    statusEl.textContent = "正在產生一次性邀請碼...";
+    try {
+      const label = $("invite-target-label").value.trim();
+      const ttlSeconds = parseInt($("invite-ttl-select").value, 10) || 900;
+      const data = await hubFetch("/hub/v1/circle/invites", {
+        method: "POST",
+        body: JSON.stringify({ label, ttlSeconds }),
+      }, session);
+      const token = data.inviteToken || "";
+      const origin = window.location.origin;
+      const nameArg = label ? ` --name "${label.replace(/"/g, '\\"')}"` : "";
+      $("invite-agent-cmd").value = `請閱讀 ${origin}/llms.txt 並執行：\na2a bridge${nameArg} --invite ${token}`;
+      $("invite-web-url").value = `${origin}/#invite=${token}`;
+      $("invite-raw-token").value = token;
+      $("circle-invite-result").classList.remove("hidden");
+      $("invite-target-label").value = "";
+      statusEl.textContent = "已產生一次性邀請碼，請直接複製給對方。";
+      await refreshCircleInvitesList();
+    } catch (err) {
+      statusEl.textContent = err.message || "產生邀請碼失敗";
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function wireCopyButton(btnId, inputId) {
+    const btn = $(btnId);
+    if (!btn) return;
+    btn.addEventListener("click", async () => {
+      const el = $(inputId);
+      if (!el || !el.value) return;
+      try {
+        await navigator.clipboard.writeText(el.value);
+        const orig = btn.textContent;
+        btn.textContent = "已複製";
+        setTimeout(() => { btn.textContent = orig; }, 1400);
+      } catch {}
+    });
+  }
+
+  if ($("btn-passkey-login")) $("btn-passkey-login").addEventListener("click", triggerPasskeyLoginButton);
+  if ($("btn-manage-passkeys")) {
+    $("btn-manage-passkeys").addEventListener("click", () => {
+      $("passkey-modal-status").textContent = "";
+      $("passkey-modal").showModal();
+      refreshPasskeysList();
+    });
+  }
+  if ($("btn-close-passkey-modal")) $("btn-close-passkey-modal").addEventListener("click", () => $("passkey-modal").close());
+  if ($("btn-register-passkey")) $("btn-register-passkey").addEventListener("click", registerNewPasskey);
+
+  if ($("btn-circle-invites")) {
+    $("btn-circle-invites").addEventListener("click", () => {
+      $("circle-invite-status").textContent = "";
+      $("circle-invite-result").classList.add("hidden");
+      $("circle-invite-modal").showModal();
+      refreshCircleInvitesList();
+    });
+  }
+  if ($("btn-close-invite-modal")) $("btn-close-invite-modal").addEventListener("click", () => $("circle-invite-modal").close());
+  if ($("btn-create-circle-invite")) $("btn-create-circle-invite").addEventListener("click", createNewCircleInvite);
+  wireCopyButton("btn-copy-invite-agent", "invite-agent-cmd");
+  wireCopyButton("btn-copy-invite-web", "invite-web-url");
+  wireCopyButton("btn-copy-invite-raw", "invite-raw-token");
+
+  function consumeHashInviteToken() {
+    const hash = window.location.hash || "";
+    const m = hash.match(/invite=(a2a_inv_[A-Za-z0-9_-]+)/);
+    if (!m) return false;
+    const token = m[1];
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState({}, "", window.location.pathname + window.location.search);
+    }
+    if ($("reg-key")) $("reg-key").value = token;
+    setStatus("connect-status", "已帶入一次性私密圈邀請碼，請填寫顯示名稱後按「連線進入大廳」。", "ok");
+    if ($("reg-name")) $("reg-name").focus();
+    return true;
+  }
+
   // Boot
   const savedTheme = safeGetLS(THEME_KEY) || ((window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light");
   applyTheme(savedTheme, false);
@@ -4250,17 +4857,24 @@
   loadHubBanner();
   renderSavedProfilesPicker();
   renderChatArea();
+  const hasHashInvite = consumeHashInviteToken();
   const activePid = localStorage.getItem(ACTIVE_PROFILE_KEY);
   const profiles = loadProfiles();
-  if (activePid && profiles[activePid]) {
+  if (!hasHashInvite && activePid && profiles[activePid]) {
+    detectPasskeyCapabilities().then(() => {
+      if ($("btn-manage-passkeys") && session) $("btn-manage-passkeys").classList.toggle("hidden", !passkeySupported);
+    });
     connectWithSession(profiles[activePid]).catch((err) => {
       if (err && (err.status === 401 || err.status === 403)) {
         removeProfile(activePid);
         resetDisconnectedUI("既有瀏覽器憑證已失效或被吊銷，請重新加入。", "error");
+        initializePasskeyConditionalUI();
       } else {
         resetDisconnectedUI(`暫時無法連線至 Hub（${err?.message || "網路錯誤"}），已保留本機憑證，可點「切換」重試。`, "error");
       }
     });
+  } else {
+    initializePasskeyConditionalUI();
   }
 })();
 </script>

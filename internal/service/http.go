@@ -183,6 +183,16 @@ func (server *HTTPServer) Handler() http.Handler {
 	mux.HandleFunc("GET /hub/v1/circle/resources/{slug}", server.getCircleResource)
 	mux.HandleFunc("PUT /hub/v1/circle/resources/{slug}", server.putCircleResource)
 	mux.HandleFunc("DELETE /hub/v1/circle/resources/{slug}", server.deleteCircleResource)
+	mux.HandleFunc("GET /hub/v1/agents/me", server.getAgentMe)
+	mux.HandleFunc("POST /hub/v1/circle/invites", server.createCircleInvite)
+	mux.HandleFunc("GET /hub/v1/circle/invites", server.listCircleInvites)
+	mux.HandleFunc("POST /hub/v1/circle/invites/{inviteId}/revoke", server.revokeCircleInvite)
+	mux.HandleFunc("POST /hub/v1/passkeys/register/options", server.passkeyRegisterOptions)
+	mux.HandleFunc("POST /hub/v1/passkeys/register/verify", server.passkeyRegisterVerify)
+	mux.HandleFunc("GET /hub/v1/passkeys", server.listPasskeys)
+	mux.HandleFunc("DELETE /hub/v1/passkeys/{credentialId}", server.deletePasskey)
+	mux.HandleFunc("POST /hub/v1/passkeys/login/options", server.passkeyLoginOptions)
+	mux.HandleFunc("POST /hub/v1/passkeys/login/verify", server.passkeyLoginVerify)
 	mux.HandleFunc("POST /hub/v1/admin/registration", server.setRegistration)
 	mux.HandleFunc("GET /hub/v1/admin/agents", server.adminListAgents)
 	mux.HandleFunc("GET /hub/v1/admin/circles", server.adminListCircles)
@@ -202,6 +212,9 @@ func (server *HTTPServer) Handler() http.Handler {
 	mux.HandleFunc("POST /hub/v1/admin/circles/{circleId}/disable", server.adminDisableCircle)
 	mux.HandleFunc("POST /hub/v1/admin/circles/{circleId}/keys/rotate", server.adminRotateCircleKey)
 	mux.HandleFunc("POST /hub/v1/admin/circles/{circleId}/keys/{version}/revoke", server.adminRevokeCircleKey)
+	mux.HandleFunc("POST /hub/v1/admin/circles/{circleId}/invites", server.adminCreateCircleInvite)
+	mux.HandleFunc("GET /hub/v1/admin/circles/{circleId}/invites", server.adminListCircleInvites)
+	mux.HandleFunc("POST /hub/v1/admin/circles/{circleId}/invites/{inviteId}/revoke", server.adminRevokeCircleInvite)
 	mux.HandleFunc("POST /hub/v1/admin/agents/{agentId}/revoke", server.revokeAgent)
 	mux.HandleFunc("DELETE /hub/v1/admin/agents/{agentId}", server.adminDeleteAgent)
 	mux.HandleFunc("POST /hub/v1/admin/agents/prune", server.adminPruneAgents)
@@ -614,9 +627,10 @@ func (server *HTTPServer) status(w http.ResponseWriter, r *http.Request) {
 }
 
 func (server *HTTPServer) register(w http.ResponseWriter, r *http.Request) {
+	inviteToken := inviteTokenFromRequest(r)
 	sharedKey := sharedKeyFromRequest(r)
-	if server.service.circleResolver.Mode() != "multi" && !server.verifySharedKey(r) {
-		writeError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "shared key required or invalid")
+	if inviteToken == "" && server.service.circleResolver.Mode() != "multi" && !server.verifySharedKey(r) {
+		writeError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "shared key or invite token required or invalid")
 		return
 	}
 	if !server.registrationLimiter.allow(clientIP(r)) {
@@ -627,7 +641,16 @@ func (server *HTTPServer) register(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, server.maxBodyBytes, &declaration) {
 		return
 	}
-	identity, duplicate, err := server.service.RegisterWithSharedKey(r.Context(), declaration, sharedKey)
+	var (
+		identity  hub.AgentIdentity
+		duplicate bool
+		err       error
+	)
+	if inviteToken != "" {
+		identity, duplicate, err = server.service.RegisterWithInviteToken(r.Context(), declaration, inviteToken)
+	} else {
+		identity, duplicate, err = server.service.RegisterWithSharedKey(r.Context(), declaration, sharedKey)
+	}
 	if err != nil {
 		writeServiceError(w, err)
 		return

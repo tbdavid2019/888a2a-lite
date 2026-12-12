@@ -370,9 +370,11 @@
         </div>
         <div style="margin-top:auto; display:flex; gap:8px; flex-wrap:wrap;">
           <button id="btn-refresh-agents" class="secondary" type="button" data-i18n="refreshBtn">重新整理</button>
+          <button id="btn-admin-create-invite" class="secondary" type="button">產生 Circle 邀請碼</button>
           <button id="btn-prune-agents" class="danger" type="button" data-i18n="pruneBtn">清除離線過期 Agent 與空 Circle</button>
         </div>
       </div>
+      <div id="admin-invite-output" class="hidden" style="margin-top:10px;padding:10px;border:1px solid var(--accent);border-radius:8px;background:var(--paper);font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break-all;"></div>
     </section>
 
     <section class="panel" aria-labelledby="agent-list-title">
@@ -2008,6 +2010,38 @@
   }
   applyAdminTheme(safeGetAdminLS(THEME_KEY) || ((window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light"), false);
   applyAdminI18n(safeGetAdminLS(LANG_KEY) || "zh-TW");
+
+  if ($("btn-admin-create-invite")) {
+    $("btn-admin-create-invite").addEventListener("click", async () => {
+      const circleId = ($("agent-filter-circle") && $("agent-filter-circle").value) || "";
+      const out = $("admin-invite-output");
+      if (!circleId || circleId === "public") {
+        out.classList.remove("hidden");
+        out.textContent = "請先在上方 Circle 下拉選單選擇一個私密 Circle（非 public）。";
+        return;
+      }
+      const label = window.prompt("輸入受邀對象名稱（選填，例如：南瓜籽）：", "") || "";
+      try {
+        const res = await fetch(`/hub/v1/admin/circles/${encodeURIComponent(circleId)}/invites`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${$("token").value.trim()}`,
+          },
+          body: JSON.stringify({ label: label.trim(), ttlSeconds: 900 }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error((data.error && data.error.message) || `HTTP ${res.status}`);
+        const tok = data.inviteToken || "";
+        const nameArg = label.trim() ? ` --name "${label.trim().replace(/"/g, '\\"')}"` : "";
+        out.classList.remove("hidden");
+        out.textContent = `Circle: ${circleId} (一次性、15 分鐘有效)\nAI Agent 指令:\na2a bridge${nameArg} --invite ${tok}\n人類網頁連結:\n${window.location.origin}/#invite=${tok}`;
+      } catch (err) {
+        out.classList.remove("hidden");
+        out.textContent = `產生邀請碼失敗：${err.message || err}`;
+      }
+    });
+  }
 
   window.addEventListener("popstate", () => {
     resolveRoute(false);

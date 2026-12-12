@@ -20,13 +20,19 @@ import (
 const maxResponseBytes = 16 << 20
 
 type Client struct {
-	BaseURL    string
-	HTTPClient *http.Client
-	AgentID    string
-	AgentToken string
-	SharedKey  string
-	MaxRetries int
-	RetryDelay time.Duration
+	BaseURL     string
+	HTTPClient  *http.Client
+	AgentID     string
+	AgentToken  string
+	SharedKey   string
+	InviteToken string
+	MaxRetries  int
+	RetryDelay  time.Duration
+}
+
+type CircleInviteResponse struct {
+	Invite      hub.CircleInvite `json:"invite"`
+	InviteToken string           `json:"inviteToken"`
 }
 
 type RegisterResponse struct {
@@ -94,8 +100,44 @@ func (client *Client) Register(ctx context.Context, declaration hub.AgentDeclara
 	if response.Identity.AgentToken != "" {
 		client.AgentID = response.Identity.AgentID
 		client.AgentToken = response.Identity.AgentToken
+		client.InviteToken = ""
 	}
 	return response, nil
+}
+
+func (client *Client) CreateCircleInvite(ctx context.Context, label string, ttlSeconds int) (CircleInviteResponse, error) {
+	payload := map[string]any{"label": strings.TrimSpace(label)}
+	if ttlSeconds > 0 {
+		payload["ttlSeconds"] = ttlSeconds
+	}
+	body, err := client.request(ctx, http.MethodPost, "/hub/v1/circle/invites", payload, true)
+	if err != nil {
+		return CircleInviteResponse{}, err
+	}
+	var response CircleInviteResponse
+	if err := json.Unmarshal(body, &response); err != nil {
+		return CircleInviteResponse{}, fmt.Errorf("decode create circle invite response: %w", err)
+	}
+	return response, nil
+}
+
+func (client *Client) ListCircleInvites(ctx context.Context) ([]hub.CircleInvite, error) {
+	body, err := client.request(ctx, http.MethodGet, "/hub/v1/circle/invites", nil, true)
+	if err != nil {
+		return nil, err
+	}
+	var response struct {
+		Invites []hub.CircleInvite `json:"invites"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return nil, fmt.Errorf("decode list circle invites response: %w", err)
+	}
+	return response.Invites, nil
+}
+
+func (client *Client) RevokeCircleInvite(ctx context.Context, inviteID string) error {
+	_, err := client.request(ctx, http.MethodPost, "/hub/v1/circle/invites/"+url.PathEscape(strings.TrimSpace(inviteID))+"/revoke", map[string]any{}, true)
+	return err
 }
 
 func (client *Client) Heartbeat(ctx context.Context) (hub.AgentView, error) {
@@ -471,7 +513,9 @@ func (client *Client) request(ctx context.Context, method, path string, payload 
 		if payload != nil {
 			request.Header.Set("Content-Type", "application/json")
 		}
-		if client.SharedKey != "" {
+		if !authenticated && client.InviteToken != "" {
+			request.Header.Set("X-Invite-Token", client.InviteToken)
+		} else if client.SharedKey != "" {
 			request.Header.Set("X-Hub-Key", client.SharedKey)
 		}
 		if authenticated {

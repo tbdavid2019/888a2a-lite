@@ -69,4 +69,10 @@ const (
 	EventCircleResourceUpdated       = "circle.resource_updated"
 	EventCircleResourceDeleted       = "circle.resource_deleted"
 	EventCircleResourceExpired       = "circle.resource_expired"
+	EventCircleInviteCreated         = "circle.invite_created"
+	EventCircleInviteUsed            = "circle.invite_used"
+	EventCircleInviteRevoked         = "circle.invite_revoked"
+	EventPasskeyRegistered           = "passkey.registered"
+	EventPasskeyAuthenticated        = "passkey.authenticated"
+	EventPasskeyDeleted              = "passkey.deleted"
 )

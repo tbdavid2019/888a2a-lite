@@ -16,6 +16,7 @@ import (
 	"github.com/tbdavid2019/888a2a-lite/internal/config"
 	"github.com/tbdavid2019/888a2a-lite/internal/hub"
 	"github.com/tbdavid2019/888a2a-lite/internal/store"
+	"github.com/tbdavid2019/888a2a-lite/internal/webauthn"
 )
 
 var (
@@ -48,9 +49,10 @@ type Service struct {
 	config         config.Config
 	operatorHash   string
 	now            func() time.Time
-	broker         *hub.InboxEventBroker
-	circleResolver circle.Resolver
-	circleMu       sync.Mutex
+	broker             *hub.InboxEventBroker
+	circleResolver     circle.Resolver
+	circleMu           sync.Mutex
+	webauthnChallenges *webauthn.ChallengeStore
 }
 
 type AgentPrincipal struct {
@@ -71,12 +73,13 @@ func New(database store.Store, cfg config.Config) *Service {
 		resolver, _ = circle.NewResolver(circle.ModeSingle, "", "", false)
 	}
 	return &Service{
-		store:          database,
-		config:         cfg,
-		operatorHash:   operatorHash,
-		now:            time.Now,
-		broker:         hub.NewInboxEventBroker(),
-		circleResolver: resolver,
+		store:              database,
+		config:             cfg,
+		operatorHash:       operatorHash,
+		now:                time.Now,
+		broker:             hub.NewInboxEventBroker(),
+		circleResolver:     resolver,
+		webauthnChallenges: webauthn.NewChallengeStore(5 * time.Minute),
 	}
 }
 
@@ -133,7 +136,7 @@ func (service *Service) RegisterWithSharedKey(ctx context.Context, declaration h
 			return hub.AgentIdentity{}, false, err
 		}
 		service.audit(ctx, hub.Event{Type: hub.EventAgentRegistrationRetry, ActorAgentID: existing.AgentID})
-		return hub.AgentIdentity{HubID: existing.HubID, AgentID: existing.AgentID, CircleID: existing.CircleID, ExpiresAt: existing.ExpiresAt}, true, nil
+		return hub.AgentIdentity{HubID: existing.HubID, AgentID: existing.AgentID, CircleID: existing.CircleID, CanInvite: existing.CanInvite, ExpiresAt: existing.ExpiresAt}, true, nil
 	} else if !errors.Is(findErr, store.ErrNotFound) {
 		return hub.AgentIdentity{}, false, findErr
 	}
@@ -170,6 +173,7 @@ func (service *Service) RegisterWithSharedKey(ctx context.Context, declaration h
 	if err != nil {
 		return hub.AgentIdentity{}, false, err
 	}
+	canInvite := circleIdentity.ID != circle.PublicID || service.config.SharedKey != ""
 	leaseExpiresAt := now.Add(service.config.PeerLease)
 	agent := hub.RegisteredAgent{
 		HubID:               policy.HubID,
@@ -181,6 +185,7 @@ func (service *Service) RegisterWithSharedKey(ctx context.Context, declaration h
 		ProviderFamily:      strings.TrimSpace(declaration.ProviderFamily),
 		TransportID:         strings.TrimSpace(declaration.TransportID),
 		Capabilities:        append([]string(nil), declaration.Capabilities...),
+		CanInvite:           canInvite,
 		State:               hub.AgentStateOnline,
 		LastSeenAt:          now,
 		LeaseExpiresAt:      leaseExpiresAt,
@@ -191,7 +196,7 @@ func (service *Service) RegisterWithSharedKey(ctx context.Context, declaration h
 		return hub.AgentIdentity{}, false, err
 	}
 	service.audit(ctx, hub.Event{Type: hub.EventAgentRegistered, ActorAgentID: agent.AgentID})
-	return hub.AgentIdentity{HubID: agent.HubID, AgentID: agent.AgentID, CircleID: agent.CircleID, AgentToken: token, ExpiresAt: agent.ExpiresAt}, false, nil
+	return hub.AgentIdentity{HubID: agent.HubID, AgentID: agent.AgentID, CircleID: agent.CircleID, AgentToken: token, CanInvite: agent.CanInvite, ExpiresAt: agent.ExpiresAt}, false, nil
 }
 
 func (service *Service) ensureCircle(ctx context.Context, identity circle.Identity) error {
@@ -575,6 +580,8 @@ func (service *Service) ListAgentsAdmin(ctx context.Context, token, circleID str
 			CreatedAt:      agent.CreatedAt,
 			RevokedAt:      agent.RevokedAt,
 			RevokeReason:   agent.RevokeReason,
+			CanInvite:      agent.CanInvite,
+			InvitedBy:      agent.InvitedBy,
 		})
 	}
 	return details, nil

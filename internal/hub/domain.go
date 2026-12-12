@@ -45,6 +45,7 @@ type AgentIdentity struct {
 	AgentID    string    `json:"agentId"`
 	CircleID   string    `json:"circleId,omitempty"`
 	AgentToken string    `json:"agentToken,omitempty"`
+	CanInvite  bool      `json:"canInvite"`
 	ExpiresAt  time.Time `json:"expiresAt"`
 }
 
@@ -74,6 +75,8 @@ type RegisteredAgent struct {
 	RegistrationKeyHash string
 	TokenHash           string
 	AutomaticExecution  bool
+	CanInvite           bool
+	InvitedBy           string
 	State               AgentState
 	LastSeenAt          time.Time
 	ExpiresAt           time.Time
@@ -124,6 +127,8 @@ type AgentAdminDetail struct {
 	CreatedAt      time.Time  `json:"createdAt"`
 	RevokedAt      *time.Time `json:"revokedAt,omitempty"`
 	RevokeReason   string     `json:"revokeReason,omitempty"`
+	CanInvite      bool       `json:"canInvite"`
+	InvitedBy      string     `json:"invitedBy,omitempty"`
 }
 
 func GenerateToken() (string, error) {

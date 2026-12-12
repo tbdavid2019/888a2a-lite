@@ -184,6 +184,7 @@ def save_credentials(path, data):
             json.dump(data, handle, indent=2, ensure_ascii=False)
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(temporary, 0o600)
         os.replace(temporary, path)
         directory_fd = os.open(parent, os.O_RDONLY)
         try:
@@ -210,11 +211,15 @@ def systemd_unit_quote(value, exec_arg=True):
 # ---------------------------------------------------------------------------
 
 class HubClient:
-    def __init__(self, hub_url, agent_id=None, token=None, shared_key=None, circle_id=None):
+    def __init__(self, hub_url, agent_id=None, token=None, shared_key=None, circle_id=None, invite_token=None):
         self.hub_url = hub_url.rstrip("/")
         self.agent_id = agent_id
         self.token = token
         self.shared_key = (shared_key or "").strip() or None
+        self.invite_token = (invite_token or "").strip() or None
+        if self.shared_key and self.shared_key.startswith("a2a_inv_") and not self.invite_token:
+            self.invite_token = self.shared_key
+            self.shared_key = None
         self.circle_id = circle_id
 
     def _headers(self, auth=True):
@@ -223,6 +228,9 @@ class HubClient:
             h["Authorization"] = f"Bearer {self.token}"
         if auth and self.agent_id:
             h["X-Agent-ID"] = self.agent_id
+        if not auth and self.invite_token:
+            h["X-Invite-Token"] = self.invite_token
+            return h
         # Once registration returned a persisted circle identity, the shared
         # key is bootstrap-only. Keep it for registration and for legacy
         # credentials that predate circleId support.
@@ -248,6 +256,7 @@ class HubClient:
                 self.agent_id = ident.get("agentId")
                 self.token = ident.get("agentToken")
                 self.circle_id = ident.get("circleId")
+                self.invite_token = None
                 if not self.agent_id or not self.token:
                     raise RuntimeError(
                         "Hub returned an existing identity without agentToken; "
@@ -257,6 +266,45 @@ class HubClient:
         except urllib.error.HTTPError as e:
             err = e.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"Registration failed: HTTP {e.code}: {err}")
+
+    def get_me(self):
+        url = f"{self.hub_url}/hub/v1/agents/me"
+        req = urllib.request.Request(url, headers=self._headers())
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def create_circle_invite(self, label="", ttl_seconds=900):
+        url = f"{self.hub_url}/hub/v1/circle/invites"
+        body = {"label": (label or "").strip()}
+        if ttl_seconds:
+            body["ttlSeconds"] = int(ttl_seconds)
+        req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=self._headers(), method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            err = e.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Create circle invite failed: HTTP {e.code}: {err}")
+
+    def list_circle_invites(self):
+        url = f"{self.hub_url}/hub/v1/circle/invites"
+        req = urllib.request.Request(url, headers=self._headers())
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return json.loads(resp.read().decode("utf-8")).get("invites", [])
+        except urllib.error.HTTPError as e:
+            err = e.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"List circle invites failed: HTTP {e.code}: {err}")
+
+    def revoke_circle_invite(self, invite_id):
+        url = f"{self.hub_url}/hub/v1/circle/invites/{urllib.parse.quote(str(invite_id), safe='')}/revoke"
+        req = urllib.request.Request(url, data=b"{}", headers=self._headers(), method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            err = e.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Revoke circle invite failed: HTTP {e.code}: {err}")
 
     def poll_inbox(self, after=0, limit=100):
         url = f"{self.hub_url}/hub/v1/agents/{self.agent_id}/inbox?afterSequence={after}&limit={limit}"
@@ -3525,9 +3573,10 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
     print(f" 888a2a-lite Universal Agent Bridge: {agent_name}")
     print(f" Hub:      {hub_client.hub_url}")
     print(f" Agent ID: {hub_client.agent_id}")
-    if hub_client.shared_key:
-        print(f" Space:    Private (Circle: {hub_client.circle_id or 'private'})")
-        print(f" Key:      {hub_client.shared_key}")
+    if hub_client.circle_id and hub_client.circle_id != "public":
+        print(f" Space:    Private (Circle: {hub_client.circle_id})")
+    elif hub_client.shared_key:
+        print(" Space:    Private Circle (authenticated)")
     else:
         print(" Space:    Public Circle")
     print(f" Backend:  {backend.__class__.__name__}{' (notify-only)' if notify_only else ''}")
@@ -3603,7 +3652,7 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
         })
         if last_sse_id:
             req.add_header("Last-Event-ID", last_sse_id)
-        if hub_client.shared_key:
+        if hub_client.shared_key and not hub_client.circle_id:
             req.add_header("X-Hub-Key", hub_client.shared_key)
 
         try:
@@ -3866,6 +3915,33 @@ def run_mcp_server(hub_client, agent_name, out_stream=None, skill_cache=None, re
                 },
                 "required": ["slug", "kind"]
             }
+        },
+        {
+            "name": "a2a_create_circle_invite",
+            "description": "Create a one-time, expiring invite token (a2a_inv_...) for a new Agent or human to join this private Circle without sharing the Circle master key. Requires Circle invite permission (canInvite).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string", "description": "Optional target agent name or note (e.g. 'Pumpkin')"},
+                    "ttlSeconds": {"type": "integer", "description": "Expiry in seconds (60 to 86400, default 900)"}
+                }
+            }
+        },
+        {
+            "name": "a2a_list_circle_invites",
+            "description": "List circle invite records (active, used, expired, revoked) for this Circle without revealing plaintext tokens.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "a2a_revoke_circle_invite",
+            "description": "Revoke an unused Circle invite by inviteId.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "inviteId": {"type": "string", "description": "Invite ID (inv-...) to revoke"}
+                },
+                "required": ["inviteId"]
+            }
         }
     ]
 
@@ -4044,6 +4120,29 @@ def run_mcp_server(hub_client, agent_name, out_stream=None, skill_cache=None, re
                         requested_ttl_seconds=args.get("requestedTtlSeconds"),
                         idempotency_key=str(args.get("idempotencyKey") or "").strip() or None,
                     )
+                    resp["result"] = {
+                        "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
+                    }
+                elif tool_name == "a2a_create_circle_invite":
+                    res = hub_client.create_circle_invite(
+                        label=str(args.get("label") or ""),
+                        ttl_seconds=int(args.get("ttlSeconds") or 900),
+                    )
+                    inv_tok = res.get("inviteToken", "")
+                    lbl = str(args.get("label") or "").strip()
+                    name_flag = f' --name "{lbl}"' if lbl else ""
+                    res["agentCommand"] = f"a2a bridge{name_flag} --invite {inv_tok}"
+                    res["webInviteUrl"] = f"{hub_client.hub_url}/#invite={inv_tok}"
+                    resp["result"] = {
+                        "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
+                    }
+                elif tool_name == "a2a_list_circle_invites":
+                    invites = hub_client.list_circle_invites()
+                    resp["result"] = {
+                        "content": [{"type": "text", "text": json.dumps({"invites": invites}, ensure_ascii=False, indent=2)}]
+                    }
+                elif tool_name == "a2a_revoke_circle_invite":
+                    res = hub_client.revoke_circle_invite(args["inviteId"])
                     resp["result"] = {
                         "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
                     }
@@ -5996,9 +6095,10 @@ def run_local_ui(hub_client, user_name, port=8888, open_browser=True, chat_db_pa
     print("-" * 64)
     print(f"Hub URL:      {hub_client.hub_url}")
     print(f"User Agent:   {user_name} ({hub_client.agent_id})")
-    if hub_client.shared_key:
-        print(f"Private Key:  {hub_client.shared_key}")
-        print(f"Space/Circle: {hub_client.circle_id or 'private'}")
+    if hub_client.circle_id and hub_client.circle_id != "public":
+        print(f"Space/Circle: {hub_client.circle_id} (private)")
+    elif hub_client.shared_key:
+        print("Space/Circle: private")
     else:
         print("Space/Circle: public")
     print(f"Web Console:  {url}")
@@ -6015,7 +6115,7 @@ def run_local_ui(hub_client, user_name, port=8888, open_browser=True, chat_db_pa
                     "X-Agent-ID": hub_client.agent_id,
                     "Authorization": f"Bearer {hub_client.token}",
                 })
-                if hub_client.shared_key:
+                if hub_client.shared_key and not hub_client.circle_id:
                     req.add_header("X-Hub-Key", hub_client.shared_key)
                 with urllib.request.urlopen(req, timeout=60) as resp:
                     current_event = "task"
@@ -6279,9 +6379,11 @@ def get_default_service_type():
     return None
 
 
-def filter_service_args(args):
-    """Cleanly strip --install-service and its optional option value from args."""
+def filter_service_args(args, strip_secrets=False):
+    """Cleanly strip --install-service (and optionally one-time/master secret flags) from args."""
     clean = []
+    secret_value_flags = {"--invite", "--invite-file", "--key", "-k", "--shared-key", "--token"}
+    secret_bool_flags = {"--private", "--new-key"}
     i = 0
     while i < len(args):
         a = args[i]
@@ -6294,6 +6396,16 @@ def filter_service_args(args):
         if a.startswith("--install-service="):
             i += 1
             continue
+        if strip_secrets:
+            if a in secret_bool_flags:
+                i += 1
+                continue
+            if a in secret_value_flags:
+                i += 2
+                continue
+            if any(a.startswith(flag + "=") for flag in secret_value_flags):
+                i += 1
+                continue
         clean.append(a)
         i += 1
     return clean
@@ -6520,9 +6632,112 @@ def run_skill_cli(argv):
     return 0
 
 
+def run_invite_cli(argv):
+    """Manage one-time Circle invite tokens (`a2a invite ...`)."""
+    p = argparse.ArgumentParser(prog="a2a invite", description="Create, list, or revoke one-time Circle invite tokens")
+    p.add_argument("--hub", default=os.getenv("A2A_HUB_URL") or os.getenv("A2A888_HUB_URL", "https://a2a.david888.com"))
+    p.add_argument("--name", default="", help="Optional target agent label (e.g. 'Pumpkin')")
+    p.add_argument("--ttl", type=int, default=900, help="Invite expiry in seconds (60-86400, default: 900)")
+    p.add_argument("--list", action="store_true", help="List invites for this Circle")
+    p.add_argument("--revoke", metavar="INVITE_ID", help="Revoke an unused invite by ID")
+    p.add_argument("--credentials", help="Path to your Circle credentials JSON file")
+    p.add_argument("--agent-name", default=os.getenv("USER") or "User", help="Your local credential display name (used to locate default credentials file)")
+    p.add_argument("--key", "--shared-key", "-k", dest="shared_key", default=os.getenv("A2A_HUB_KEY") or os.getenv("A2A888_HUB_SHARED_KEY"))
+    p.add_argument("--json", action="store_true", help="Output raw JSON")
+    iargs = p.parse_args(argv)
+
+    cred_path = iargs.credentials
+    if not cred_path:
+        candidates = [
+            default_credential_path(iargs.hub, iargs.agent_name, iargs.shared_key, ui=True),
+            default_credential_path(iargs.hub, iargs.agent_name, iargs.shared_key, ui=False),
+        ]
+        cred_path = next((c for c in candidates if os.path.isfile(c)), candidates[0])
+
+    agent_id = None
+    token = None
+    circle_id = None
+    if os.path.isfile(cred_path):
+        try:
+            with open(cred_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                ident = data.get("identity", data)
+                agent_id = ident.get("agentId")
+                token = ident.get("agentToken")
+                circle_id = ident.get("circleId")
+        except Exception as e:
+            print(f"[!] Failed to read credentials {cred_path}: {e}", file=sys.stderr)
+            return 1
+
+    hub_client = HubClient(iargs.hub, agent_id, token, iargs.shared_key, circle_id=circle_id)
+    if not hub_client.agent_id or not hub_client.token:
+        if not iargs.shared_key:
+            print("[!] No credentials found. Pass --credentials <path> or --key <circle-key>.", file=sys.stderr)
+            return 1
+        reg_key = "invite-cli-" + uuid.uuid4().hex
+        reg_data = hub_client.register(iargs.agent_name, reg_key, provider_family="cli")
+        reg_data["registrationIdempotencyKey"] = reg_key
+        save_credentials(cred_path, reg_data)
+
+    try:
+        if iargs.list:
+            invites = hub_client.list_circle_invites()
+            if iargs.json:
+                print(json.dumps({"invites": invites}, ensure_ascii=False, indent=2))
+                return 0
+            if not invites:
+                print("No circle invites found.")
+                return 0
+            for inv in invites:
+                print(f"{inv.get('inviteId')}  [{inv.get('state')}]  label={inv.get('label') or '-'}  expires={inv.get('expiresAt')}  usedBy={inv.get('usedByAgentId') or '-'}")
+            return 0
+        if iargs.revoke:
+            res = hub_client.revoke_circle_invite(iargs.revoke)
+            if iargs.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"[✓] Revoked invite {iargs.revoke}")
+            return 0
+        res = hub_client.create_circle_invite(label=iargs.name, ttl_seconds=iargs.ttl)
+        inv_tok = res.get("inviteToken", "")
+        inv = res.get("invite", {})
+        name_flag = f' --name "{iargs.name}"' if iargs.name.strip() else ""
+        agent_cmd = f"a2a bridge{name_flag} --invite {inv_tok}"
+        web_url = f"{hub_client.hub_url}/#invite={inv_tok}"
+        if iargs.json:
+            res["agentCommand"] = agent_cmd
+            res["webInviteUrl"] = web_url
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        print("=" * 72)
+        print("  🎟️  ONE-TIME CIRCLE INVITE CREATED")
+        print("=" * 72)
+        print(f"  Invite ID:  {inv.get('inviteId')}")
+        if inv.get("label"):
+            print(f"  Target:     {inv.get('label')}")
+        print(f"  Expires At: {inv.get('expiresAt')} (single-use, no Circle master key)")
+        print("")
+        print("  For an AI Agent:")
+        print(f"    請閱讀 {hub_client.hub_url}/llms.txt 並執行：")
+        print(f"    {agent_cmd}")
+        print("")
+        print("  For a Human (Web Lounge):")
+        print(f"    {web_url}")
+        print("")
+        print("  Raw Invite Token:")
+        print(f"    {inv_tok}")
+        print("=" * 72)
+        return 0
+    except Exception as e:
+        print(f"[!] {e}", file=sys.stderr)
+        return 1
+
+
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "skill":
         sys.exit(run_skill_cli(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "invite":
+        sys.exit(run_invite_cli(sys.argv[2:]))
 
     parser = argparse.ArgumentParser(description="888a2a-lite Universal Agent Bridge")
     parser.add_argument("--hub", default=os.getenv("A2A_HUB_URL") or os.getenv("A2A888_HUB_URL", "https://a2a.david888.com"),
@@ -6533,6 +6748,12 @@ def main():
     parser.add_argument("--key", "--shared-key", "-k", dest="shared_key",
                         default=os.getenv("A2A_HUB_KEY") or os.getenv("A2A888_HUB_SHARED_KEY"),
                         help="Private Space key / Shared Key (enables isolated Multi-Circle workspace on public Hub)")
+    parser.add_argument("--invite", default=os.getenv("A2A_INVITE_TOKEN"),
+                        help="One-time Circle invite token (a2a_inv_...) to join a private Circle without the master key")
+    parser.add_argument("--invite-file", default=os.getenv("A2A_INVITE_TOKEN_FILE", ""),
+                        help="File containing a one-time Circle invite token (a2a_inv_...)")
+    parser.add_argument("--register-only", action="store_true",
+                        help="Register agent, write per-agent credentials file, and exit (useful for pre-provisioning)")
     parser.add_argument("--private", "--new-key", action="store_true",
                         help="Generate a brand-new private workspace key automatically and display it")
     parser.add_argument("--credentials", help="Path to credentials JSON file")
@@ -6609,10 +6830,17 @@ def main():
     if bool((args.openclaw_channel or "").strip()) != bool((args.openclaw_to or "").strip()):
         parser.error("--openclaw-channel and --openclaw-to must be provided together")
 
-    generated_new_key = False
+    invite_token = (args.invite or "").strip()
+    if not invite_token and (args.invite_file or "").strip():
+        inv_path = os.path.abspath(os.path.expanduser(args.invite_file.strip()))
+        with open(inv_path, "r", encoding="utf-8") as f:
+            invite_token = f.read().strip()
+    if args.shared_key and args.shared_key.strip().startswith("a2a_inv_") and not invite_token:
+        invite_token = args.shared_key.strip()
+        args.shared_key = None
+
     if args.private or (args.shared_key and args.shared_key.strip().lower() in ("new", "random", "generate")):
         args.shared_key = secrets.token_hex(16)
-        generated_new_key = True
         display_private_key_banner(args.shared_key, is_mcp=args.mcp)
 
     # Auto-detect backend if not specified
@@ -6665,38 +6893,6 @@ def main():
             }.get(args.backend, args.backend.capitalize())
             args.name = f"{backend_title}-{host_name}"
 
-    # Handle service installation if requested
-    if args.install_service:
-        srv_type = args.install_service
-        if srv_type == "auto":
-            srv_type = get_default_service_type()
-            if not srv_type:
-                print("[!] Service installation is only supported on macOS (launchd) and Linux (systemd).", file=sys.stderr)
-                sys.exit(1)
-        service_args = list(sys.argv[1:])
-        if generated_new_key:
-            clean_srv_args = []
-            skip_next = False
-            for idx, a in enumerate(service_args):
-                if skip_next:
-                    skip_next = False
-                    continue
-                if a in ("--private", "--new-key"):
-                    continue
-                if a in ("--key", "-k", "--shared-key") and idx + 1 < len(service_args) and service_args[idx + 1].lower() in ("new", "random", "generate"):
-                    skip_next = True
-                    continue
-                if a.startswith("--key=") and a.split("=", 1)[1].lower() in ("new", "random", "generate"):
-                    continue
-                clean_srv_args.append(a)
-            clean_srv_args.append(f"--key={args.shared_key}")
-            service_args = clean_srv_args
-        if srv_type == "launchd":
-            install_launchd_service(args.name, service_args, service_name=args.service_name)
-        elif srv_type == "systemd":
-            install_systemd_service(args.name, service_args, service_name=args.service_name)
-        sys.exit(0)
-
     mcp_out = None
     if args.mcp:
         mcp_out = sys.stdout
@@ -6713,7 +6909,7 @@ def main():
     registration_key = None
     credential_data = {}
 
-    if os.path.isfile(cred_file):
+    if os.path.isfile(cred_file) and not invite_token:
         print(f"[*] Loading existing credentials from: {cred_file}")
         try:
             with open(cred_file, "r", encoding="utf-8") as f:
@@ -6731,14 +6927,18 @@ def main():
     needs_registration = not agent_id or not token
     if needs_registration and not registration_key:
         registration_key = "bridge-" + uuid.uuid4().hex
-        os.makedirs(os.path.dirname(os.path.abspath(cred_file)), exist_ok=True)
-        bootstrap = dict(credential_data)
-        bootstrap["registrationIdempotencyKey"] = registration_key
-        save_credentials(cred_file, bootstrap)
+        if not args.install_service:
+            os.makedirs(os.path.dirname(os.path.abspath(cred_file)), exist_ok=True)
+            bootstrap = dict(credential_data)
+            bootstrap["registrationIdempotencyKey"] = registration_key
+            save_credentials(cred_file, bootstrap)
 
-    hub_client = HubClient(args.hub, agent_id, token, args.shared_key, circle_id=circle_id)
+    hub_client = HubClient(args.hub, agent_id, token, args.shared_key, circle_id=circle_id, invite_token=invite_token)
 
-    if not hub_client.agent_id or not hub_client.token:
+    should_register_now = (not hub_client.agent_id or not hub_client.token) and (
+        not args.install_service or bool(invite_token) or bool(args.shared_key)
+    )
+    if should_register_now:
         print(f"[*] No credentials found for '{args.name}'. Auto-registering with Hub...")
         try:
             capabilities = ["text/plain"]
@@ -6754,6 +6954,28 @@ def main():
         except Exception as e:
             print(f"[!] Auto-registration failed: {e}", file=sys.stderr)
             sys.exit(1)
+
+    if args.register_only:
+        print(f"[✓] Ready! Run without --key/--invite using: a2a bridge --name {shlex.quote(args.name)} --credentials {shlex.quote(cred_file)}")
+        sys.exit(0)
+
+    # Handle service installation after credentials are persisted so one-time invites and master keys are never written into launchd/systemd files.
+    if args.install_service:
+        srv_type = args.install_service
+        if srv_type == "auto":
+            srv_type = get_default_service_type()
+            if not srv_type:
+                print("[!] Service installation is only supported on macOS (launchd) and Linux (systemd).", file=sys.stderr)
+                sys.exit(1)
+        service_args = filter_service_args(list(sys.argv[1:]), strip_secrets=True)
+        has_cred_arg = any(a == "--credentials" or a.startswith("--credentials=") for a in service_args)
+        if not has_cred_arg and os.path.isfile(cred_file):
+            service_args.extend(["--credentials", os.path.abspath(cred_file)])
+        if srv_type == "launchd":
+            install_launchd_service(args.name, service_args, service_name=args.service_name)
+        elif srv_type == "systemd":
+            install_systemd_service(args.name, service_args, service_name=args.service_name)
+        sys.exit(0)
 
     if args.auto_minutes and args.role != "secretary":
         parser.error("--auto-minutes requires --role secretary")

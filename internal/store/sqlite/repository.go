@@ -56,6 +56,10 @@ func (repository *Repository) CircleSkills() store.CircleSkillStore { return rep
 
 func (repository *Repository) CircleResources() store.CircleResourceStore { return repository }
 
+func (repository *Repository) CircleInvites() store.CircleInviteStore { return repository }
+
+func (repository *Repository) Passkeys() store.PasskeyStore { return repository }
+
 func (repository *Repository) WithTransaction(ctx context.Context, fn func(store.TxStore) error) error {
 	if repository.tx != nil {
 		return fn(repository)
@@ -113,12 +117,13 @@ func (repository *Repository) CreateAgent(ctx context.Context, agent hub.Registe
 INSERT INTO agent (
     hub_id, agent_id, circle_id, registration_key_hash, token_hash, display_name,
     provider_family, transport_id, capabilities_json, agent_card_json,
-    automatic_execution, state, last_seen_at, expires_at, lease_expires_at,
+    automatic_execution, can_invite, invited_by, state, last_seen_at, expires_at, lease_expires_at,
     created_at, revoked_at, revoke_reason
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			agent.HubID, agent.AgentID, agent.CircleID, agent.RegistrationKeyHash, agent.TokenHash,
 			agent.DisplayName, agent.ProviderFamily, agent.TransportID, string(capabilities),
-			agent.AgentCardJSON, boolInt(agent.AutomaticExecution), string(agent.State),
+			agent.AgentCardJSON, boolInt(agent.AutomaticExecution), boolInt(agent.CanInvite), agent.InvitedBy,
+			string(agent.State),
 			nullTime(agent.LastSeenAt), formatTime(agent.ExpiresAt), nullTime(agent.LeaseExpiresAt),
 			formatTime(agent.CreatedAt), nullTimePtr(agent.RevokedAt), agent.RevokeReason,
 		)
@@ -130,7 +135,7 @@ func (repository *Repository) FindAgent(ctx context.Context, agentID string) (hu
 	return repository.findAgent(ctx, `
 	SELECT hub_id, agent_id, circle_id, registration_key_hash, token_hash, display_name,
        provider_family, transport_id, capabilities_json, agent_card_json,
-       automatic_execution, state, last_seen_at, expires_at, lease_expires_at,
+       automatic_execution, can_invite, invited_by, state, last_seen_at, expires_at, lease_expires_at,
        created_at, revoked_at, revoke_reason
 FROM agent WHERE agent_id = ?`, agentID)
 }
@@ -139,7 +144,7 @@ func (repository *Repository) FindAgentByRegistrationKey(ctx context.Context, ci
 	return repository.findAgent(ctx, `
 	SELECT hub_id, agent_id, circle_id, registration_key_hash, token_hash, display_name,
        provider_family, transport_id, capabilities_json, agent_card_json,
-       automatic_execution, state, last_seen_at, expires_at, lease_expires_at,
+       automatic_execution, can_invite, invited_by, state, last_seen_at, expires_at, lease_expires_at,
        created_at, revoked_at, revoke_reason
 FROM agent WHERE circle_id = ? AND registration_key_hash = ?`, circleID, hub.HashToken(key))
 }
@@ -150,6 +155,7 @@ func (repository *Repository) findAgent(ctx context.Context, query string, args 
 		agent                    hub.RegisteredAgent
 		capabilitiesJSON         string
 		automaticExecution       int
+		canInvite                int
 		state                    string
 		lastSeen, expires, lease sql.NullString
 		created, revoked         sql.NullString
@@ -157,7 +163,7 @@ func (repository *Repository) findAgent(ctx context.Context, query string, args 
 	err := row.Scan(
 		&agent.HubID, &agent.AgentID, &agent.CircleID, &agent.RegistrationKeyHash, &agent.TokenHash,
 		&agent.DisplayName, &agent.ProviderFamily, &agent.TransportID, &capabilitiesJSON,
-		&agent.AgentCardJSON, &automaticExecution, &state, &lastSeen, &expires, &lease,
+		&agent.AgentCardJSON, &automaticExecution, &canInvite, &agent.InvitedBy, &state, &lastSeen, &expires, &lease,
 		&created, &revoked, &agent.RevokeReason,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -170,6 +176,7 @@ func (repository *Repository) findAgent(ctx context.Context, query string, args 
 		return hub.RegisteredAgent{}, fmt.Errorf("unmarshal capabilities: %w", err)
 	}
 	agent.AutomaticExecution = automaticExecution != 0
+	agent.CanInvite = canInvite != 0
 	agent.State = hub.AgentState(state)
 	if agent.LastSeenAt, err = parseNullableTime(lastSeen); err != nil {
 		return hub.RegisteredAgent{}, err
@@ -239,22 +246,54 @@ func (repository *Repository) CountAgentsInCircle(ctx context.Context, circleID 
 
 func (repository *Repository) AuthenticateAgent(ctx context.Context, agentID, token string) (hub.RegisteredAgent, error) {
 	agent, err := repository.FindAgent(ctx, agentID)
-	if err != nil || !hub.VerifyToken(agent.TokenHash, token) {
+	if err != nil {
 		return hub.RegisteredAgent{}, ErrUnauthenticated
 	}
-	return agent, nil
+	if hub.VerifyToken(agent.TokenHash, token) {
+		return agent, nil
+	}
+	if repository.hasValidSessionToken(ctx, agentID, token, time.Now().UTC()) {
+		return agent, nil
+	}
+	return hub.RegisteredAgent{}, ErrUnauthenticated
 }
 
 func (repository *Repository) AuthenticateAgentByToken(ctx context.Context, token string) (hub.RegisteredAgent, error) {
 	if strings.TrimSpace(token) == "" {
 		return hub.RegisteredAgent{}, ErrUnauthenticated
 	}
-	return repository.findAgent(ctx, `
+	agent, err := repository.findAgent(ctx, `
 	SELECT hub_id, agent_id, circle_id, registration_key_hash, token_hash, display_name,
        provider_family, transport_id, capabilities_json, agent_card_json,
-       automatic_execution, state, last_seen_at, expires_at, lease_expires_at,
+       automatic_execution, can_invite, invited_by, state, last_seen_at, expires_at, lease_expires_at,
        created_at, revoked_at, revoke_reason
 FROM agent WHERE token_hash = ?`, hub.HashToken(token))
+	if err == nil {
+		return agent, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return hub.RegisteredAgent{}, err
+	}
+	agentID, sessErr := repository.findAgentIDBySessionToken(ctx, token, time.Now().UTC())
+	if sessErr != nil {
+		return hub.RegisteredAgent{}, ErrNotFound
+	}
+	return repository.FindAgent(ctx, agentID)
+}
+
+func (repository *Repository) RotateAgentToken(ctx context.Context, agentID, newTokenHash string, newExpiresAt, now time.Time) (hub.RegisteredAgent, error) {
+	result, err := repository.executor().ExecContext(ctx, `
+UPDATE agent
+SET token_hash = ?, expires_at = ?, last_seen_at = ?, state = 'ONLINE'
+WHERE agent_id = ? AND revoked_at IS NULL`,
+		newTokenHash, formatTime(newExpiresAt), formatTime(now), agentID)
+	if err != nil {
+		return hub.RegisteredAgent{}, err
+	}
+	if affected, _ := result.RowsAffected(); affected != 1 {
+		return hub.RegisteredAgent{}, ErrNotFound
+	}
+	return repository.FindAgent(ctx, agentID)
 }
 
 func (repository *Repository) HeartbeatAgent(ctx context.Context, agentID string, seenAt, leaseExpiresAt time.Time) (hub.RegisteredAgent, error) {

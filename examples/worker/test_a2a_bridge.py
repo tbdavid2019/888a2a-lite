@@ -2310,6 +2310,25 @@ class CircleSharedSkillsTests(unittest.TestCase):
             self.assertEqual(cache.sync_from_hub()["status"], "ok")
             self.assertEqual(len(cache.list_resources()), 4)
 
+    def test_invite_headers_and_service_arg_secret_stripping(self):
+        client = bridge.HubClient("https://a2a.example.com", invite_token="a2a_inv_test123")
+        reg_headers = client._headers(auth=False)
+        self.assertEqual(reg_headers.get("X-Invite-Token"), "a2a_inv_test123")
+        self.assertNotIn("X-Hub-Key", reg_headers)
+
+        # Auto-detect a2a_inv_ passed via shared_key
+        auto_client = bridge.HubClient("https://a2a.example.com", shared_key="a2a_inv_auto456")
+        self.assertIsNone(auto_client.shared_key)
+        self.assertEqual(auto_client.invite_token, "a2a_inv_auto456")
+        self.assertEqual(auto_client._headers(auth=False).get("X-Invite-Token"), "a2a_inv_auto456")
+
+        # filter_service_args strips --install-service and secrets when strip_secrets=True
+        cleaned = bridge.filter_service_args(
+            ["--name", "Pumpkin", "--invite", "a2a_inv_once", "--key=mastersecret", "--private", "--install-service", "launchd"],
+            strip_secrets=True,
+        )
+        self.assertEqual(cleaned, ["--name", "Pumpkin"])
+
 
 def json_item(row):
     import json

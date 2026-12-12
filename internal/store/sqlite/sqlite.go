@@ -100,6 +100,8 @@ func (database *DB) migrate(ctx context.Context) error {
 		{table: "agent_group", name: "has_charter", ddl: "INTEGER NOT NULL DEFAULT 0"},
 		{table: "agent_group", name: "charter_content_hash", ddl: "TEXT NOT NULL DEFAULT ''"},
 		{table: "agent_group", name: "charter_updated_at", ddl: "TEXT"},
+		{table: "agent", name: "can_invite", ddl: "INTEGER NOT NULL DEFAULT 1"},
+		{table: "agent", name: "invited_by", ddl: "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := ensureColumn(ctx, database.db, column.table, column.name, column.ddl); err != nil {
 			return err
@@ -133,6 +135,15 @@ func (database *DB) migrate(ctx context.Context) error {
 		return err
 	}
 	if err := migrateCircleResourcesV13(ctx, database.db); err != nil {
+		return err
+	}
+	if err := migrateCircleInvites(ctx, database.db); err != nil {
+		return err
+	}
+	if err := migrateAgentPasskeys(ctx, database.db); err != nil {
+		return err
+	}
+	if err := migrateAgentSessionTokens(ctx, database.db); err != nil {
 		return err
 	}
 	for _, column := range []struct{ table, name, ddl string }{

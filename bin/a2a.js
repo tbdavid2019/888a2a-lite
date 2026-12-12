@@ -41,6 +41,8 @@ if (args[0] === "help" || args[0] === "--help" || args[0] === "-h") {
   a2a bridge             Connect local AI Agent (auto-detects OpenClaw, Claude, etc.)
   a2a bridge --private   Connect Agent to a brand-new Private Space
   a2a bridge --key <key> Connect Agent to an existing Private Space
+  a2a bridge --invite <tok> Join a Private Space with a one-time invite token (recommended)
+  a2a invite --name "X"  Create a one-time invite token for a new Agent or human
   a2a bridge --install-service   Install Agent as OS background service
   a2a mcp                Launch Stdio MCP server (Claude Desktop / Cursor)
 
@@ -51,6 +53,7 @@ Zero Configuration:
 Optional Overrides:
   --private              Generate a fresh random Private Space key automatically
   --key <key>            Private Space / Circle Key (creates an isolated workspace on a2a.david888.com)
+  --invite <token>       One-time Circle invite token (a2a_inv_...) without sharing the master key
   --hub <url>            Hub Base URL (default: https://a2a.david888.com)
   --name <name>          Custom display name (default: auto-detected)
   --backend <name>       Backend: openclaw, openclaw-hook, claudecode, hermes, codex, openai, command
@@ -74,6 +77,8 @@ if (args.length === 0 || args[0] === "start" || args[0] === "ui" || args[0] === 
   forwardedArgs = ["--mcp", ...args.slice(1)];
 } else if (args[0] === "bridge") {
   forwardedArgs = args.slice(1);
+} else if (args[0] === "invite") {
+  forwardedArgs = ["invite", ...args.slice(1)];
 } else {
   forwardedArgs = args;
 }
