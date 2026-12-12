@@ -444,16 +444,18 @@ func parseCOSEPublicKey(raw []byte) (any, int, error) {
 		}
 		xBytes, ok1 := bytesFromMap(m, -2)
 		yBytes, ok2 := bytesFromMap(m, -3)
-		if !ok1 || !ok2 || len(xBytes) == 0 || len(yBytes) == 0 {
-			return nil, 0, errors.New("missing EC2 coordinates")
+		if !ok1 || !ok2 || len(xBytes) == 0 || len(yBytes) == 0 || len(xBytes) > 32 || len(yBytes) > 32 {
+			return nil, 0, errors.New("missing or invalid EC2 coordinates")
 		}
-		x := new(big.Int).SetBytes(xBytes)
-		y := new(big.Int).SetBytes(yBytes)
-		curve := elliptic.P256()
-		if !curve.IsOnCurve(x, y) {
+		uncompressed := make([]byte, 65)
+		uncompressed[0] = 0x04
+		copy(uncompressed[1+(32-len(xBytes)):33], xBytes)
+		copy(uncompressed[33+(32-len(yBytes)):65], yBytes)
+		pubKey, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), uncompressed)
+		if err != nil {
 			return nil, 0, errors.New("EC2 point is not on P-256")
 		}
-		return &ecdsa.PublicKey{Curve: curve, X: x, Y: y}, AlgES256, nil
+		return pubKey, AlgES256, nil
 	case kty == 3 && alg == AlgRS256:
 		nBytes, ok1 := bytesFromMap(m, -1)
 		eBytes, ok2 := bytesFromMap(m, -2)
