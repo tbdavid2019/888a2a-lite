@@ -30,6 +30,7 @@
 - 依據 **Codex CLI + OpenCode CLI** 雙重獨立 Code Review 補強安全性與邊界處理：
   - **Passkey 交易原子性與防重放**：`CompletePasskeyLogin` 與 `DeletePasskey` 全面收斂至單一 SQLite 交易（原子驗證憑證存在、`sign_count` 單調遞增、展延過期 `agent.expires_at` 並簽發裝置 Session Token；移除 Passkey 同步撤銷對應裝置 Session）；補強 `storedSignCount > 0` 回報 `0` 之複製偵測、`FindCircle` 失敗 fail-closed 與 RSA 公鑰指數校驗。
   - **邀請碼與前端安全修復**：移除 `?invite=` URL Query 接收僅保留 Header 傳遞、管理員建立邀請碼比照阻擋 `public` Circle、邀請上限檢查改為交易原子執行；補齊 `chat.html` 遺漏之 `escapeHtml`、POSIX 單引號／`shlex.quote` 轉義 `--name` 防止 Shell 展開、消除重複 `signalUnknownCredential` 呼叫、於連線建立時中止背景 Conditional UI，並同步更新 `README.md`、`README_en.md` 與 `skills/a2a-client/SKILL.md`。
+- 修復瀏覽器實測 Passkey 綁定／登入時回報 `request body is invalid` 的問題：瀏覽器原生 `PublicKeyCredential.toJSON()` 會附帶 `authenticatorAttachment`、`clientExtensionResults` 等標準欄位，原嚴格解碼器 `DisallowUnknownFields()` 會將其拒絕；改為替 `/hub/v1/passkeys/*/verify` 實作支援擴充欄位的 `decodeWebAuthnJSON` 並強化 `chat.html` 成功／失敗狀態提示。
 
 ## 2026-11-18
 
