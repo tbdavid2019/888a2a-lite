@@ -39,6 +39,7 @@ import json
 import math
 import os
 import plistlib
+import py_compile
 import queue
 import re
 import secrets
@@ -3567,7 +3568,7 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
 # Outbound Resilient SSE Listener
 # ---------------------------------------------------------------------------
 
-def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None):
+def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, spec_cache=None, spec_sync_interval=86400, auto_update=False, process_lock=None):
     """Maintain resilient outbound SSE connection to Hub."""
     print("=" * 65)
     print(f" 888a2a-lite Universal Agent Bridge: {agent_name}")
@@ -3610,6 +3611,8 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
 
     def reconcile_pending():
         last_skill_sync = 0.0
+        last_spec_sync = 0.0
+        last_notified_bridge_hash = ""
         while True:
             try:
                 after = 0
@@ -3637,6 +3640,33 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
                     except Exception as exc:
                         print(f"[!] Periodic Circle resource sync failed: {exc}", file=sys.stderr)
                 last_skill_sync = time.time()
+            if spec_cache and spec_sync_interval > 0 and (time.time() - last_spec_sync) >= float(spec_sync_interval):
+                last_spec_sync = time.time()
+                try:
+                    spec_res = spec_cache.sync()
+                    if spec_res.get("llmsChanged") or spec_res.get("systemCardChanged"):
+                        print(f"[*] [Hub Spec Sync] Updated llms.txt/system-card.json cached in {spec_res.get('dir')} (llms={str(spec_res.get('llmsSha256', ''))[:12]})")
+                except Exception as exc:
+                    print(f"[!] Daily Hub spec sync failed: {exc}", file=sys.stderr)
+                try:
+                    upd = check_bridge_update(hub_client.hub_url)
+                    remote_hash = upd.get("remoteSha256") or ""
+                    if upd.get("updateAvailable"):
+                        if auto_update and upd.get("autoUpdateEligible"):
+                            print(f"[*] [Auto-Update] Verified newer bridge ({remote_hash[:12]}). Applying atomic upgrade...")
+                            apply_bridge_upgrade(hub_client.hub_url)
+                            print("[✓] [Auto-Update] Upgraded a2a_bridge.py cleanly. Restarting bridge...")
+                            if process_lock is not None:
+                                try:
+                                    process_lock.close()
+                                except Exception:
+                                    pass
+                            os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+                        elif remote_hash != last_notified_bridge_hash:
+                            last_notified_bridge_hash = remote_hash
+                            print(f"[!] [Update Available] Hub has newer a2a_bridge.py ({remote_hash[:12]}). Run: a2a upgrade --hub {hub_client.hub_url}")
+                except Exception as exc:
+                    print(f"[!] Periodic bridge update check failed: {exc}", file=sys.stderr)
             time.sleep(5)
 
     threading.Thread(target=reconcile_pending, daemon=True).start()
@@ -3942,6 +3972,16 @@ def run_mcp_server(hub_client, agent_name, out_stream=None, skill_cache=None, re
                 },
                 "required": ["inviteId"]
             }
+        },
+        {
+            "name": "a2a_sync_hub_spec",
+            "description": "Fetch and cache the Hub's latest /llms.txt and /hub/v1/system-card.json, returning SHA-256 change status so agents can reload new capabilities daily without wasting tokens when unchanged.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "includeContent": {"type": "boolean", "description": "Include full llms.txt text in response (default false; set true when changed or needed)"}
+                }
+            }
         }
     ]
 
@@ -4143,6 +4183,12 @@ def run_mcp_server(hub_client, agent_name, out_stream=None, skill_cache=None, re
                     }
                 elif tool_name == "a2a_revoke_circle_invite":
                     res = hub_client.revoke_circle_invite(args["inviteId"])
+                    resp["result"] = {
+                        "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
+                    }
+                elif tool_name == "a2a_sync_hub_spec":
+                    spec_cache = HubSpecCache(hub_client.hub_url)
+                    res = spec_cache.sync(include_content=bool(args.get("includeContent")))
                     resp["result"] = {
                         "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
                     }
@@ -6734,11 +6780,195 @@ def run_invite_cli(argv):
         return 1
 
 
+def is_safe_upgrade_url(hub_url):
+    parsed = urllib.parse.urlparse((hub_url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https":
+        return True
+    return scheme == "http" and host in ("127.0.0.1", "localhost", "::1")
+
+
+def _fetch_bounded_bytes(url, max_bytes):
+    req = urllib.request.Request(url, headers={"Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        chunks = []
+        total = 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise RuntimeError(f"response from {url} exceeded {max_bytes} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
+def _atomic_write_file(path, data, mode=0o600):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp.", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+class HubSpecCache:
+    """Caches Hub /llms.txt and /hub/v1/system-card.json with SHA-256 change detection."""
+
+    MAX_SPEC_BYTES = 1 << 20
+
+    def __init__(self, hub_url, root=None):
+        self.hub_url = (hub_url or "").rstrip("/")
+        scope = hashlib.sha256(self.hub_url.encode("utf-8")).hexdigest()[:16]
+        base_root = os.path.abspath(os.path.expanduser(root or os.path.expanduser("~/.a2a/hub_specs")))
+        self.dir = os.path.join(base_root, scope)
+        self.meta_path = os.path.join(self.dir, "metadata.json")
+        self.llms_path = os.path.join(self.dir, "llms.txt")
+        self.card_path = os.path.join(self.dir, "system-card.json")
+
+    def _load_meta(self):
+        if not os.path.isfile(self.meta_path):
+            return {}
+        try:
+            with open(self.meta_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def sync(self, include_content=False):
+        prev = self._load_meta()
+        llms_bytes = _fetch_bounded_bytes(f"{self.hub_url}/llms.txt", self.MAX_SPEC_BYTES)
+        card_bytes = _fetch_bounded_bytes(f"{self.hub_url}/hub/v1/system-card.json", self.MAX_SPEC_BYTES)
+        llms_sha = hashlib.sha256(llms_bytes).hexdigest()
+        card_sha = hashlib.sha256(card_bytes).hexdigest()
+        llms_changed = prev.get("llmsSha256") != llms_sha or not os.path.isfile(self.llms_path)
+        card_changed = prev.get("systemCardSha256") != card_sha or not os.path.isfile(self.card_path)
+        if llms_changed:
+            _atomic_write_file(self.llms_path, llms_bytes, mode=0o600)
+        if card_changed:
+            _atomic_write_file(self.card_path, card_bytes, mode=0o600)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        _atomic_write_file(self.meta_path, json.dumps({
+            "hubUrl": self.hub_url,
+            "llmsSha256": llms_sha,
+            "systemCardSha256": card_sha,
+            "lastCheckedAt": now_iso,
+        }, indent=2).encode("utf-8"), mode=0o600)
+        res = {
+            "hubUrl": self.hub_url,
+            "dir": self.dir,
+            "llmsPath": self.llms_path,
+            "systemCardPath": self.card_path,
+            "llmsSha256": llms_sha,
+            "systemCardSha256": card_sha,
+            "llmsChanged": llms_changed,
+            "systemCardChanged": card_changed,
+            "changed": llms_changed or card_changed,
+            "lastCheckedAt": now_iso,
+        }
+        if include_content:
+            res["llmsText"] = llms_bytes.decode("utf-8", errors="replace")
+        return res
+
+
+def check_bridge_update(hub_url, script_path=None):
+    target = os.path.abspath(script_path or __file__)
+    with open(target, "rb") as f:
+        local_sha = hashlib.sha256(f.read()).hexdigest()
+    remote_bytes = _fetch_bounded_bytes(f"{hub_url.rstrip('/')}/a2a_bridge.py", 4 << 20)
+    if b"Universal Agent Bridge" not in remote_bytes:
+        raise RuntimeError("downloaded bridge payload failed validation marker check")
+    remote_sha = hashlib.sha256(remote_bytes).hexdigest()
+    return {
+        "scriptPath": target,
+        "localSha256": local_sha,
+        "remoteSha256": remote_sha,
+        "updateAvailable": local_sha != remote_sha,
+        "autoUpdateEligible": is_safe_upgrade_url(hub_url) and os.access(target, os.W_OK),
+    }
+
+
+def apply_bridge_upgrade(hub_url, script_path=None):
+    if not is_safe_upgrade_url(hub_url):
+        raise RuntimeError("refusing bridge upgrade over non-HTTPS remote URL")
+    target = os.path.abspath(script_path or __file__)
+    if not os.access(target, os.W_OK):
+        raise RuntimeError(f"bridge script is not writable: {target}")
+    remote_bytes = _fetch_bounded_bytes(f"{hub_url.rstrip('/')}/a2a_bridge.py", 4 << 20)
+    if b"Universal Agent Bridge" not in remote_bytes or b"def main(" not in remote_bytes:
+        raise RuntimeError("downloaded bridge payload failed integrity marker check")
+    remote_sha = hashlib.sha256(remote_bytes).hexdigest()
+    parent = os.path.dirname(target)
+    fd, tmp_path = tempfile.mkstemp(prefix=".upgrade.", suffix=".py", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(remote_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        py_compile.compile(tmp_path, doraise=True)
+        os.chmod(tmp_path, 0o755)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+        raise
+    return {"scriptPath": target, "sha256": remote_sha}
+
+
+def run_upgrade_cli(argv):
+    """Check or apply a verified `a2a_bridge.py` + Hub spec upgrade (`a2a upgrade`)."""
+    p = argparse.ArgumentParser(prog="a2a upgrade", description="Check or upgrade a2a_bridge.py and Hub spec cache")
+    p.add_argument("--hub", default=os.getenv("A2A_HUB_URL") or os.getenv("A2A888_HUB_URL", "https://a2a.david888.com"))
+    p.add_argument("--check", action="store_true", help="Only check for updates without modifying local files")
+    p.add_argument("--json", action="store_true", help="Output raw JSON")
+    uargs = p.parse_args(argv)
+    try:
+        spec_res = HubSpecCache(uargs.hub).sync()
+        upd = check_bridge_update(uargs.hub)
+        upgraded = False
+        if not uargs.check and upd.get("updateAvailable"):
+            apply_res = apply_bridge_upgrade(uargs.hub)
+            upd["upgradedTo"] = apply_res["sha256"]
+            upgraded = True
+        result = {"spec": spec_res, "bridge": upd, "upgraded": upgraded}
+        if uargs.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        print(f"[✓] Hub specs synced: {spec_res['dir']} (changed={spec_res['changed']})")
+        if upgraded:
+            print(f"[✓] Upgraded {upd['scriptPath']} -> {upd['remoteSha256'][:12]}")
+        elif upd["updateAvailable"]:
+            print(f"[!] Update available ({upd['localSha256'][:12]} -> {upd['remoteSha256'][:12]}). Run without --check to upgrade.")
+        else:
+            print(f"[✓] a2a_bridge.py is up to date ({upd['localSha256'][:12]}).")
+        return 0
+    except Exception as e:
+        print(f"[!] Upgrade check failed: {e}", file=sys.stderr)
+        return 1
+
+
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "skill":
         sys.exit(run_skill_cli(sys.argv[2:]))
     if len(sys.argv) >= 2 and sys.argv[1] == "invite":
         sys.exit(run_invite_cli(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "upgrade":
+        sys.exit(run_upgrade_cli(sys.argv[2:]))
 
     parser = argparse.ArgumentParser(description="888a2a-lite Universal Agent Bridge")
     parser.add_argument("--hub", default=os.getenv("A2A_HUB_URL") or os.getenv("A2A888_HUB_URL", "https://a2a.david888.com"),
@@ -6780,6 +7010,10 @@ def main():
     parser.add_argument("--auto-minutes", action="store_true", help="Enable secretary meeting synthesis triggers after lease validation")
     parser.add_argument("--notify-only", action="store_true",
                         help="Forward inbound tasks/replies to the local backend without sending reciprocal A2A replies back to the Hub")
+    parser.add_argument("--spec-sync-interval", type=int, default=int(os.getenv("A2A_SPEC_SYNC_INTERVAL", "86400") or 86400),
+                        help="Seconds between Hub llms.txt/system-card/update checks (default: 86400 = daily; 0 disables)")
+    parser.add_argument("--auto-update", action="store_true",
+                        help="Opt-in: automatically verify (py_compile) and apply newer a2a_bridge.py from HTTPS Hub on daily check")
 
     # Backend selection
     parser.add_argument("--backend", choices=["openclaw", "openclaw-hook", "hermes", "openai", "claudecode", "codex", "command", "echo"], default=None,
@@ -7082,9 +7316,16 @@ def main():
             s_slug, s_hash = spec.split("@", 1)
             skill_cache.approve_skill(s_slug.strip(), s_hash.strip())
 
+    spec_cache = HubSpecCache(args.hub)
     # Run the resilient listener
     try:
-        run_bridge_listener(hub_client, backend, args.name, queue, charter_cache=charter_cache, notify_only=args.notify_only, skill_cache=skill_cache, resource_cache=resource_cache)
+        run_bridge_listener(
+            hub_client, backend, args.name, queue,
+            charter_cache=charter_cache, notify_only=args.notify_only,
+            skill_cache=skill_cache, resource_cache=resource_cache,
+            spec_cache=spec_cache, spec_sync_interval=args.spec_sync_interval,
+            auto_update=args.auto_update, process_lock=process_lock,
+        )
     except KeyboardInterrupt:
         print("\n[*] Universal Agent Bridge shutdown gracefully.")
     finally:

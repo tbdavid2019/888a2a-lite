@@ -2340,6 +2340,44 @@ class CircleSharedSkillsTests(unittest.TestCase):
         )
         self.assertEqual(cleaned, ["--name", "Pumpkin"])
 
+    def test_hub_spec_cache_and_verified_upgrade(self):
+        with tempfile.TemporaryDirectory() as directory:
+            spec_root = os.path.join(directory, "specs")
+            script_copy = os.path.join(directory, "a2a_bridge_copy.py")
+            with open(script_copy, "wb") as f:
+                f.write(b"# old Universal Agent Bridge\ndef main():\n    pass\n")
+            new_bridge_code = b"#!/usr/bin/env python3\n# Universal Agent Bridge v2\ndef main():\n    return 0\n"
+
+            def fake_fetch(url, max_bytes):
+                if url.endswith("/llms.txt"):
+                    return b"# llms v1"
+                if url.endswith("/system-card.json"):
+                    return b'{"version":"1"}'
+                if url.endswith("/a2a_bridge.py"):
+                    return new_bridge_code
+                raise AssertionError(url)
+
+            with mock.patch.object(bridge, "_fetch_bounded_bytes", side_effect=fake_fetch):
+                cache = bridge.HubSpecCache("https://a2a.example.com", root=spec_root)
+                first = cache.sync(include_content=True)
+                self.assertTrue(first["changed"])
+                self.assertEqual(first["llmsText"], "# llms v1")
+                second = cache.sync()
+                self.assertFalse(second["changed"])
+
+                status = bridge.check_bridge_update("https://a2a.example.com", script_path=script_copy)
+                self.assertTrue(status["updateAvailable"])
+                self.assertTrue(status["autoUpdateEligible"])
+
+                res = bridge.apply_bridge_upgrade("https://a2a.example.com", script_path=script_copy)
+                self.assertEqual(len(res["sha256"]), 64)
+                with open(script_copy, "rb") as f:
+                    self.assertEqual(f.read(), new_bridge_code)
+
+            # Non-HTTPS remote URL must be refused for auto/apply upgrade
+            with self.assertRaises(RuntimeError):
+                bridge.apply_bridge_upgrade("http://a2a.example.com", script_path=script_copy)
+
 
 def json_item(row):
     import json
