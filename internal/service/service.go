@@ -45,10 +45,10 @@ type HubStatus struct {
 }
 
 type Service struct {
-	store          store.Store
-	config         config.Config
-	operatorHash   string
-	now            func() time.Time
+	store              store.Store
+	config             config.Config
+	operatorHash       string
+	now                func() time.Time
 	broker             *hub.InboxEventBroker
 	circleResolver     circle.Resolver
 	circleMu           sync.Mutex

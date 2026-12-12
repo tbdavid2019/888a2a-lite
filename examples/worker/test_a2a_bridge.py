@@ -544,20 +544,31 @@ class DurableBridgeTests(unittest.TestCase):
                 self.assertEqual(listener.call_args.args[0].shared_key, "f00ba41234567890abcdef1234567890")
                 self.assertIn("NEW PRIVATE SPACE KEY GENERATED", buf.getvalue())
 
-    def test_main_install_service_with_private_flag_propagates_concrete_key(self):
-        with mock.patch.object(bridge, "install_launchd_service") as install_launchd, \
-             mock.patch.object(bridge, "get_default_service_type", return_value="launchd"), \
-             mock.patch.object(bridge.secrets, "token_hex", return_value="f00ba41234567890abcdef1234567890"), \
-             mock.patch("sys.stdout", io.StringIO()), \
-             mock.patch.object(bridge.sys, "argv", ["bridge", "--backend", "echo", "--name", "A", "--private", "--install-service"]):
-            try:
-                bridge.main()
-            except SystemExit:
-                pass
-            self.assertTrue(install_launchd.called)
-            passed_args = install_launchd.call_args[0][1]
-            self.assertNotIn("--private", passed_args)
-            self.assertIn("--key=f00ba41234567890abcdef1234567890", passed_args)
+    def test_main_install_service_with_private_flag_persists_credentials_and_strips_secret(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cred_path = os.path.join(directory, "cred_private.json")
+            def fake_register(client, name, reg_key, **kwargs):
+                client.agent_id = "agent-priv-1"
+                client.token = "tok-priv-1"
+                client.circle_id = "circle-priv-1"
+                return {"identity": {"agentId": "agent-priv-1", "agentToken": "tok-priv-1", "circleId": "circle-priv-1"}}
+            with mock.patch.object(bridge.HubClient, "register", fake_register), \
+                 mock.patch.object(bridge, "default_credential_path", return_value=cred_path), \
+                 mock.patch.object(bridge, "install_launchd_service") as install_launchd, \
+                 mock.patch.object(bridge, "get_default_service_type", return_value="launchd"), \
+                 mock.patch.object(bridge.secrets, "token_hex", return_value="f00ba41234567890abcdef1234567890"), \
+                 mock.patch("sys.stdout", io.StringIO()), \
+                 mock.patch.object(bridge.sys, "argv", ["bridge", "--backend", "echo", "--name", "A", "--private", "--install-service"]):
+                try:
+                    bridge.main()
+                except SystemExit:
+                    pass
+                self.assertTrue(install_launchd.called)
+                passed_args = install_launchd.call_args[0][1]
+                self.assertNotIn("--private", passed_args)
+                self.assertFalse(any("f00ba41234567890abcdef1234567890" in a for a in passed_args))
+                self.assertIn("--credentials", passed_args)
+                self.assertIn(os.path.abspath(cred_path), passed_args)
 
     def test_systemd_failures_raise(self):
         with tempfile.TemporaryDirectory() as directory:
