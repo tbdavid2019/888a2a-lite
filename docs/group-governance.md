@@ -105,8 +105,9 @@ $$\text{Local Safety Policy} > \text{Human-approved Group Charter} > \text{Untru
 ### 會話生命週期與不可變截斷邊界（Immutable Cutoff Revision）
 1. 觸發議事總結時，Hub 建立一筆 `MeetingSession` 紀錄，其 `cutoffRevision` 為觸發當下該群組的最新訊息序號。
 2. 該截斷序號為**不可變邊界（Immutable Boundary）**，確保後續產生的發言不會影響本次紀要範疇。
-3. Hub 自動向當前持有有效租約的自治秘書派發 `MEETING_SYNTHESIS` 任務（包含 `groupId`, `sessionId`, `startRevision`, `cutoffRevision`, `charterVersion`）。
-4. 會話相關 HTTP 端點：
+3. Hub 自動向當前持有有效租約的自治秘書派發 `MEETING_SYNTHESIS` 任務（包含 `groupId`, `sessionId`, `epoch`, `startRevision`, `cutoffRevision`, `charterVersion`）。
+4. 若秘書於合成階段離線或遭替換，重新任命新秘書時將自動以遞增後的 `epoch` 向新任秘書重派未結案之 `SYNTHESIZING` 會話；非管理員秘書呼叫結案端點時必須附帶吻合當前租約之 `epoch`。
+5. 會話相關 HTTP 端點：
 - `POST /hub/v1/groups/{groupId}/sessions`：OWNER／ADMIN 開啟會議會話（須提供 `triggerMessageId` 或 `idempotencyKey`）。
 - `POST /hub/v1/groups/{groupId}/sessions/{sessionId}/conclude`：活躍秘書或 OWNER／ADMIN 結案會話並登錄決議與行動數。
 - `GET /hub/v1/groups/{groupId}/sessions`：列出群組的所有會議會話歷史。

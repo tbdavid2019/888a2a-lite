@@ -757,6 +757,12 @@ class HubClient:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def get_meeting_session(self, group_id, session_id):
+        url = f"{self.hub_url}/hub/v1/groups/{urllib.parse.quote(group_id, safe='')}/sessions/{urllib.parse.quote(session_id, safe='')}"
+        req = urllib.request.Request(url, headers=self._headers())
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
     def renew_group_secretary(self, group_id, epoch, lease_seconds=3600):
         url = f"{self.hub_url}/hub/v1/groups/{urllib.parse.quote(group_id, safe='')}/secretary/renew"
         payload = json.dumps({
@@ -943,6 +949,40 @@ class SecretaryWorkStore:
                 WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ?
             """, (hub_id, circle_id, group_id, session_id))
 
+    def finalize_concluded_minutes(self, hub_id, circle_id, group_id, session_id, summary_text, rendered_md, max_attempts=5):
+        exports = [("MARKDOWN", rendered_md)]
+        webhook_url = os.getenv("A2A_EXPORT_WEBHOOK_URL", "").strip()
+        if webhook_url:
+            exports.append(("WEBHOOK", json.dumps({"sessionId": session_id, "summary": summary_text, "markdown": rendered_md})))
+        wiki_url = os.getenv("A2A_EXPORT_WIKI_URL", "").strip()
+        if wiki_url:
+            exports.append(("WIKI", rendered_md))
+        github_url = os.getenv("A2A_EXPORT_GITHUB_URL", "").strip()
+        if github_url:
+            exports.append(("GITHUB", rendered_md))
+
+        now = datetime.now(timezone.utc).isoformat()
+        with self._get_conn() as conn:
+            conn.execute("""
+                UPDATE group_minutes SET hub_concluded = 1
+                WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ?
+            """, (hub_id, circle_id, group_id, session_id))
+            for provider, payload in exports:
+                idem_key = f"export-{group_id}-{session_id}-{provider.lower()}"
+                existing = conn.execute("""
+                    SELECT 1 FROM export_outbox
+                    WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND idempotency_key = ?
+                """, (hub_id, circle_id, group_id, idem_key)).fetchone()
+                if existing:
+                    continue
+                payload_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+                job_id = f"job-{provider.lower()}-{uuid.uuid4().hex[:8]}"
+                conn.execute("""
+                    INSERT INTO export_outbox
+                    (hub_id, circle_id, group_id, session_id, job_id, provider, payload, payload_hash, idempotency_key, attempts, max_attempts, next_retry_at, state, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'PENDING', ?, ?)
+                """, (hub_id, circle_id, group_id, session_id, job_id, provider, payload, payload_hash, idem_key, max_attempts, now, now, now))
+
     def delete_minutes(self, hub_id, circle_id, group_id, session_id):
         with self._get_conn() as conn:
             conn.execute("""
@@ -966,7 +1006,7 @@ class SecretaryWorkStore:
         now = datetime.now(timezone.utc).isoformat()
         locked_val = 1 if synth_locked else 0
         with self._get_conn() as conn:
-            conn.execute("""
+            parent_cur = conn.execute("""
                 INSERT INTO group_minutes
                 (hub_id, circle_id, group_id, session_id, charter_version, start_revision, cutoff_revision, summary, rendered_markdown, model_version, synth_locked, hub_concluded, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
@@ -981,6 +1021,8 @@ class SecretaryWorkStore:
                     created_at = excluded.created_at
                 WHERE group_minutes.hub_concluded = 0 AND group_minutes.synth_locked = 0
             """, (hub_id, circle_id, group_id, session_id, charter_version, start_rev, cutoff_rev, summary, rendered_md, model_version, locked_val, now))
+            if parent_cur.rowcount != 1:
+                return False
 
             for d in decisions:
                 did = d.get("id") or f"dec-{hashlib.sha256(str(d.get('title', '')).encode()).hexdigest()[:8]}"
@@ -1029,6 +1071,7 @@ class SecretaryWorkStore:
                         content_hash = excluded.content_hash
                     WHERE group_action_items.status = 'DRAFT'
                 """, (hub_id, circle_id, group_id, session_id, aid, title, assignee, deadline, src_ids, r_start, r_end, content_hash, now))
+            return True
 
     def approve_decision(self, hub_id, circle_id, group_id, session_id, decision_id, actor_agent_id, confirm=True):
         new_status = 'CONFIRMED' if confirm else 'REJECTED'
@@ -1050,8 +1093,8 @@ class SecretaryWorkStore:
                 SET status = ?, needs_review = 0, claim_expires_at = NULL, approved_by = ?, approved_at = ?
                 WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND action_id = ?
                   AND status IN ('DRAFT', 'APPROVED')
-                  AND needs_review <> 2
-            """, (new_status, actor_agent_id, now, hub_id, circle_id, group_id, session_id, action_id))
+                  AND (needs_review <> 2 OR COALESCE(claim_expires_at, '') < ?)
+            """, (new_status, actor_agent_id, now, hub_id, circle_id, group_id, session_id, action_id, now))
             return cur.rowcount > 0
 
     def dispatch_action_item(self, hub_id, circle_id, group_id, session_id, action_id, hub_client):
@@ -1608,19 +1651,6 @@ def _verify_active_secretary_lease(hub_client, group_id, expected_epoch):
     return True
 
 
-def _enqueue_minutes_exports(work_store, hub_id, circle_id, group_id, session_id, summary_text, rendered_md):
-    work_store.enqueue_export(hub_id, circle_id, group_id, session_id, "MARKDOWN", rendered_md)
-    webhook_url = os.getenv("A2A_EXPORT_WEBHOOK_URL", "").strip()
-    if webhook_url:
-        work_store.enqueue_export(hub_id, circle_id, group_id, session_id, "WEBHOOK", json.dumps({"sessionId": session_id, "summary": summary_text, "markdown": rendered_md}))
-    wiki_url = os.getenv("A2A_EXPORT_WIKI_URL", "").strip()
-    if wiki_url:
-        work_store.enqueue_export(hub_id, circle_id, group_id, session_id, "WIKI", rendered_md)
-    github_url = os.getenv("A2A_EXPORT_GITHUB_URL", "").strip()
-    if github_url:
-        work_store.enqueue_export(hub_id, circle_id, group_id, session_id, "GITHUB", rendered_md)
-
-
 def _synthesize_and_persist_minutes(
     hub_client, backend, work_store, hub_id, circle_id, group_id, session_id,
     start_rev, cutoff_rev, charter_version, expected_epoch, charter_cache=None,
@@ -1710,12 +1740,16 @@ def _synthesize_and_persist_minutes(
 
     raw_model = getattr(backend, "agent_name", None)
     model_version = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else backend.__class__.__name__
-    work_store.save_minutes(
+    saved = work_store.save_minutes(
         hub_id, circle_id, group_id, session_id, charter_version, start_rev, cutoff_rev,
         summary_text, rendered_md, model_version, parsed["decisions"], parsed["actionItems"],
         synth_locked=1,
     )
-    _enqueue_minutes_exports(work_store, hub_id, circle_id, group_id, session_id, summary_text, rendered_md)
+    if not saved:
+        locked_existing = work_store.get_minutes(hub_id, circle_id, group_id, session_id)
+        if locked_existing:
+            print(f"[*] [Secretary] Session '{session_id}' minutes already locked cleanly; using canonical stored synthesis.")
+            return locked_existing
     print(f"[✓] [Secretary] Persisted draft minutes to work.db (Decisions: {decisions_cnt}, Actions: {actions_cnt}).")
     return {
         "summary": summary_text,
@@ -1768,19 +1802,35 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
         conclude_kwargs = {"summary": summary_text, "decisions": decisions_cnt, "actions": actions_cnt}
         if expected_epoch is not None:
             conclude_kwargs["epoch"] = int(expected_epoch)
+        concluded_on_hub = False
         try:
             hub_client.conclude_meeting_session(group_id, session_id, **conclude_kwargs)
+            concluded_on_hub = True
         except urllib.error.HTTPError as he:
-            if he.code in (403, 404, 409, 410):
+            if he.code in (403, 409) and callable(getattr(hub_client, "get_meeting_session", None)):
+                try:
+                    live_sess = hub_client.get_meeting_session(group_id, session_id)
+                    if isinstance(live_sess, dict) and live_sess.get("state") == "CONCLUDED":
+                        concluded_on_hub = True
+                        print(f"[*] [Secretary] Reconciled session '{session_id}' as CONCLUDED on Hub after HTTP {he.code}; preserving local minutes.")
+                except urllib.error.HTTPError as ghe:
+                    if ghe.code not in (403, 404, 410):
+                        raise SecretaryDeliveryRetryError(f"Transient HTTP {ghe.code} reconciling session '{session_id}': {ghe}") from ghe
+                except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as gexc:
+                    raise SecretaryDeliveryRetryError(f"Transient error reconciling session '{session_id}': {gexc}") from gexc
+            elif he.code not in (404, 410):
+                raise SecretaryDeliveryRetryError(f"Transient HTTP {he.code} concluding session '{session_id}': {he}") from he
+            if not concluded_on_hub:
                 print(f"[!] [Secretary] Hub rejected session conclude for '{session_id}' (HTTP {he.code}); rolling back local draft minutes cleanly.")
                 work_store.delete_minutes(hub_id, circle_id, group_id, session_id)
                 queue.finish(seq)
                 return
-            raise SecretaryDeliveryRetryError(f"Transient HTTP {he.code} concluding session '{session_id}': {he}") from he
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise SecretaryDeliveryRetryError(f"Transient error concluding session '{session_id}': {exc}") from exc
-        work_store.mark_minutes_concluded(hub_id, circle_id, group_id, session_id)
-        print(f"[✓] [Secretary] Concluded meeting session '{session_id}' on Hub.")
+
+    work_store.finalize_concluded_minutes(hub_id, circle_id, group_id, session_id, summary_text, rendered_md)
+    if not already_concluded:
+        print(f"[✓] [Secretary] Concluded meeting session '{session_id}' on Hub and committed export outbox.")
 
     try:
         export_results = work_store.process_export_outbox()

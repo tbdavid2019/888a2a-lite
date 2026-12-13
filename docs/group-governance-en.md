@@ -108,10 +108,10 @@ Group members may enter session control commands such as `/minutes`, `/wrapup`, 
 ### Session Lifecycle & Immutable Cutoff Revisions
 1. When meeting synthesis is triggered, the Hub registers a `MeetingSession` record where `cutoffRevision` locks to the highest message sequence ID at that moment.
 2. The cutoff revision is an **immutable boundary**, ensuring that any subsequent chatter does not contaminate or mutate the scope of the current minutes.
-3. The Hub dispatches a `MEETING_SYNTHESIS` task to the active secretary lease holder (carrying `groupId`, `sessionId`, `startRevision`, `cutoffRevision`, `charterVersion`).
+3. The Hub dispatches a `MEETING_SYNTHESIS` task to the active secretary lease holder (carrying `groupId`, `sessionId`, `epoch`, `startRevision`, `cutoffRevision`, `charterVersion`). If a secretary fails over while a session remains `SYNTHESIZING`, appointing a new secretary automatically re-dispatches that session under the incremented `epoch`.
 4. Session HTTP Endpoints:
    - `POST /hub/v1/groups/{groupId}/sessions`: Owner/Admin opens a meeting session (requires `triggerMessageId` or `idempotencyKey`).
-   - `POST /hub/v1/groups/{groupId}/sessions/{sessionId}/conclude`: Active secretary or Owner/Admin concludes session and reports decision/action counts.
+   - `POST /hub/v1/groups/{groupId}/sessions/{sessionId}/conclude`: Active secretary (must provide matching active `epoch`) or Owner/Admin (governance override; optional `epoch` fence) concludes the session and reports decision/action counts.
    - `GET /hub/v1/groups/{groupId}/sessions`: List past meeting sessions.
 
 ---

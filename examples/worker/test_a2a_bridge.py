@@ -2941,7 +2941,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 wstore.dispatch_action_item("hub-1", "pub", "grp-1", "s-claim", "act-stale", mock_hub)
             with wstore._get_conn() as conn:
                 conn.execute("UPDATE group_action_items SET needs_review=2, claim_expires_at='2000-01-01T00:00:00+00:00' WHERE session_id='s-claim' AND action_id='act-stale'")
-            self.assertFalse(wstore.approve_action_item("hub-1", "pub", "grp-1", "s-claim", "act-stale", "owner", approve=False))
+            self.assertTrue(wstore.approve_action_item("hub-1", "pub", "grp-1", "s-claim", "act-stale", "owner", approve=True))
             mock_hub.send_task.return_value = {"taskId": "task-recovered"}
             drec = wstore.dispatch_action_item("hub-1", "pub", "grp-1", "s-claim", "act-stale", mock_hub)
             self.assertEqual(drec["taskId"], "task-recovered")
@@ -2959,6 +2959,67 @@ class CircleSharedSkillsTests(unittest.TestCase):
             hub_race.send_task.side_effect = cancel_during_send
             with self.assertRaises(RuntimeError):
                 wstore.dispatch_action_item("hub-1", "pub", "grp-1", "s-cancel-race", "act-race", hub_race)
+
+            # Locked group_minutes prevents overwriting child DRAFT decisions/action items.
+            self.assertTrue(wstore.save_minutes(
+                "hub-1", "pub", "grp-1", "s-locked", 1, 1, 1, "Locked Sum", "# Locked", "mock",
+                [{"id": "dec-l1", "title": "Original Locked", "proposer": "a", "sourceMessageIds": [1]}],
+                [{"id": "act-l1", "title": "Action Locked", "assignee": "agent-worker", "deadline": "tomorrow", "sourceMessageIds": [1]}],
+                synth_locked=1,
+            ))
+            self.assertFalse(wstore.save_minutes(
+                "hub-1", "pub", "grp-1", "s-locked", 1, 1, 1, "Hijack Sum", "# Hijack", "mock",
+                [{"id": "dec-l1", "title": "Hijacked!", "proposer": "a", "sourceMessageIds": [1]}],
+                [{"id": "act-l1", "title": "Hijacked Action!", "assignee": "agent-worker", "deadline": "tomorrow", "sourceMessageIds": [1]}],
+                synth_locked=1,
+            ))
+            with wstore._get_conn() as conn:
+                l_dec = conn.execute("SELECT title FROM group_decisions WHERE session_id='s-locked' AND decision_id='dec-l1'").fetchone()
+            self.assertEqual(l_dec["title"], "Original Locked")
+
+            # Conclude failure BEFORE Hub conclude leaves zero export_outbox rows (preventing cross-session leak).
+            hub_pre_err = mock.Mock()
+            hub_pre_err.hub_id = "hub-1"
+            hub_pre_err.agent_id = "agent-sec"
+            hub_pre_err.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_pre_err.conclude_meeting_session.side_effect = bridge.urllib.error.URLError("temp conclude err")
+            backend_pre = mock.Mock()
+            backend_pre.agent_name = "mock"
+            backend_pre.execute.return_value = json.dumps({"summary": "Pending", "decisions": [], "actionItems": []})
+            q_pre = _Q()
+            with self.assertRaises(bridge.SecretaryDeliveryRetryError), mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_pre_err, backend_pre, q_pre, 4090,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-unconcluded", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            with wstore._get_conn() as conn:
+                pre_exp = conn.execute("SELECT * FROM export_outbox WHERE session_id='s-unconcluded'").fetchall()
+            self.assertEqual(pre_exp, [])
+
+            # Lost conclude response recovered via get_meeting_session(state='CONCLUDED') preserves minutes & finalizes exports.
+            hub_reconcile = mock.Mock()
+            hub_reconcile.hub_id = "hub-1"
+            hub_reconcile.agent_id = "agent-sec"
+            hub_reconcile.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_reconcile.conclude_meeting_session.side_effect = bridge.urllib.error.HTTPError(
+                "https://hub.example/conclude", 403, "Forbidden", {}, io.BytesIO(b'{"error":"rotated"}')
+            )
+            hub_reconcile.get_meeting_session.return_value = {"sessionId": "s-reconcile", "state": "CONCLUDED"}
+            backend_rec = mock.Mock()
+            backend_rec.agent_name = "mock"
+            backend_rec.execute.return_value = json.dumps({"summary": "Reconciled", "decisions": [], "actionItems": []})
+            q_rec = _Q()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_reconcile, backend_rec, q_rec, 4091,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-reconcile", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(q_rec.finished, [4091])
+            rec_row = wstore.get_minutes("hub-1", "pub", "grp-1", "s-reconcile")
+            self.assertIsNotNone(rec_row)
+            self.assertEqual(rec_row["hub_concluded"], 1)
 
             # Malformed lease dict raises retryable error instead of dropping task, and retry after conclude skips LLM even if lease later revokes.
             hub_bad_dict = mock.Mock()
