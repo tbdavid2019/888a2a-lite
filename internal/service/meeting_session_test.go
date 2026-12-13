@@ -217,4 +217,38 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 	if concludedSession.ConcludedAt == nil {
 		t.Fatalf("expected non-nil ConcludedAt")
 	}
+
+	// 9. IdempotencyKey-only trigger deduplicates retries and rejects missing both TriggerMessageID & IdempotencyKey
+	missingIdem := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions", owner.ID, owner.Token, map[string]string{
+		"command": "/summary",
+	})
+	if missingIdem.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when missing both triggerMessageId and idempotencyKey, got %d/%s", missingIdem.Code, missingIdem.Body.String())
+	}
+	idemTrigger1 := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions", owner.ID, owner.Token, map[string]string{
+		"command":        "/summary",
+		"idempotencyKey": "manual-idem-1",
+	})
+	if idemTrigger1.Code != http.StatusAccepted {
+		t.Fatalf("idempotencyKey trigger 1: %d/%s", idemTrigger1.Code, idemTrigger1.Body.String())
+	}
+	var idemSess1, idemSess2 hub.MeetingSession
+	decodeResponse(t, idemTrigger1, &idemSess1)
+	idemTrigger2 := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions", owner.ID, owner.Token, map[string]string{
+		"command":        "/summary",
+		"idempotencyKey": "manual-idem-1",
+	})
+	if idemTrigger2.Code != http.StatusAccepted {
+		t.Fatalf("idempotencyKey trigger 2: %d/%s", idemTrigger2.Code, idemTrigger2.Body.String())
+	}
+	decodeResponse(t, idemTrigger2, &idemSess2)
+	if idemSess1.SessionID != idemSess2.SessionID {
+		t.Fatalf("expected same sessionId for repeated idempotencyKey, got %s vs %s", idemSess1.SessionID, idemSess2.SessionID)
+	}
+
+	// 10. Active non-admin secretary can voluntarily yield/revoke its own lease
+	yieldRes := doJSON(t, handler, http.MethodPost, secPath+"/revoke", secAgent.ID, secAgent.Token, map[string]any{"epoch": 1})
+	if yieldRes.Code != http.StatusOK {
+		t.Fatalf("secretary voluntary yield failed: %d/%s", yieldRes.Code, yieldRes.Body.String())
+	}
 }

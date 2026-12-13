@@ -39,6 +39,11 @@ func (s *InboxSubscription) ConsumeOverflow() bool {
 	return s.overflow.Swap(false)
 }
 
+// RestoreOverflow re-arms the overflow signal when a catch-up Poll fails transiently.
+func (s *InboxSubscription) RestoreOverflow() {
+	s.notifyOverflow()
+}
+
 // Close closes the subscription channel safely.
 func (s *InboxSubscription) Close() {
 	s.closeOnce.Do(func() {

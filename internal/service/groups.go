@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -205,7 +206,10 @@ func (service *Service) RevokeGroupSecretary(ctx context.Context, agentID, token
 		return err
 	}
 	if !member.CanManageMembers() {
-		return ErrForbidden
+		sec, secErr := service.store.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, member.CircleID, groupID)
+		if secErr != nil || sec.State != hub.SecretaryActive || sec.AgentID != agentID {
+			return ErrForbidden
+		}
 	}
 	err = service.store.GroupSecretaries().RevokeGroupSecretary(ctx, service.config.HubID, member.CircleID, groupID, epoch, service.now().UTC())
 	if err == nil {
@@ -579,12 +583,8 @@ func generateGroupID() (string, error) {
 	return "group-" + hex.EncodeToString(bytes), nil
 }
 
-func isAuthorizedMeetingTrigger(member hub.GroupMember, agent hub.RegisteredAgent) bool {
-	if member.Role == hub.GroupRoleOwner || member.Role == hub.GroupRoleAdmin {
-		return true
-	}
-	return strings.HasPrefix(strings.ToLower(agent.AgentID), "human-") ||
-		strings.EqualFold(strings.TrimSpace(agent.ProviderFamily), "browser")
+func isAuthorizedMeetingTrigger(member hub.GroupMember, _ hub.RegisteredAgent) bool {
+	return member.Role == hub.GroupRoleOwner || member.Role == hub.GroupRoleAdmin
 }
 
 func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, token, groupID string, input hub.TriggerMeetingSessionInput) (hub.MeetingSession, error) {
@@ -634,11 +634,21 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 		startRev = lastSession.CutoffRevision + 1
 	}
 
+	triggerMessageID := strings.TrimSpace(input.TriggerMessageID)
+	idempotencyKey := strings.TrimSpace(input.IdempotencyKey)
+	if triggerMessageID == "" && idempotencyKey == "" {
+		return hub.MeetingSession{}, fmt.Errorf("%w: triggerMessageId or idempotencyKey is required", ErrValidation)
+	}
+
 	sessionID, err := generateSessionID()
 	if err != nil {
 		return hub.MeetingSession{}, err
 	}
 	synthJobID := fmt.Sprintf("job-%s", sessionID)
+	if triggerMessageID == "" && idempotencyKey != "" {
+		sum := sha256.Sum256([]byte(groupID + "\x00" + agentID + "\x00" + idempotencyKey))
+		synthJobID = "job-idem-" + hex.EncodeToString(sum[:16])
+	}
 
 	session := hub.MeetingSession{
 		HubID:            service.config.HubID,
@@ -647,7 +657,7 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 		SessionID:        sessionID,
 		StartRevision:    startRev,
 		CutoffRevision:   cutoffRev,
-		TriggerMessageID: input.TriggerMessageID,
+		TriggerMessageID: triggerMessageID,
 		TriggeredBy:      agentID,
 		CharterVersion:   group.CharterVersion,
 		State:            hub.MeetingSessionSynthesizing,
@@ -655,44 +665,55 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 		CreatedAt:        now,
 	}
 
-	createdSession, isNew, err := service.store.MeetingSessions().CreateMeetingSession(ctx, session)
-	if err != nil {
-		return hub.MeetingSession{}, err
+	var (
+		createdSession hub.MeetingSession
+		isNew          bool
+		enqueuedItem   hub.InboxItem
+	)
+	txErr := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		var err error
+		createdSession, isNew, err = tx.MeetingSessions().CreateMeetingSession(ctx, session)
+		if err != nil {
+			return err
+		}
+		if !isNew {
+			return nil
+		}
+		payloadBytes, _ := json.Marshal(map[string]any{
+			"type":           "MEETING_SYNTHESIS",
+			"hubId":          createdSession.HubID,
+			"circleId":       createdSession.CircleID,
+			"groupId":        createdSession.GroupID,
+			"sessionId":      createdSession.SessionID,
+			"startRevision":  createdSession.StartRevision,
+			"cutoffRevision": createdSession.CutoffRevision,
+			"charterVersion": createdSession.CharterVersion,
+			"triggeredBy":    agentID,
+			"command":        input.Command,
+		})
+		inboxItem := hub.InboxItem{
+			HubID:            service.config.HubID,
+			CircleID:         actor.CircleID,
+			TargetAgentID:    sec.AgentID,
+			RequesterAgentID: agentID,
+			TaskID:           fmt.Sprintf("synthesis-%s", createdSession.SessionID),
+			ContextID:        fmt.Sprintf("group-%s", groupID),
+			IdempotencyKey:   fmt.Sprintf("synthesis-%s", createdSession.SessionID),
+			Message:          string(payloadBytes),
+			GroupID:          groupID,
+			Trust:            "GOVERNANCE_COMMAND",
+			State:            hub.DeliveryStatePending,
+			CreatedAt:        now,
+		}
+		var enqueueErr error
+		enqueuedItem, _, enqueueErr = tx.Inbox().Enqueue(ctx, inboxItem)
+		return enqueueErr
+	})
+	if txErr != nil {
+		return hub.MeetingSession{}, txErr
 	}
 	if !isNew {
 		return createdSession, nil
-	}
-
-	payloadBytes, _ := json.Marshal(map[string]any{
-		"type":           "MEETING_SYNTHESIS",
-		"hubId":          createdSession.HubID,
-		"circleId":       createdSession.CircleID,
-		"groupId":        createdSession.GroupID,
-		"sessionId":      createdSession.SessionID,
-		"startRevision":  createdSession.StartRevision,
-		"cutoffRevision": createdSession.CutoffRevision,
-		"charterVersion": createdSession.CharterVersion,
-		"triggeredBy":    agentID,
-		"command":        input.Command,
-	})
-
-	inboxItem := hub.InboxItem{
-		HubID:            service.config.HubID,
-		CircleID:         actor.CircleID,
-		TargetAgentID:    sec.AgentID,
-		RequesterAgentID: agentID,
-		TaskID:           fmt.Sprintf("synthesis-%s", createdSession.SessionID),
-		ContextID:        fmt.Sprintf("group-%s", groupID),
-		IdempotencyKey:   fmt.Sprintf("synthesis-%s", createdSession.SessionID),
-		Message:          string(payloadBytes),
-		GroupID:          groupID,
-		Trust:            "GOVERNANCE_COMMAND",
-		State:            hub.DeliveryStatePending,
-		CreatedAt:        now,
-	}
-	enqueuedItem, _, enqueueErr := service.store.Inbox().Enqueue(ctx, inboxItem)
-	if enqueueErr != nil {
-		return hub.MeetingSession{}, enqueueErr
 	}
 	if service.broker != nil {
 		service.broker.Publish(enqueuedItem)

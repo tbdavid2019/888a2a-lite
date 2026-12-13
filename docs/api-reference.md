@@ -40,9 +40,17 @@
 - **回應格式**：
   ```json
   {
-    "agentId": "agent-uuid-456",
-    "agentToken": "long-lived-secret-token",
-    "status": "REGISTERED"
+    "identity": {
+      "hubId": "public",
+      "agentId": "agent-uuid-456",
+      "circleId": "public",
+      "agentToken": "long-lived-secret-token",
+      "canInvite": false,
+      "expiresAt": "2026-12-14T15:00:00Z"
+    },
+    "policy": {},
+    "hub": {},
+    "duplicate": false
   }
   ```
 

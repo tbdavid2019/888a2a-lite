@@ -875,9 +875,12 @@ func (server *HTTPServer) streamInbox(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	drainCatchup := func() bool {
 		for {
-			sub.ConsumeOverflow()
+			hadOverflow := sub.ConsumeOverflow()
 			items, pollErr := server.service.Poll(ctx, agentID, token, after, 100)
 			if pollErr != nil {
+				if hadOverflow {
+					sub.RestoreOverflow()
+				}
 				if errors.Is(pollErr, ErrCircleDisabled) || errors.Is(pollErr, ErrUnauthenticated) {
 					return false
 				}
@@ -921,7 +924,9 @@ func (server *HTTPServer) streamInbox(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case item := <-sub.C:
-			if sub.ConsumeOverflow() {
+			// If overflow occurred OR a higher sequence published ahead of an earlier SQLite-committed item,
+			// drain SQLite in sequence order before emitting this live item or advancing after / Last-Event-ID.
+			if sub.ConsumeOverflow() || item.Sequence > after+1 {
 				if !drainCatchup() {
 					return
 				}

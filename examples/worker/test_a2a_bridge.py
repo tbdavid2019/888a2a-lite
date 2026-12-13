@@ -2753,6 +2753,69 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 )
             self.assertEqual(q_fail.finished, [])
 
+        # 16. Secretary reads groupMessageId cleanly, save_minutes preserves approved rows on retry, and webhook redacts secrets
+        with tempfile.TemporaryDirectory() as directory:
+            wstore = bridge.SecretaryWorkStore(db_path=os.path.join(directory, "work.db"))
+            wstore.save_minutes(
+                "hub-1", "pub", "grp-1", "s-3", 1, 1, 3, "sum1", "# Draft", "mock",
+                [{"id": "dec-1", "title": "Original Decision", "proposer": "a", "sourceMessageIds": [1]}],
+                [{"id": "act-1", "title": "Original Action", "assignee": "agent-b", "deadline": "tomorrow", "sourceMessageIds": [2]}],
+            )
+            self.assertTrue(wstore.approve_decision("hub-1", "pub", "grp-1", "s-3", "dec-1", "owner", confirm=True))
+            self.assertTrue(wstore.approve_action_item("hub-1", "pub", "grp-1", "s-3", "act-1", "owner", approve=True))
+            wstore.save_minutes(
+                "hub-1", "pub", "grp-1", "s-3", 1, 1, 3, "sum2", "# Draft2", "mock",
+                [{"id": "dec-1", "title": "Overwritten?", "proposer": "a", "sourceMessageIds": [1]}],
+                [{"id": "act-1", "title": "Overwritten?", "assignee": "agent-b", "deadline": "tomorrow", "sourceMessageIds": [2]}],
+            )
+            with wstore._get_conn() as conn:
+                d_row = conn.execute("SELECT status, title FROM group_decisions WHERE decision_id='dec-1'").fetchone()
+                a_row = conn.execute("SELECT status, title FROM group_action_items WHERE action_id='act-1'").fetchone()
+            self.assertEqual((d_row["status"], d_row["title"]), ("CONFIRMED", "Original Decision"))
+            self.assertEqual((a_row["status"], a_row["title"]), ("APPROVED", "Original Action"))
+
+            mock_hub = mock.Mock()
+            mock_hub.hub_id = "hub-1"
+            mock_hub.list_group_messages.side_effect = [
+                [{"groupMessageId": 1, "senderAgentId": "a", "message": "hello"}, {"groupMessageId": 2, "senderAgentId": "b", "message": "world"}],
+                [],
+            ]
+            mock_backend = mock.Mock()
+            mock_backend.agent_name = "mock"
+            mock_backend.execute.return_value = json.dumps({"summary": "Done", "decisions": [], "actionItems": []})
+            q_ok = _Q()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    mock_hub, mock_backend, q_ok, 403,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-3", "startRevision": 1, "cutoffRevision": 2},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(q_ok.finished, [403])
+            prompt_sent = mock_backend.execute.call_args[0][0]
+            self.assertIn("[Msg #1]", prompt_sent)
+            self.assertIn("[Msg #2]", prompt_sent)
+
+            posted_bodies = []
+
+            class _WHResp:
+                status = 200
+                def read(self, n=-1): return b"ok"
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            def fake_wh(req, timeout=10):
+                posted_bodies.append(req.data.decode("utf-8"))
+                return _WHResp()
+
+            with mock.patch.object(bridge.urllib.request, "urlopen", side_effect=fake_wh):
+                bridge.export_to_webhook(
+                    "https://hooks.example.com/wh",
+                    {"summary": "Authorization: Bearer super_secret_token_123456", "markdown": "token ghp_abcdefghijklmnopqrstuvwx"},
+                    allow_insecure=False,
+                )
+            self.assertNotIn("super_secret_token_123456", posted_bodies[0])
+            self.assertNotIn("ghp_abcdefghijklmnopqrstuvwx", posted_bodies[0])
+
 
 def json_item(row):
     import json

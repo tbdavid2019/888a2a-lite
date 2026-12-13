@@ -711,8 +711,10 @@ class HubClient:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def list_group_messages(self, group_id, after_id=0, limit=100):
-        url = f"{self.hub_url}/hub/v1/groups/{urllib.parse.quote(group_id, safe='')}/history?afterId={int(after_id)}&limit={int(limit)}"
+    def list_group_messages(self, group_id, after_id=0, limit=None):
+        url = f"{self.hub_url}/hub/v1/groups/{urllib.parse.quote(group_id, safe='')}/history?afterId={int(after_id)}"
+        if limit is not None:
+            url += f"&limit={int(limit)}"
         req = urllib.request.Request(url, headers=self._headers())
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -735,7 +737,7 @@ class HubClient:
         payload = json.dumps({
             "command": command,
             "triggerMessageId": trigger_message_id or "",
-            "idempotencyKey": idempotency_key or "",
+            "idempotencyKey": idempotency_key or ("" if trigger_message_id else f"sess-trig-{secrets.token_hex(6)}"),
         }).encode("utf-8")
         req = urllib.request.Request(url, data=payload, headers=self._headers())
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -922,9 +924,17 @@ class SecretaryWorkStore:
                 r_end = rev_range[1] if len(rev_range) > 1 else cutoff_rev
                 content_hash = hashlib.sha256(f"{title}:{proposer}:{src_ids}".encode()).hexdigest()
                 conn.execute("""
-                    INSERT OR REPLACE INTO group_decisions
+                    INSERT INTO group_decisions
                     (hub_id, circle_id, group_id, session_id, decision_id, title, proposer, status, source_message_ids, revision_start, revision_end, content_hash, needs_review, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, 'DRAFT', ?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(hub_id, circle_id, group_id, session_id, decision_id) DO UPDATE SET
+                        title = excluded.title,
+                        proposer = excluded.proposer,
+                        source_message_ids = excluded.source_message_ids,
+                        revision_start = excluded.revision_start,
+                        revision_end = excluded.revision_end,
+                        content_hash = excluded.content_hash
+                    WHERE group_decisions.status = 'DRAFT'
                 """, (hub_id, circle_id, group_id, session_id, did, title, proposer, src_ids, r_start, r_end, content_hash, now))
 
             for a in action_items:
@@ -938,9 +948,18 @@ class SecretaryWorkStore:
                 r_end = rev_range[1] if len(rev_range) > 1 else cutoff_rev
                 content_hash = hashlib.sha256(f"{title}:{assignee}:{deadline}:{src_ids}".encode()).hexdigest()
                 conn.execute("""
-                    INSERT OR REPLACE INTO group_action_items
+                    INSERT INTO group_action_items
                     (hub_id, circle_id, group_id, session_id, action_id, title, assignee, deadline, status, source_message_ids, revision_start, revision_end, content_hash, needs_review, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT', ?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(hub_id, circle_id, group_id, session_id, action_id) DO UPDATE SET
+                        title = excluded.title,
+                        assignee = excluded.assignee,
+                        deadline = excluded.deadline,
+                        source_message_ids = excluded.source_message_ids,
+                        revision_start = excluded.revision_start,
+                        revision_end = excluded.revision_end,
+                        content_hash = excluded.content_hash
+                    WHERE group_action_items.status = 'DRAFT'
                 """, (hub_id, circle_id, group_id, session_id, aid, title, assignee, deadline, src_ids, r_start, r_end, content_hash, now))
 
     def approve_decision(self, hub_id, circle_id, group_id, session_id, decision_id, actor_agent_id, confirm=True):
@@ -987,7 +1006,11 @@ class SecretaryWorkStore:
                 "groupId": group_id,
                 "sessionId": session_id,
             }
-            res = hub_client.send_task(assignee, json.dumps(task_payload))
+            res = hub_client.send_task(
+                assignee,
+                json.dumps(task_payload),
+                idempotency_key=f"action-dispatch-{group_id}-{session_id}-{action_id}",
+            )
             if not res:
                 raise RuntimeError("Failed to dispatch action item to Hub")
             conn.execute("""
@@ -1232,10 +1255,20 @@ def export_minutes_markdown(hub_id, circle_id, group_id, session_id, rendered_ma
     return target_file
 
 
+def _redact_webhook_value(val):
+    if isinstance(val, str):
+        return redact_secrets(val)
+    if isinstance(val, dict):
+        return {k: _redact_webhook_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_redact_webhook_value(v) for v in val]
+    return val
+
+
 def export_to_webhook(url, payload_dict, secret=None, host_allowlist=None, allow_insecure=False):
     """Post JSON payload to webhook with HTTPS, timeout, size bounds, and HMAC-SHA256 signature."""
     validate_outbound_url(url, host_allowlist=host_allowlist, allow_insecure_for_test=allow_insecure)
-    body_bytes = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
+    body_bytes = json.dumps(_redact_webhook_value(payload_dict), ensure_ascii=False).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "888a2a-lite-secretary/1.0",
@@ -1419,18 +1452,18 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
     messages = []
     cursor = max(0, start_rev - 1)
     while True:
-        batch = hub_client.list_group_messages(group_id, after_id=cursor, limit=100)
+        batch = hub_client.list_group_messages(group_id, after_id=cursor)
         if not batch:
             break
         advanced = False
         for m in batch:
-            mid = m.get("id", 0)
+            mid = m.get("groupMessageId") if m.get("groupMessageId") is not None else (m.get("id") or 0)
             if mid > cursor:
                 cursor = mid
                 advanced = True
             if mid <= cutoff_rev or cutoff_rev == 0:
                 messages.append(m)
-        if len(batch) < 100 or (cutoff_rev > 0 and cursor >= cutoff_rev) or not advanced:
+        if (cutoff_rev > 0 and cursor >= cutoff_rev) or not advanced:
             break
 
     snapshot = None
@@ -1440,7 +1473,7 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
     charter_content = snapshot.get("content") if isinstance(snapshot, dict) else getattr(snapshot, "content", None)
     charter_text = charter_content if charter_content else "（無群組章程）"
     msg_history_text = "\n".join(
-        f"- [Msg #{m.get('id')}] {m.get('senderAgentId', 'unknown')}: {m.get('message', '')}"
+        f"- [Msg #{m.get('groupMessageId') if m.get('groupMessageId') is not None else m.get('id')}] {m.get('senderAgentId', 'unknown')}: {m.get('message', '')}"
         for m in messages
     )
     prompt = f"""你現在是群組 {group_id} 的自治秘書。請針對以下會議區間的訊息進行結構化議事總結。

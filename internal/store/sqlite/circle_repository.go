@@ -137,9 +137,10 @@ WHERE c.circle_id <> 'public'
   AND NOT EXISTS (SELECT 1 FROM agent a WHERE a.hub_id = c.hub_id AND a.circle_id = c.circle_id)
   AND NOT EXISTS (SELECT 1 FROM agent_group g WHERE g.hub_id = c.hub_id AND g.circle_id = c.circle_id AND g.created_at > ?)
   AND NOT EXISTS (SELECT 1 FROM inbox_item i WHERE i.hub_id = c.hub_id AND i.circle_id = c.circle_id AND i.created_at > ?)
+  AND NOT EXISTS (SELECT 1 FROM circle_invite ci WHERE ci.hub_id = c.hub_id AND ci.circle_id = c.circle_id AND ci.revoked_at IS NULL AND ci.expires_at > ?)
   AND NOT EXISTS (SELECT 1 FROM a2a_task t WHERE t.hub_id = c.hub_id AND t.circle_id = c.circle_id AND t.updated_at > ?)
   AND NOT EXISTS (SELECT 1 FROM event_log e WHERE e.hub_id = c.hub_id AND e.circle_id = c.circle_id AND e.event_type NOT IN ('circle.skill_proposed', 'circle.skill_approved', 'circle.skill_rejected', 'circle.skill_updated', 'circle.skill_deleted', 'circle.skill_expired', 'circle.resource_proposed', 'circle.resource_approved', 'circle.resource_rejected', 'circle.resource_updated', 'circle.resource_deleted', 'circle.resource_expired') AND e.created_at > ?)`,
-			cutoffStr, cutoffStr, cutoffStr, cutoffStr, cutoffStr)
+			cutoffStr, cutoffStr, cutoffStr, cutoffStr, cutoffStr, cutoffStr)
 		if err != nil {
 			return err
 		}
@@ -194,6 +195,7 @@ WHERE c.circle_id <> 'public'
 				`DELETE FROM circle_skill_proposals WHERE hub_id = ? AND circle_id = ?`,
 				`DELETE FROM circle_skills WHERE hub_id = ? AND circle_id = ?`,
 				`DELETE FROM circle_skill_collections WHERE hub_id = ? AND circle_id = ?`,
+				`DELETE FROM circle_invite WHERE hub_id = ? AND circle_id = ?`,
 				`DELETE FROM hub_circle_key WHERE hub_id = ? AND circle_id = ?`,
 				`DELETE FROM hub_circle WHERE hub_id = ? AND circle_id = ?`,
 			} {

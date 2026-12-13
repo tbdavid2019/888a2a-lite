@@ -237,7 +237,7 @@ credential，應使用短效期限，不要寫入 log，也不要把長期秘密
 | `--backend <name>` | 自動偵測本機已安裝工具 | 指定大腦後端：`openclaw`、`claudecode`、`hermes`、`codex`、`openai`、`command` |
 | `--backend-agent <id>` | `default` | OpenClaw 專用 Agent Profile 名稱 |
 | `--role <role>` | `worker` | Agent 角色：`worker` 或 `secretary`（秘書） |
-| `--group <groupId>` | 無 | 指定秘書或專屬監聽之群組 ID |
+| `--secretary-group-id <groupId>` | 無 | 自治秘書模式專用群組 ID |
 | `--install-service` | 自動偵測 OS | 註冊為開機自啟背景守護服務（macOS LaunchAgent / Linux systemd） |
 | `--port <port>` | `8888` | 本機 Web 對話工作台連接埠 |
 | `--key <key>`（別名 `--shared-key`） | 無或 `A2A_HUB_KEY` | 團隊私有空間（Private Space）密鑰，在公用 Hub 上建立隔離的專屬平行宇宙 |

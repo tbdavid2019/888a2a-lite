@@ -2073,6 +2073,7 @@
   let passkeyExplicitInFlight = false;
   let passkeyExplicitSeq = 0;
   let passkeyVerifySeq = 0;
+  const tabVerifySeqByPid = new Map();
   let pendingSendsByThread = new Map(); // threadKey -> { threadKey, text, idempotencyKey, taskId }
   let draftsByThread = new Map(); // threadKey -> draft text
   let threadStatusByThread = new Map(); // threadKey -> { text, kind }
@@ -2272,7 +2273,7 @@
     const cleanAll = {};
     Object.entries(all || {}).forEach(([k, v]) => {
       if (v && typeof v === "object") {
-        const { _persisted, _durablyShared, _allowLS, ...rest } = v;
+        const { _persisted, _durablyShared, _allowLS, _keptNewer, _tabAttemptSeq, ...rest } = v;
         cleanAll[k] = rest;
       }
     });
@@ -2347,10 +2348,14 @@
         : null;
       const all = loadProfiles(allowLS);
       const pid = profileIdFor(prof.circleId, prof.agentId);
-      const { _persisted, _durablyShared, _allowLS, _keptNewer, ...cleanProf } = prof;
+      const { _persisted, _durablyShared, _allowLS, _keptNewer, _tabAttemptSeq, ...cleanProf } = prof;
       const existing = all[pid];
-      if (existing && existing.token && typeof existing._tabAttemptSeq === "number" && typeof cleanProf._tabAttemptSeq === "number" && cleanProf._tabAttemptSeq < existing._tabAttemptSeq) {
+      const latestTabSeq = tabVerifySeqByPid.get(pid) || 0;
+      if (existing && existing.token && typeof opts.tabAttemptSeq === "number" && opts.tabAttemptSeq < latestTabSeq) {
         return { ...existing, _persisted: true, _durablyShared: existing._durablyShared ?? allowLS, _allowLS: allowLS, _keptNewer: true };
+      }
+      if (typeof opts.tabAttemptSeq === "number" && opts.tabAttemptSeq > latestTabSeq) {
+        tabVerifySeqByPid.set(pid, opts.tabAttemptSeq);
       }
       const stored = { ...cleanProf, profileId: pid };
       all[pid] = stored;
@@ -2399,24 +2404,26 @@
     try { return JSON.parse(JSON.stringify(obj || {})); } catch { return {}; }
   }
 
+  function historySortKey(entry) {
+    const dk = String(entry?.dedupKey || "");
+    const gmMatch = /^gm:(\d+)$/.exec(dk);
+    const gmId = gmMatch ? Number(gmMatch[1]) : NaN;
+    const tMs = Date.parse(entry?.createdAt || "") || 0;
+    if (Number.isFinite(gmId)) {
+      return [0, gmId, tMs, dk];
+    }
+    const seqMatch = /^seq:(\d+)$/.exec(dk);
+    const seqNum = seqMatch ? Number(seqMatch[1]) : Infinity;
+    return [1, tMs, seqNum, dk];
+  }
+
   function compareHistoryEntries(a, b) {
-    const dkA = String(a?.dedupKey || "");
-    const dkB = String(b?.dedupKey || "");
-    const matchA = /^gm:(\d+)$/.exec(dkA);
-    const matchB = /^gm:(\d+)$/.exec(dkB);
-    const idA = matchA ? Number(matchA[1]) : NaN;
-    const idB = matchB ? Number(matchB[1]) : NaN;
-    const hasGmA = Number.isFinite(idA);
-    const hasGmB = Number.isFinite(idB);
-    if (hasGmA && hasGmB && idA !== idB) return idA - idB;
-    const tA = Date.parse(a?.createdAt || "") || 0;
-    const tB = Date.parse(b?.createdAt || "") || 0;
-    if (tA !== tB) return tA - tB;
-    const bucketA = hasGmA ? 0 : 1;
-    const bucketB = hasGmB ? 0 : 1;
-    if (bucketA !== bucketB) return bucketA - bucketB;
-    if (dkA < dkB) return -1;
-    if (dkA > dkB) return 1;
+    const kA = historySortKey(a);
+    const kB = historySortKey(b);
+    for (let i = 0; i < 4; i++) {
+      if (kA[i] < kB[i]) return -1;
+      if (kA[i] > kB[i]) return 1;
+    }
     return 0;
   }
 
@@ -2519,7 +2526,7 @@
     return { persisted: false, durable: false };
   }
 
-  async function appendLocalMessage(threadKey, entry, targetSession = session) {
+  async function appendLocalMessage(threadKey, entry, targetSession = session, opts = {}) {
     const k = historyKey(targetSession);
     if (!k) return { persisted: false, inserted: false, durable: false };
     return await withNamedLock(`a2a_history_lock_${k}`, (usedLock) => {
@@ -2539,15 +2546,17 @@
         return { persisted: persistedNow, inserted: false, durable: promoted.durable };
       }
       const sorted = [...list, entry].sort(compareHistoryEntries);
-      const retained = sorted.length > 200 ? sorted.slice(-200) : sorted;
+      let retained = sorted.length > 200 ? sorted.slice(-200) : sorted;
       const entryKept = entry.dedupKey
         ? retained.some((m) => m && m.dedupKey === entry.dedupKey)
         : retained.includes(entry);
       if (!entryKept) {
-        // Persist existing 200-entry window to check whether durable storage itself is healthy.
-        store[threadKey] = retained;
-        const capWrite = saveHistoryUnlocked(store, targetSession, usedLock);
-        return { persisted: false, inserted: false, durable: capWrite.durable, droppedByCap: true };
+        if (opts.preserveOnCap) {
+          // Never discard a newly delivered unread inbox DM; displace the oldest retained entry instead.
+          retained = [...sorted.slice(-199), entry];
+        } else {
+          return { persisted: false, inserted: false, durable: false, droppedByCap: true };
+        }
       }
       store[threadKey] = retained;
       const sr = saveHistoryUnlocked(store, targetSession, usedLock);
@@ -3830,7 +3839,7 @@
         text: item.message,
         createdAt: item.createdAt,
         state: `SEQ #${seq}`,
-      }, current);
+      }, current, { preserveOnCap: !isServerHistoryGroupMsg });
       if (isServerHistoryGroupMsg) {
         // Hub /groups/{id}/history durably stores group messages even if local 200-item window drops an older entry
         persisted = appRes.persisted || Boolean(appRes.droppedByCap);
@@ -3853,7 +3862,7 @@
         text: item.message,
         createdAt: item.createdAt,
         state: `ACK #${seq}`,
-      }, current);
+      }, current, { preserveOnCap: true });
       persisted = appRes.persisted;
       durable = appRes.durable;
       droppedByCap = Boolean(appRes.droppedByCap);
@@ -3862,30 +3871,22 @@
 
     if (expectedEpoch !== sessionEpoch || session !== current || abortSignal?.aborted) return;
 
-    const droppedButDurableWindow = !persisted && droppedByCap && durable;
-    if (!persisted && droppedByCap && !durable) {
+    if (!persisted && droppedByCap) {
       const firstDropped = !volatileUnackedSeqs.has(seq);
       volatileUnackedSeqs.add(seq);
       if (firstDropped && ((activeChat && targetThread === `${activeChat.type}:${activeChat.id}`) || !activeChat)) {
-        setStatus("composer-status", "對話已達本機 200 筆上限且目前無持久儲存空間，較舊訊息暫保留於 Hub 待收狀態以免遺失。", "warn");
+        setStatus("composer-status", "對話已達本機 200 筆上限，較舊訊息暫保留於 Hub 待收狀態以免遺失。", "warn");
       }
       return;
     }
 
-    if (!persisted && !droppedButDurableWindow) {
+    if (!persisted) {
       failedSeqs.add(seq);
       setStatus("composer-status", "瀏覽器儲存空間寫入失敗，保留 Hub 待處理狀態以免遺失訊息。", "error");
       return;
     }
 
-    if (droppedButDurableWindow && expectedEpoch === sessionEpoch && session === current) {
-      if ((activeChat && targetThread === `${activeChat.type}:${activeChat.id}`) || !activeChat) {
-        setStatus("composer-status", "收到較早訊息（超出本機 200 筆歷史視窗），已於 Hub 簽收略過以免重複推送或阻斷新訊息。", "warn");
-      } else if (!ackedSeqs.has(seq)) {
-        unreadCounts[targetThread] = (unreadCounts[targetThread] || 0) + 1;
-        renderSidebar();
-      }
-    } else if (shouldNotify && expectedEpoch === sessionEpoch && session === current) {
+    if (shouldNotify && expectedEpoch === sessionEpoch && session === current) {
       if (activeChat && targetThread === `${activeChat.type}:${activeChat.id}`) {
         renderChatArea();
       } else {
@@ -5063,13 +5064,19 @@
     const ttlRaw = $("chat-skill-ttl").value;
     const body = { content, expectedVersion: circleSkillExpectedVer, idempotencyKey: skillIdemKey("ui-put") };
     if (ttlRaw !== "") body.ttlSeconds = Number(ttlRaw);
+    const skillSnap = () => `${$("chat-skill-slug")?.value || ""}\0${$("chat-skill-ttl")?.value || ""}\0${$("chat-skill-content")?.value || ""}`;
+    const preSubmitSkillSnap = skillSnap();
     if (submitBtn) submitBtn.disabled = true;
     try {
       await hubFetch(`/hub/v1/circle/skills/${encodeURIComponent(slug)}`, { method: "PUT", body: JSON.stringify(body) }, current);
       if (myEpoch !== sessionEpoch || session !== current) return;
       if (mySkillEp === skillEditorEpoch) {
-        $("skill-editor-card").classList.add("hidden");
-        $("chat-skill-status").textContent = "";
+        if (skillSnap() === preSubmitSkillSnap) {
+          $("skill-editor-card").classList.add("hidden");
+          $("chat-skill-status").textContent = "";
+        } else {
+          $("chat-skill-status").textContent = "已發布先前回傳版本，保留您目前編輯中內容。";
+        }
       }
       await refreshCircleSkills(myEpoch);
       if (myEpoch === sessionEpoch && session === current) renderSkillsModal();
@@ -5634,13 +5641,19 @@
         $("chat-res-slug").value = slug;
       }
     }
+    const resSnap = () => `${$("chat-res-slug")?.value || ""}\0${$("chat-res-ttl")?.value || ""}\0${$("chat-res-url")?.value || ""}\0${$("chat-res-filename")?.value || ""}\0${$("chat-res-mediatype")?.value || ""}\0${$("chat-res-asset-title")?.value || ""}\0${$("chat-res-asset-summary")?.value || ""}\0${$("chat-res-doc-title")?.value || ""}\0${$("chat-res-doc-summary")?.value || ""}\0${$("chat-res-doc-content")?.value || ""}`;
+    const preSubmitResSnap = resSnap();
     if (submitBtn) submitBtn.disabled = true;
     try {
       await hubFetch(`/hub/v1/circle/resources/${encodeURIComponent(slug)}`, { method: "PUT", body: JSON.stringify(body) }, current);
       if (myEpoch !== sessionEpoch || session !== current) return;
       if (myResEp === resEditorEpoch) {
-        clearResourceEditorForm();
-        $("resource-editor-card").classList.add("hidden");
+        if (resSnap() === preSubmitResSnap) {
+          clearResourceEditorForm();
+          $("resource-editor-card").classList.add("hidden");
+        } else {
+          $("chat-res-status").textContent = "已儲存上一版本，保留您目前編輯中內容。";
+        }
       }
       await refreshCircleResources(myEpoch);
       if (myEpoch === sessionEpoch && session === current) renderResourcesModal();
@@ -5789,12 +5802,12 @@
       agentId: ident.agentId,
       token: ident.agentToken,
       expiresAt: ident.expiresAt || "",
-      _tabAttemptSeq: verifySeq,
       displayName: data.displayName || ident.agentId,
       circleId: ident.circleId || "public",
       canInvite: Boolean(data.canInvite || ident.canInvite),
       note: ident.circleId && ident.circleId !== "public" ? "Passkey 私密圈" : "Passkey",
     }, {
+      tabAttemptSeq: verifySeq,
       preserveActiveIf: () => !isCurrentAttempt(),
     });
     if (!prof || prof._keptNewer || !isCurrentAttempt()) return;

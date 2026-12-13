@@ -1152,6 +1152,9 @@ func (service *Service) policyFromConfig() hub.HubPolicy {
 		MaxTasksPerMinute:   service.config.MaxTasksPerMinute,
 		MaxConcurrentTasks:  service.config.MaxConcurrentTasks,
 		MaxPayloadBytes:     service.config.MaxPayloadBytes,
+		MaxGroupMembers:     service.config.MaxGroupMembers,
+		MaxGroupFanout:      service.config.MaxGroupFanout,
+		MaxGroupHistoryPage: service.config.MaxGroupHistoryPage,
 	}
 }
 

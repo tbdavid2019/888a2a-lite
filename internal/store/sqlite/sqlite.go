@@ -166,6 +166,18 @@ func (database *DB) migrate(ctx context.Context) error {
 			return err
 		}
 	}
+	if _, err := database.db.ExecContext(ctx, `
+UPDATE inbox_item SET trust = 'GOVERNANCE_COMMAND'
+WHERE trust = '' AND state = 'PENDING'
+  AND EXISTS (
+    SELECT 1 FROM meeting_session ms
+    WHERE ms.hub_id = inbox_item.hub_id
+      AND ms.group_id = inbox_item.group_id
+      AND 'synthesis-' || ms.session_id = inbox_item.task_id
+      AND ms.triggered_by = inbox_item.requester_agent_id
+  )`); err != nil {
+		return err
+	}
 	if _, err := database.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_inbox_group_message
 ON inbox_item (hub_id, group_id, group_message_id, target_agent_id, state)`); err != nil {
 		return err

@@ -179,7 +179,7 @@ Before exporting, content is processed by `redact_secrets` regex filters:
 | **Hub Domain Core** | `internal/hub/group.go` | Data structs: `Group`, `GroupMember`, `Charter`, `SecretaryLease`, `MeetingSession` |
 | **Hub Group Service** | `internal/service/groups.go` | Member rosters, broadcasting, charter CAS, secretary appointment, session control |
 | **Hub HTTP Router** | `internal/service/http.go` | `/hub/v1/groups/...` RESTful API routing and auth validation |
-| **Hub SQLite WAL Store** | `internal/store/sqlite/sqlite.go` | SQLite migrations v1–v9 with charter history, secretary leases, and session tables |
+| **Hub SQLite WAL Store** | `internal/store/sqlite/sqlite.go` | SQLite migrations v1–v17 with charter history, secretary leases, passkeys, and session tables |
 | **Hub Group Repository** | `internal/store/sqlite/group_repository.go` | SQL transactions, atomic CAS updates, cutoff isolation, and audit logging |
 | **Client Bridge (Dual Sync)** | `examples/worker/a2a_bridge.py` <br/> `internal/service/a2a_bridge.py` | Secretary daemon, `work.db` governance, draft state machine, Markdown exporter, outbox |
 | **Client Integration Tests** | `examples/worker/test_a2a_bridge.py` | Full test suite: caching, LLM synthesis, approval flow, redaction, SSRF, and outbox retries |

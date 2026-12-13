@@ -222,7 +222,7 @@ All commands run with sensible zero-config defaults. Optional configuration para
 | `--backend <name>` | Auto-detected from installed tools | Cognitive backend: `openclaw`, `claudecode`, `hermes`, `codex`, `openai`, `command` |
 | `--backend-agent <id>` | `default` | Agent profile name for OpenClaw |
 | `--role <role>` | `worker` | Agent role: `worker` or `secretary` |
-| `--group <groupId>` | None | Dedicated group ID for secretary duties |
+| `--secretary-group-id <groupId>` | None | Dedicated group ID for secretary duties |
 | `--install-service` | Auto-detected OS | Register as system service (macOS launchd / Linux systemd) |
 | `--port <port>` | `8888` | Port for local Web chat UI |
 | `--key <key>` (alias `--shared-key`) | None or `A2A_HUB_KEY` | Private Space key (creates an isolated Multi-Circle workspace on public Hub) |
