@@ -146,15 +146,18 @@ def credential_scope(hub_url, shared_key):
     return hashlib.sha256(scope_input.encode("utf-8")).hexdigest()[:16]
 
 
-def default_credential_path(hub_url, agent_name, shared_key=None, ui=False):
+def default_credential_path(hub_url, agent_name, shared_key=None, ui=False, invite_token=None):
     """Choose a credential file that cannot silently cross Hub circles."""
     directory = os.path.expanduser("~/.a2a")
-    if not (shared_key or "").strip():
+    prefix = "user_credentials" if ui else f"credentials_{sanitize_slug(agent_name)}"
+    if (shared_key or "").strip():
+        filename = f"{prefix}_{credential_scope(hub_url, shared_key)}.json"
+    elif (invite_token or "").strip():
+        inv_scope = credential_scope(hub_url, f"invite:{invite_token.strip()}")
+        filename = f"{prefix}_inv_{inv_scope}.json"
+    else:
         # Preserve the original public-mode paths for existing installations.
         filename = "user_credentials.json" if ui else f"credentials_{sanitize_slug(agent_name)}.json"
-    else:
-        prefix = "user_credentials" if ui else f"credentials_{sanitize_slug(agent_name)}"
-        filename = f"{prefix}_{credential_scope(hub_url, shared_key)}.json"
     return os.path.join(directory, filename)
 
 
@@ -3639,11 +3642,22 @@ def process_standard_queued_task(hub_client, backend, queue, row, agent_name, ch
         _retry_or_dead_letter(queue, seq, d_attempt, "standard update delivery failed", max_attempts=MAX_DELIVERY_ATTEMPTS)
 
 
-def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, stop_event=None, idle_event=None):
+def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, stop_event=None, idle_event=None, worker_lock=None, worker_state=None):
+    def _should_stop_and_exit():
+        if stop_event is None:
+            return False
+        lock_ctx = worker_lock if worker_lock is not None else contextlib.nullcontext()
+        with lock_ctx:
+            if stop_event.is_set():
+                if worker_state is not None:
+                    worker_state["exited"] = True
+                if idle_event is not None:
+                    idle_event.set()
+                return True
+        return False
+
     while True:
-        if stop_event is not None and stop_event.is_set():
-            if idle_event is not None:
-                idle_event.set()
+        if _should_stop_and_exit():
             return
         try:
             row = queue.next()
@@ -3652,13 +3666,13 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
             time.sleep(2)
             continue
         if row is None:
-            if idle_event is not None and stop_event is not None and stop_event.is_set():
-                idle_event.set()
+            if _should_stop_and_exit():
                 return
             time.sleep(0.25)
             continue
         if idle_event is not None:
             idle_event.clear()
+        b_before = queue.get_backend_attempts(row["sequence"])
         try:
             process_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=charter_cache, notify_only=notify_only, skill_cache=skill_cache, resource_cache=resource_cache)
         except Exception as exc:
@@ -3668,9 +3682,8 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
                 _retry_or_dead_letter(queue, row["sequence"], d_attempt, f"delivery exception: {exc}", max_attempts=MAX_DELIVERY_ATTEMPTS)
                 backoff_n = d_attempt
             else:
-                b_attempt = queue.get_backend_attempts(row["sequence"])
-                if b_attempt <= 0:
-                    b_attempt = queue.increment_backend_attempt(row["sequence"])
+                b_after = queue.get_backend_attempts(row["sequence"])
+                b_attempt = b_after if b_after > b_before else queue.increment_backend_attempt(row["sequence"])
                 _retry_or_dead_letter(queue, row["sequence"], b_attempt, f"worker exception: {exc}")
                 backoff_n = b_attempt
             time.sleep(min(30, 2 ** min(backoff_n, 4)))
@@ -3721,16 +3734,31 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
             print(f"[!] Initial Circle resource sync failed: {exc}", file=sys.stderr)
 
     backoff = 1
-    worker_stop = threading.Event()
-    worker_idle = threading.Event()
-    worker_idle.set()
+    worker_lock = threading.Lock()
+    worker_state = {
+        "stop": threading.Event(),
+        "idle": threading.Event(),
+        "exited": False,
+        "thread": None,
+    }
+    worker_state["idle"].set()
 
-    worker_thread = threading.Thread(
-        target=run_work_worker,
-        args=(hub_client, backend, queue, agent_name, charter_cache, notify_only, skill_cache, resource_cache, worker_stop, worker_idle),
-        daemon=True,
-    )
-    worker_thread.start()
+    def _start_worker():
+        worker_state["stop"].clear()
+        worker_state["exited"] = False
+        t = threading.Thread(
+            target=run_work_worker,
+            args=(
+                hub_client, backend, queue, agent_name, charter_cache,
+                notify_only, skill_cache, resource_cache,
+                worker_state["stop"], worker_state["idle"], worker_lock, worker_state,
+            ),
+            daemon=True,
+        )
+        worker_state["thread"] = t
+        t.start()
+
+    _start_worker()
 
     def reconcile_pending():
         last_skill_sync = 0.0
@@ -3778,50 +3806,53 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
                         print(f"[!] Daily Hub spec sync failed: {exc}", file=sys.stderr)
                 if (now_ts - last_update_check) >= float(spec_sync_interval):
                     try:
-                        upd = check_bridge_update(hub_client.hub_url)
+                        upd = check_bridge_update(hub_client.hub_url, expected_sha256=upgrade_sha256)
                         last_update_check = now_ts
                         remote_hash = upd.get("remoteSha256") or ""
                         pinned = (upgrade_sha256 or "").strip().lower()
                         if upd.get("updateAvailable"):
                             if auto_update and pinned and remote_hash == pinned and upd.get("autoUpdateEligible"):
                                 print(f"[*] [Auto-Update] Draining active work before pinned upgrade ({remote_hash[:12]})...")
-                                worker_stop.set()
-                                worker_thread.join(timeout=135)
-                                if worker_thread.is_alive():
+                                worker_state["stop"].set()
+                                current_worker = worker_state["thread"]
+                                current_worker.join(timeout=135)
+                                timed_out = False
+                                with worker_lock:
+                                    if not worker_state["exited"] and current_worker.is_alive():
+                                        worker_state["stop"].clear()
+                                        timed_out = True
+                                if timed_out:
                                     print("[!] [Auto-Update] Worker task exceeded drain timeout (135s); deferring upgrade restart.", file=sys.stderr)
-                                    worker_stop.clear()
-                                    if not worker_thread.is_alive():
-                                        worker_thread = threading.Thread(
-                                            target=run_work_worker,
-                                            args=(hub_client, backend, queue, agent_name, charter_cache, notify_only, skill_cache, resource_cache, worker_stop, worker_idle),
-                                            daemon=True,
-                                        )
-                                        worker_thread.start()
                                     last_update_check = now_ts - retry_defer if retry_defer else now_ts
-                                    continue
-                                apply_bridge_upgrade(
-                                    hub_client.hub_url,
-                                    preloaded_bytes=upd.get("_remoteBytes"),
-                                    expected_sha256=pinned,
-                                )
-                                restart_args = filter_service_args(list(sys.argv[1:]), strip_secrets=True)
-                                if cred_file and not any(a == "--credentials" or a.startswith("--credentials=") for a in restart_args):
-                                    restart_args.extend(["--credentials", os.path.abspath(cred_file)])
-                                restart_env = os.environ.copy()
-                                for env_secret in ("A2A_INVITE_TOKEN", "A2A_INVITE_TOKEN_FILE", "A2A_HUB_KEY", "A2A888_HUB_SHARED_KEY"):
-                                    if cred_file and os.path.isfile(cred_file):
-                                        restart_env.pop(env_secret, None)
-                                if process_lock is not None:
+                                else:
                                     try:
-                                        process_lock.close()
-                                    except Exception:
-                                        pass
-                                print("[✓] [Auto-Update] Upgraded a2a_bridge.py cleanly. Restarting bridge...")
-                                try:
-                                    os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *restart_args], restart_env)
-                                except Exception as exec_exc:
-                                    print(f"[!] [Auto-Update] os.execve failed ({exec_exc}); exiting for service restart.", file=sys.stderr)
-                                    os._exit(1)
+                                        apply_bridge_upgrade(
+                                            hub_client.hub_url,
+                                            preloaded_bytes=upd.get("_remoteBytes"),
+                                            expected_sha256=pinned,
+                                        )
+                                    except Exception as apply_exc:
+                                        with worker_lock:
+                                            _start_worker()
+                                        raise apply_exc
+                                    restart_args = filter_service_args(list(sys.argv[1:]), strip_secrets=True)
+                                    if cred_file and not any(a == "--credentials" or a.startswith("--credentials=") for a in restart_args):
+                                        restart_args.extend(["--credentials", os.path.abspath(cred_file)])
+                                    restart_env = os.environ.copy()
+                                    for env_secret in ("A2A_INVITE_TOKEN", "A2A_INVITE_TOKEN_FILE", "A2A_HUB_KEY", "A2A888_HUB_SHARED_KEY"):
+                                        if cred_file and os.path.isfile(cred_file):
+                                            restart_env.pop(env_secret, None)
+                                    if process_lock is not None:
+                                        try:
+                                            process_lock.close()
+                                        except Exception:
+                                            pass
+                                    print("[✓] [Auto-Update] Upgraded a2a_bridge.py cleanly. Restarting bridge...")
+                                    try:
+                                        os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *restart_args], restart_env)
+                                    except Exception as exec_exc:
+                                        print(f"[!] [Auto-Update] os.execve failed ({exec_exc}); exiting for service restart.", file=sys.stderr)
+                                        os._exit(1)
                             elif remote_hash != last_notified_bridge_hash:
                                 last_notified_bridge_hash = remote_hash
                                 upgrade_bin = "a2a" if shutil.which("a2a") else os.path.basename(sys.argv[0] or "a2a-bridge")
@@ -7248,6 +7279,9 @@ def run_upgrade_cli(argv):
         spec_res = spec_cache.check() if uargs.check else spec_cache.sync()
         upd = check_bridge_update(uargs.hub, expected_sha256=uargs.sha256, allow_downgrade=uargs.force)
         remote_bytes = upd.pop("_remoteBytes", None)
+        expected_pin = (uargs.sha256 or "").strip().lower()
+        if expected_pin and upd.get("remoteSha256") != expected_pin:
+            raise RuntimeError("remote bridge payload SHA-256 does not match --sha256")
         upgraded = False
         if not uargs.check and upd.get("updateAvailable"):
             apply_res = apply_bridge_upgrade(
@@ -7363,7 +7397,7 @@ def main():
 
     # OpenAI / Ollama compatible settings
     parser.add_argument("--api-base", default="http://localhost:11434/v1", help="API Base for OpenAI backend")
-    parser.add_argument("--api-key", default="sk-dummy", help="API Key for OpenAI backend")
+    parser.add_argument("--api-key", default=os.getenv("OPENAI_API_KEY") or "sk-dummy", help="API Key for OpenAI backend")
     parser.add_argument("--model", default="llama3", help="Model name for OpenAI backend")
 
     # Model Context Protocol (MCP) mode
@@ -7469,36 +7503,47 @@ def main():
     if args.ui and not args.credentials:
         args.credentials = default_credential_path(args.hub, args.name, args.shared_key, ui=True)
 
-    cred_file = args.credentials or default_credential_path(args.hub, args.name, args.shared_key)
+    cred_file = args.credentials or default_credential_path(args.hub, args.name, args.shared_key, invite_token=invite_token)
     agent_id = args.agent_id
     token = args.token
     circle_id = None
     registration_key = None
     credential_data = {}
 
-    cli_invite_supplied = any(
-        a in ("--invite", "--invite-file") or a.startswith("--invite=") or a.startswith("--invite-file=")
+    cli_invite_supplied = bool(invite_token) and any(
+        a in ("--invite", "--invite-file", "--key", "--shared-key", "-k")
+        or a.startswith(("--invite=", "--invite-file=", "--key=", "--shared-key=", "-k"))
         for a in sys.argv[1:]
     )
-    if os.path.isfile(cred_file) and (not invite_token or not cli_invite_supplied):
-        print(f"[*] Loading existing credentials from: {cred_file}")
+    if os.path.isfile(cred_file):
+        print(f"[*] Loading existing state from credentials file: {cred_file}")
         try:
             with open(cred_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 credential_data = data if isinstance(data, dict) else {}
                 ident = data.get("identity", data)
-                if not args.agent_id and not args.token:
-                    agent_id = ident.get("agentId")
-                    token = ident.get("agentToken")
-                circle_id = ident.get("circleId")
-                registration_key = data.get("registrationIdempotencyKey") or ident.get("registrationIdempotencyKey")
+                saved_agent_id = ident.get("agentId") if isinstance(ident, dict) else None
+                saved_token = ident.get("agentToken") if isinstance(ident, dict) else None
+                if cli_invite_supplied and args.credentials and saved_agent_id and saved_token:
+                    parser.error(f"explicit --credentials file already contains an agent identity ({saved_agent_id}); omit --credentials or choose a new path for --invite")
+                if not invite_token or not cli_invite_supplied or not (saved_agent_id and saved_token):
+                    registration_key = data.get("registrationIdempotencyKey") or (ident.get("registrationIdempotencyKey") if isinstance(ident, dict) else None)
+                if (not invite_token or not cli_invite_supplied) and not args.agent_id and not args.token:
+                    agent_id = saved_agent_id
+                    token = saved_token
+                    circle_id = ident.get("circleId") if isinstance(ident, dict) else None
+        except SystemExit:
+            raise
         except Exception as e:
             print(f"[!] Warning: Could not read {cred_file}: {e}", file=sys.stderr)
 
     needs_registration = not agent_id or not token
+    should_register_now = needs_registration and (
+        not args.install_service or bool(invite_token) or bool(args.shared_key)
+    )
     if needs_registration and not registration_key:
         registration_key = "bridge-" + uuid.uuid4().hex
-        if not args.install_service:
+        if should_register_now:
             os.makedirs(os.path.dirname(os.path.abspath(cred_file)), exist_ok=True)
             bootstrap = dict(credential_data)
             bootstrap["registrationIdempotencyKey"] = registration_key
@@ -7506,9 +7551,6 @@ def main():
 
     hub_client = HubClient(args.hub, agent_id, token, args.shared_key, circle_id=circle_id, invite_token=invite_token)
 
-    should_register_now = (not hub_client.agent_id or not hub_client.token) and (
-        not args.install_service or bool(invite_token) or bool(args.shared_key)
-    )
     if should_register_now:
         print(f"[*] No credentials found for '{args.name}'. Auto-registering with Hub...")
         try:

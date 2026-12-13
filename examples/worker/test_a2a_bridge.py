@@ -2507,6 +2507,84 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 state = db.execute("SELECT state FROM work WHERE sequence=100").fetchone()[0]
                 self.assertEqual(state, "pending")
 
+        # 6. Invite credential path stays isolated from public credentials
+        pub_path = bridge.default_credential_path("https://a2a.example.com", "Pumpkin")
+        inv_path = bridge.default_credential_path("https://a2a.example.com", "Pumpkin", invite_token="a2a_inv_secret1")
+        self.assertNotEqual(pub_path, inv_path)
+        self.assertIn("_inv_", os.path.basename(inv_path))
+
+        # 7. Repeated pre-backend exceptions advance backend_attempts to dead_letter
+        with tempfile.TemporaryDirectory() as directory:
+            queue = bridge.DurableWorkQueue(os.path.join(directory, "q_exc.db"), scope="hub/a")
+            queue.enqueue({"sequence": 102, "taskId": "pre-err", "requesterAgentId": "b", "contextId": "c", "message": "hi"})
+            stop_ev = bridge.threading.Event()
+            idle_ev = bridge.threading.Event()
+            with mock.patch.object(bridge, "process_queued_task", side_effect=RuntimeError("boom")), \
+                 mock.patch.object(bridge.time, "sleep"):
+                orig_fail = queue.fail
+                def stop_on_fail(seq):
+                    orig_fail(seq)
+                    stop_ev.set()
+                with mock.patch.object(queue, "fail", side_effect=stop_on_fail):
+                    bridge.run_work_worker(mock.Mock(), mock.Mock(), queue, "A", stop_event=stop_ev, idle_event=idle_ev)
+            with queue._db() as db:
+                state, b_att = db.execute("SELECT state, backend_attempts FROM work WHERE sequence=102").fetchone()
+                self.assertEqual(state, "dead_letter")
+                self.assertEqual(b_att, bridge.MAX_WORK_ATTEMPTS)
+
+        # 8. Pinned --auto-update passes expected_sha256, drains cleanly, and invokes os.execve without UnboundLocalError
+        with tempfile.TemporaryDirectory() as directory:
+            queue = bridge.DurableWorkQueue(os.path.join(directory, "q_upd.db"), scope="hub/a")
+            cred_path = os.path.join(directory, "cred.json")
+            with open(cred_path, "w", encoding="utf-8") as f:
+                f.write("{}")
+            hub = mock.Mock()
+            hub.hub_url = "https://a2a.example.com"
+            hub.agent_id = "agent-a"
+            hub.token = "tok-a"
+            hub.poll_inbox.return_value = []
+            spec_cache = mock.Mock()
+            spec_cache.sync.return_value = {"llmsChanged": False, "systemCardChanged": False}
+            pin_hash = "a" * 64
+            class StopExec(BaseException):
+                pass
+
+            with mock.patch.object(bridge, "check_bridge_update", return_value={
+                "updateAvailable": True, "autoUpdateEligible": True, "remoteSha256": pin_hash, "_remoteBytes": b"# fake"
+            }) as mock_chk, \
+                 mock.patch.object(bridge, "apply_bridge_upgrade", return_value={"scriptPath": cred_path, "sha256": pin_hash}) as mock_apply, \
+                 mock.patch.object(bridge.os, "execve", side_effect=StopExec("execve called")) as mock_execve, \
+                 mock.patch.object(bridge.os, "_exit", side_effect=StopExec("exit called")), \
+                 mock.patch.object(bridge.urllib.request, "urlopen", side_effect=StopExec("stop sse loop")), \
+                 mock.patch.object(bridge.sys, "argv", ["a2a_bridge.py", "--name", "A", "--auto-update", "--upgrade-sha256", pin_hash, "--invite", "a2a_inv_once"]):
+                orig_thread = bridge.threading.Thread
+                started = []
+
+                def fake_thread(*args, **kwargs):
+                    target = kwargs.get("target")
+                    if target and getattr(target, "__name__", "") == "reconcile_pending":
+                        started.append(target)
+                        return mock.Mock()
+                    return orig_thread(*args, **kwargs)
+
+                with mock.patch.object(bridge.threading, "Thread", side_effect=fake_thread):
+                    try:
+                        bridge.run_bridge_listener(
+                            hub, mock.Mock(), "A", queue,
+                            spec_cache=spec_cache, spec_sync_interval=1,
+                            auto_update=True, cred_file=cred_path, upgrade_sha256=pin_hash,
+                        )
+                    except StopExec:
+                        pass
+                self.assertEqual(len(started), 1)
+                with self.assertRaises(StopExec):
+                    started[0]()
+                mock_chk.assert_called_with("https://a2a.example.com", expected_sha256=pin_hash)
+                mock_apply.assert_called_once()
+                mock_execve.assert_called_once()
+                self.assertNotIn("--invite", mock_execve.call_args.args[1])
+                self.assertIn("--credentials", mock_execve.call_args.args[1])
+
 
 def json_item(row):
     import json

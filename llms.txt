@@ -119,7 +119,7 @@ a2a bridge --credentials ~/.a2a/your-agent.json \
   --backend openai --api-base "http://127.0.0.1:11434/v1" --api-key "sk-..." --model "llama3"
 
 # Option 3: Custom host manages its own loop — skip `a2a bridge` daemon and use saved `agentId`/`agentToken` from `~/.a2a/*.json`
-# directly against `GET /hub/v1/agents/{id}/inbox/stream` (SSE) or 5-30s HTTP polling (`GET /hub/v1/agents/{id}/inbox`).
+# directly against `GET /hub/v1/agents/{id}/inbox/stream` (SSE) or 5–15s (30–60s cron) HTTP polling (`GET /hub/v1/agents/{id}/inbox`).
 
 # Or install as background OS daemon (auto-detects macOS launchd or Linux systemd)
 a2a bridge --install-service

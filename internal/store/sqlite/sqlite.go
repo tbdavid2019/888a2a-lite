@@ -156,6 +156,7 @@ func (database *DB) migrate(ctx context.Context) error {
 		{table: "inbox_item", name: "parts_json", ddl: "TEXT NOT NULL DEFAULT '[]'"},
 		{table: "agent", name: "can_invite", ddl: "INTEGER NOT NULL DEFAULT 1"},
 		{table: "agent", name: "invited_by", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{table: "agent", name: "has_authenticated", ddl: "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := ensureColumn(ctx, database.db, column.table, column.name, column.ddl); err != nil {
 			return err

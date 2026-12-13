@@ -6,7 +6,11 @@
 
 - 實作 **每日 Hub 規格同步、版本檢查與安全升級機制（`HubSpecCache` + `a2a upgrade` + 選配 `--auto-update`）**：
   - `a2a_bridge.py` 新增 `HubSpecCache`（每 24 小時同步 `/llms.txt` 與 `/hub/v1/system-card.json` 至 `~/.a2a/hub_specs/` 並以 SHA-256 比對異動）與遠端 `a2a_bridge.py` 版本檢查（預設僅在 Log 提醒 `a2a upgrade`）。
-  - 新增 `a2a upgrade [--check] [--json]` 子命令（於 `bin/a2a.js` 與 `a2a_bridge.py`），以及針對無人值守主機的選配 `--auto-update` 參數（僅限 HTTPS / localhost，下載後強制通過標記與 `py_compile` 語法檢驗才原子替換並透過 `os.execv` 重啟，預設關閉以維護 Zero-RCE 原則）。
+  - 新增 `a2a upgrade [--check] [--json]` 子命令（於 `bin/a2a.js` 與 `a2a_bridge.py`），以及針對無人值守主機的選配 `--auto-update --upgrade-sha256` 參數（僅限 HTTPS / localhost，下載後強制通過標記、修訂版防降級與記憶體語法檢驗才原子替換並透過 `os.execve` 重啟，預設關閉且未鎖定雜湊不執行未簽章覆寫以維護 Zero-RCE 原則）。
+- 依據 **第三輪 Codex CLI + OpenCode CLI + OMP CLI** 三方複審補齊最後邊界，將 P0／P1 全數歸零：
+  - **修復 `--auto-update --upgrade-sha256` 啟動漏傳 pin、閉包 `UnboundLocalError` 與排空逾時競態**：`run_bridge_listener` 呼叫 `check_bridge_update` 時正確傳入 `expected_sha256=upgrade_sha256`；以 `worker_lock`＋`worker_state` 狀態物件取代重新繫結外層區域變數 `worker_thread`，徹底消除 `UnboundLocalError`、逾時重啟競態與 `apply_bridge_upgrade` 失敗導致 worker 停擺之風險，並統一收斂 `time.sleep(5)` 節流與 `a2a upgrade --check --sha256` 雜湊比對失敗碼。
+  - **保護既有憑證並補齊 `--invite` 斷線恢復全流程（Go 後端＋Bridge＋瀏覽器）**：Go Hub 新增 SQLite `has_authenticated` 欄位與原子式 `RecoverUnauthenticatedAgentToken`（僅限啟用中 Circle、未過期、10 分鐘內且尚未成功認證之一次性邀請代理在回復遺失時可安全輪替並重發 `agentToken`，連恢復回應本身遺失亦可重試，一旦首次上線認證即永久鎖定 `409 Conflict`）；`a2a bridge` 將 `--invite` 預設憑證路徑隔離為 `~/.a2a/credentials_<name>_inv_<hash>.json`（絕不覆蓋既有的 Public／私密圈憑證），並保留事前寫入的 `registrationIdempotencyKey` 供重試恢復（包含 `--install-service` 情境與 `OPENAI_API_KEY` 環境變數支援）；`chat.html` 於 `localStorage` 保存待完成註冊之 `registrationIdempotencyKey` 並於 `/hub/v1/status` 載入後即時更新已開啟之邀請視窗。
+  - **補齊 `run_work_worker` 例外前置計數**：在呼叫 `process_queued_task` 前後比對 `backend_attempts`，確保反覆在 AI 推論前拋錯之任務仍嚴格遞增計數並於 `MAX_WORK_ATTEMPTS = 5` 移入 `dead_letter`。
   - `a2a mcp` 新增 `a2a_sync_hub_spec` 工具，供 IDE 端 LLM 隨時檢查並重載最新 Hub 規格。
 
 ### Changed

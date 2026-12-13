@@ -59,40 +59,6 @@ func (service *Service) RegisterWithInviteToken(ctx context.Context, declaration
 	if invite.HubID != policy.HubID {
 		return hub.AgentIdentity{}, false, ErrInvitationInvalid
 	}
-	if invite.EffectiveState(now) == hub.CircleInviteUsed && invite.UsedByAgentID != "" {
-		existing, findErr := service.store.Agents().FindAgentByRegistrationKey(ctx, invite.CircleID, declaration.RegistrationIdempotency)
-		if findErr == nil &&
-			existing.AgentID == invite.UsedByAgentID &&
-			existing.RevokedAt == nil &&
-			existing.LastSeenAt.Equal(existing.CreatedAt) &&
-			now.Sub(existing.CreatedAt) <= 10*time.Minute &&
-			(strings.TrimSpace(declaration.DisplayName) == "" || existing.DisplayName == strings.TrimSpace(declaration.DisplayName)) {
-			newToken, tokErr := hub.GenerateToken()
-			if tokErr != nil {
-				return hub.AgentIdentity{}, false, tokErr
-			}
-			rotated, rotErr := service.store.Agents().RotateAgentToken(ctx, existing.AgentID, hub.HashToken(newToken), existing.ExpiresAt, now)
-			if rotErr != nil {
-				return hub.AgentIdentity{}, false, rotErr
-			}
-			service.audit(ctx, hub.Event{Type: hub.EventAgentRegistrationRetry, CircleID: rotated.CircleID, ActorAgentID: rotated.AgentID})
-			return hub.AgentIdentity{
-				HubID:      rotated.HubID,
-				AgentID:    rotated.AgentID,
-				CircleID:   rotated.CircleID,
-				AgentToken: newToken,
-				CanInvite:  rotated.CanInvite,
-				ExpiresAt:  rotated.ExpiresAt,
-			}, true, nil
-		}
-		if findErr != nil && !errors.Is(findErr, store.ErrNotFound) {
-			return hub.AgentIdentity{}, false, findErr
-		}
-		return hub.AgentIdentity{}, false, ErrInvitationInvalid
-	}
-	if invite.EffectiveState(now) != hub.CircleInviteActive {
-		return hub.AgentIdentity{}, false, ErrInvitationInvalid
-	}
 
 	circleRecord, err := service.store.Circles().FindCircle(ctx, invite.CircleID)
 	if err != nil {
@@ -103,6 +69,52 @@ func (service *Service) RegisterWithInviteToken(ctx context.Context, declaration
 	}
 	if circleRecord.State == hub.CircleStateDisabled {
 		return hub.AgentIdentity{}, false, ErrCircleDisabled
+	}
+
+	if invite.EffectiveState(now) == hub.CircleInviteUsed && invite.UsedByAgentID != "" {
+		existing, findErr := service.store.Agents().FindAgentByRegistrationKey(ctx, invite.CircleID, declaration.RegistrationIdempotency)
+		if findErr == nil &&
+			existing.AgentID == invite.UsedByAgentID &&
+			existing.RevokedAt == nil &&
+			existing.ExpiresAt.After(now) &&
+			now.Sub(existing.CreatedAt) <= 10*time.Minute &&
+			(strings.TrimSpace(declaration.DisplayName) == "" || existing.DisplayName == strings.TrimSpace(declaration.DisplayName)) {
+			newToken, tokErr := hub.GenerateToken()
+			if tokErr != nil {
+				return hub.AgentIdentity{}, false, tokErr
+			}
+			recovered, rotErr := service.store.Agents().RecoverUnauthenticatedAgentToken(
+				ctx,
+				existing.AgentID,
+				invite.CircleID,
+				hub.HashToken(declaration.RegistrationIdempotency),
+				hub.HashToken(newToken),
+				now,
+				now.Add(-10*time.Minute),
+			)
+			if rotErr != nil {
+				if errors.Is(rotErr, store.ErrInvalidState) || errors.Is(rotErr, store.ErrNotFound) {
+					return hub.AgentIdentity{}, false, ErrInvitationInvalid
+				}
+				return hub.AgentIdentity{}, false, rotErr
+			}
+			service.audit(ctx, hub.Event{Type: hub.EventAgentRegistrationRetry, CircleID: recovered.CircleID, ActorAgentID: recovered.AgentID})
+			return hub.AgentIdentity{
+				HubID:      recovered.HubID,
+				AgentID:    recovered.AgentID,
+				CircleID:   recovered.CircleID,
+				AgentToken: newToken,
+				CanInvite:  recovered.CanInvite,
+				ExpiresAt:  recovered.ExpiresAt,
+			}, true, nil
+		}
+		if findErr != nil && !errors.Is(findErr, store.ErrNotFound) {
+			return hub.AgentIdentity{}, false, findErr
+		}
+		return hub.AgentIdentity{}, false, ErrInvitationInvalid
+	}
+	if invite.EffectiveState(now) != hub.CircleInviteActive {
+		return hub.AgentIdentity{}, false, ErrInvitationInvalid
 	}
 
 	if existing, findErr := service.store.Agents().FindAgentByRegistrationKey(ctx, invite.CircleID, declaration.RegistrationIdempotency); findErr == nil {

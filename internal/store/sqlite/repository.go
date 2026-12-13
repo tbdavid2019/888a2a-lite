@@ -284,7 +284,7 @@ FROM agent WHERE token_hash = ?`, hub.HashToken(token))
 func (repository *Repository) RotateAgentToken(ctx context.Context, agentID, newTokenHash string, newExpiresAt, now time.Time) (hub.RegisteredAgent, error) {
 	result, err := repository.executor().ExecContext(ctx, `
 UPDATE agent
-SET token_hash = ?, expires_at = ?, last_seen_at = ?, state = 'ONLINE'
+SET token_hash = ?, expires_at = ?, last_seen_at = ?, has_authenticated = 1, state = 'ONLINE'
 WHERE agent_id = ? AND revoked_at IS NULL`,
 		newTokenHash, formatTime(newExpiresAt), formatTime(now), agentID)
 	if err != nil {
@@ -296,10 +296,31 @@ WHERE agent_id = ? AND revoked_at IS NULL`,
 	return repository.FindAgent(ctx, agentID)
 }
 
+func (repository *Repository) RecoverUnauthenticatedAgentToken(ctx context.Context, agentID, circleID, regKeyHash, newTokenHash string, now, minCreatedAt time.Time) (hub.RegisteredAgent, error) {
+	result, err := repository.executor().ExecContext(ctx, `
+UPDATE agent
+SET token_hash = ?
+WHERE agent_id = ?
+  AND circle_id = ?
+  AND registration_key_hash = ?
+  AND revoked_at IS NULL
+  AND expires_at > ?
+  AND has_authenticated = 0
+  AND created_at >= ?`,
+		newTokenHash, agentID, circleID, regKeyHash, formatTime(now), formatTime(minCreatedAt))
+	if err != nil {
+		return hub.RegisteredAgent{}, err
+	}
+	if affected, _ := result.RowsAffected(); affected != 1 {
+		return hub.RegisteredAgent{}, ErrInvalidState
+	}
+	return repository.FindAgent(ctx, agentID)
+}
+
 func (repository *Repository) HeartbeatAgent(ctx context.Context, agentID string, seenAt, leaseExpiresAt time.Time) (hub.RegisteredAgent, error) {
 	result, err := repository.executor().ExecContext(ctx, `
 UPDATE agent
-SET last_seen_at = ?, lease_expires_at = ?, state = 'ONLINE'
+SET last_seen_at = ?, lease_expires_at = ?, has_authenticated = 1, state = 'ONLINE'
 WHERE agent_id = ? AND revoked_at IS NULL AND expires_at > ?`,
 		formatTime(seenAt), formatTime(leaseExpiresAt), agentID, formatTime(seenAt))
 	if err != nil {
