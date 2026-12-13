@@ -2495,13 +2495,21 @@
           }
           return "";
         };
+        const getStorage = (kind) => {
+          try { return window[kind] || null; } catch { return null; }
+        };
+        const lsStore = getStorage("localStorage");
+        const ssStore = getStorage("sessionStorage");
         const safeGetItem = (store, key) => {
+          if (!store) return null;
           try { return store.getItem(key); } catch { return null; }
         };
         const safeSetItem = (store, key, val) => {
+          if (!store) return false;
           try { store.setItem(key, val); return true; } catch { return false; }
         };
         const safeRemoveItem = (store, key) => {
+          if (!store) return;
           try { store.removeItem(key); } catch {}
         };
         const withNamedLock = async (lockName, fn) => {
@@ -2512,16 +2520,19 @@
             window.__a2aLockQueues[lockName] = run.catch(() => {});
             return await run;
           };
-          let lockApi = null;
+          let lockReqFn = null;
           try {
-            lockApi = typeof navigator !== "undefined" ? navigator.locks : null;
+            const lockApi = typeof navigator !== "undefined" ? navigator.locks : null;
+            if (lockApi && typeof lockApi.request === "function") {
+              lockReqFn = lockApi.request.bind(lockApi);
+            }
           } catch {
-            lockApi = null;
+            lockReqFn = null;
           }
-          if (lockApi && typeof lockApi.request === "function") {
+          if (lockReqFn) {
             let fnStarted = false;
             try {
-              return await lockApi.request(lockName, async () => {
+              return await lockReqFn(lockName, async () => {
                 fnStarted = true;
                 return await runInTabMutex();
               });
@@ -2533,7 +2544,7 @@
           return await runInTabMutex();
         };
         const pendingScope = `${displayName}\0${sharedKey}`;
-        let persistentStore = sessionStorage;
+        let persistentStore = ssStore;
         let entryKey = "";
         const scrubLegacyScope = (store) => {
           const rawLegacy = safeGetItem(store, legacyStoreKey);
@@ -2552,14 +2563,22 @@
         if (isInvite) {
           await withNamedLock("a2a_pending_reg_lock_v1", async () => {
             window.__a2aPendingReg = window.__a2aPendingReg || {};
-            let salt = safeGetItem(localStorage, pendingPepperKey) || safeGetItem(sessionStorage, pendingPepperKey) || window.__a2aPendingSalt || "";
+            let saltInLS = false;
+            let salt = safeGetItem(lsStore, pendingPepperKey) || "";
+            if (salt) {
+              saltInLS = true;
+            } else {
+              salt = safeGetItem(ssStore, pendingPepperKey) || window.__a2aPendingSalt || "";
+            }
             if (!salt && window.crypto && window.crypto.getRandomValues) {
               const buf = new Uint8Array(16);
               window.crypto.getRandomValues(buf);
               const candidateSalt = Array.from(buf).map(b => b.toString(16).padStart(2, "0")).join("");
-              if (safeSetItem(localStorage, pendingPepperKey, candidateSalt) || safeSetItem(sessionStorage, pendingPepperKey, candidateSalt)) {
+              if (safeSetItem(lsStore, pendingPepperKey, candidateSalt)) {
                 salt = candidateSalt;
+                saltInLS = true;
               } else {
+                safeSetItem(ssStore, pendingPepperKey, candidateSalt);
                 window.__a2aPendingSalt = candidateSalt;
                 salt = candidateSalt;
               }
@@ -2568,35 +2587,36 @@
             if (saltedHex) {
               scopeHash = saltedHex;
               unsaltedHash = await digestHex(pendingScope);
-              persistentStore = localStorage;
+              persistentStore = saltInLS ? lsStore : ssStore;
             } else {
               scopeHash = `fnv_${fnv64Hex(`${salt}\0${pendingScope}`)}`;
+              persistentStore = ssStore;
             }
             entryKey = `${keyPrefix}${scopeHash}`;
           });
           await withNamedLock(`a2a_pending_scope_${scopeHash}`, async () => {
             await withNamedLock("a2a_pending_reg_lock_v1", async () => {
               // Check dedicated per-scope key first (isolated per scope, serialized across tabs via Web Lock)
-              idem = safeGetItem(persistentStore, entryKey) || "";
+              idem = safeGetItem(persistentStore, entryKey) || (persistentStore !== ssStore ? safeGetItem(ssStore, entryKey) || "" : "");
               let cleanupLegacy = null;
               // Migrate any prior shared legacy store entry if matching (delete only after new key persists)
               if (!idem && unsaltedHash) {
                 const legacyUnsaltedKey = `${keyPrefix}${unsaltedHash}`;
-                idem = safeGetItem(localStorage, legacyUnsaltedKey) || "";
-                if (idem) cleanupLegacy = () => safeRemoveItem(localStorage, legacyUnsaltedKey);
+                idem = safeGetItem(lsStore, legacyUnsaltedKey) || "";
+                if (idem) cleanupLegacy = () => safeRemoveItem(lsStore, legacyUnsaltedKey);
               }
               if (!idem) {
-                const rawLegacy = safeGetItem(localStorage, legacyStoreKey);
+                const rawLegacy = safeGetItem(lsStore, legacyStoreKey);
                 if (rawLegacy) {
                   try {
                     const parsed = JSON.parse(rawLegacy);
                     if (parsed && typeof parsed === "object") {
                       if (typeof parsed.scope === "string" && parsed.scope === pendingScope && typeof parsed.idem === "string") {
                         idem = parsed.idem;
-                        cleanupLegacy = () => safeRemoveItem(localStorage, legacyStoreKey);
+                        cleanupLegacy = () => safeRemoveItem(lsStore, legacyStoreKey);
                       } else if (typeof parsed.scopeHash === "string" && (parsed.scopeHash === unsaltedHash || parsed.scopeHash === scopeHash) && typeof parsed.idem === "string") {
                         idem = parsed.idem;
-                        cleanupLegacy = () => safeRemoveItem(localStorage, legacyStoreKey);
+                        cleanupLegacy = () => safeRemoveItem(lsStore, legacyStoreKey);
                       } else if (parsed.byScopeHash && typeof parsed.byScopeHash === "object") {
                         const m = parsed.byScopeHash;
                         let matched = false;
@@ -2606,8 +2626,8 @@
                           cleanupLegacy = () => {
                             delete m[scopeHash];
                             if (unsaltedHash) delete m[unsaltedHash];
-                            if (Object.keys(m).length === 0) safeRemoveItem(localStorage, legacyStoreKey);
-                            else safeSetItem(localStorage, legacyStoreKey, JSON.stringify({ byScopeHash: m }));
+                            if (Object.keys(m).length === 0) safeRemoveItem(lsStore, legacyStoreKey);
+                            else safeSetItem(lsStore, legacyStoreKey, JSON.stringify({ byScopeHash: m }));
                           };
                         }
                       }
@@ -2615,8 +2635,8 @@
                   } catch {}
                 }
               }
-              if (!idem && persistentStore === sessionStorage) {
-                const ssLegacy = safeGetItem(sessionStorage, legacyStoreKey);
+              if (!idem) {
+                const ssLegacy = safeGetItem(ssStore, legacyStoreKey);
                 if (ssLegacy) {
                   try {
                     const sp = JSON.parse(ssLegacy);
@@ -2627,15 +2647,15 @@
                         if (Object.keys(sp.byScopeHash).length === 0) {
                           delete sp.byScopeHash;
                         }
-                        if (Object.keys(sp).length === 0) safeRemoveItem(sessionStorage, legacyStoreKey);
-                        else safeSetItem(sessionStorage, legacyStoreKey, JSON.stringify(sp));
+                        if (Object.keys(sp).length === 0) safeRemoveItem(ssStore, legacyStoreKey);
+                        else safeSetItem(ssStore, legacyStoreKey, JSON.stringify(sp));
                       };
                     } else if (sp && typeof sp[pendingScope] === "string") {
                       idem = sp[pendingScope];
                       cleanupLegacy = () => {
                         delete sp[pendingScope];
-                        if (Object.keys(sp).length === 0) safeRemoveItem(sessionStorage, legacyStoreKey);
-                        else safeSetItem(sessionStorage, legacyStoreKey, JSON.stringify(sp));
+                        if (Object.keys(sp).length === 0) safeRemoveItem(ssStore, legacyStoreKey);
+                        else safeSetItem(ssStore, legacyStoreKey, JSON.stringify(sp));
                       };
                     }
                   } catch {}
@@ -2648,8 +2668,13 @@
                 idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
               }
               window.__a2aPendingReg[scopeHash] = idem;
-              const persisted = safeSetItem(persistentStore, entryKey, idem);
+              let persisted = safeSetItem(persistentStore, entryKey, idem);
+              if (!persisted && persistentStore !== ssStore) {
+                persisted = safeSetItem(ssStore, entryKey, idem);
+                if (persisted) persistentStore = ssStore;
+              }
               if (persisted && cleanupLegacy) cleanupLegacy();
+              if (persisted) scrubLegacyScope(ssStore);
             });
             setStatus("connect-status", "正在向 Hub 註冊瀏覽器工作台身分...");
             const data = await hubFetch("/hub/v1/agents/register", {
@@ -2673,21 +2698,22 @@
               canInvite: Boolean(ident.canInvite),
               note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
             });
-            try {
-              await withNamedLock("a2a_pending_reg_lock_v1", async () => {
-                if (safeGetItem(persistentStore, entryKey) === idem) safeRemoveItem(persistentStore, entryKey);
-                if (unsaltedHash) safeRemoveItem(localStorage, `${keyPrefix}${unsaltedHash}`);
-              });
-            } catch {}
-            if (window.__a2aPendingReg && scopeHash) delete window.__a2aPendingReg[scopeHash];
             resetChatURL();
             setStatus("connect-status", "已成功連線！", "ok");
             await connectWithSession(prof);
+            try {
+              await withNamedLock("a2a_pending_reg_lock_v1", async () => {
+                if (safeGetItem(persistentStore, entryKey) === idem) safeRemoveItem(persistentStore, entryKey);
+                if (safeGetItem(ssStore, entryKey) === idem) safeRemoveItem(ssStore, entryKey);
+                if (unsaltedHash) safeRemoveItem(lsStore, `${keyPrefix}${unsaltedHash}`);
+              });
+            } catch {}
+            if (window.__a2aPendingReg && scopeHash) delete window.__a2aPendingReg[scopeHash];
           });
         } else {
           await withNamedLock("a2a_pending_reg_lock_v1", async () => {
-            scrubLegacyScope(localStorage);
-            scrubLegacyScope(sessionStorage);
+            scrubLegacyScope(lsStore);
+            scrubLegacyScope(ssStore);
             idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
           });
           setStatus("connect-status", "正在向 Hub 註冊瀏覽器工作台身分...");
