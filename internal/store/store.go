@@ -28,7 +28,7 @@ type AgentStore interface {
 	AuthenticateAgent(context.Context, string, string) (hub.RegisteredAgent, error)
 	AuthenticateAgentByToken(context.Context, string) (hub.RegisteredAgent, error)
 	RotateAgentToken(context.Context, string, string, time.Time, time.Time) (hub.RegisteredAgent, error)
-	RecoverUnauthenticatedAgentToken(context.Context, string, string, string, string, time.Time, time.Time) (hub.RegisteredAgent, error)
+	RecoverUnauthenticatedAgentToken(context.Context, string, string, string, string, string, time.Time, time.Time) (hub.RegisteredAgent, error)
 	HeartbeatAgent(context.Context, string, time.Time, time.Time) (hub.RegisteredAgent, error)
 	DisconnectAgent(context.Context, string, time.Time) error
 	RevokeAgent(context.Context, string, string, time.Time) error

@@ -88,6 +88,7 @@ func (service *Service) RegisterWithInviteToken(ctx context.Context, declaration
 				existing.AgentID,
 				invite.CircleID,
 				hub.HashToken(declaration.RegistrationIdempotency),
+				existing.TokenHash,
 				hub.HashToken(newToken),
 				now,
 				now.Add(-10*time.Minute),

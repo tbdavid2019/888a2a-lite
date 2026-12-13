@@ -2574,6 +2574,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
                             hub, mock.Mock(), "A", queue,
                             spec_cache=spec_cache, spec_sync_interval=1,
                             auto_update=True, cred_file=cred_path, upgrade_sha256=pin_hash,
+                            restart_env_overrides={"OPENCLAW_HOOK_TOKEN": "hook-inline"},
                         )
                     except StopExec:
                         pass
@@ -2585,6 +2586,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 mock_execve.assert_called_once()
                 self.assertNotIn("--invite", mock_execve.call_args.args[1])
                 self.assertIn("--credentials", mock_execve.call_args.args[1])
+                self.assertEqual(mock_execve.call_args.args[2].get("OPENCLAW_HOOK_TOKEN"), "hook-inline")
 
         # 9. --ui + --invite isolates user_credentials_inv_<hash>.json from public user_credentials.json
         ui_pub = bridge.default_credential_path("https://a2a.example.com", "User", ui=True)
@@ -2592,11 +2594,14 @@ class CircleSharedSkillsTests(unittest.TestCase):
         self.assertNotEqual(ui_pub, ui_inv)
         self.assertIn("user_credentials_inv_", os.path.basename(ui_inv))
 
-        # 10. run_queue_cli inspects and requeues dead-letter rows
+        # 10. run_queue_cli inspects, enforces --queue-db with --seq, and requeues dead-letter rows (resetting ack_attempts)
+        with self.assertRaises(SystemExit):
+            bridge.run_queue_cli(["--requeue", "--seq", "201"])
         with tempfile.TemporaryDirectory() as directory:
             q_path = os.path.join(directory, "queue_test.db")
             queue = bridge.DurableWorkQueue(q_path, scope="hub/a")
             queue.enqueue({"sequence": 201, "taskId": "dead-1", "requesterAgentId": "peer-x", "contextId": "c", "message": "hi"})
+            queue.increment_ack_attempt(201)
             queue.fail(201)
             out_buf = io.StringIO()
             with mock.patch("sys.stdout", out_buf):
@@ -2608,6 +2613,9 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 rc2 = bridge.run_queue_cli(["--queue-db", q_path, "--requeue", "--seq", "201"])
             self.assertEqual(rc2, 0)
             self.assertEqual(queue.list_dead_letters(), [])
+            with queue._db() as db:
+                ack_att = db.execute("SELECT ack_attempts FROM work WHERE sequence=201").fetchone()[0]
+                self.assertEqual(ack_att, 0)
             self.assertEqual(queue.next()["sequence"], 201)
 
         # 11. --api-key-file overrides sk-dummy default safely
@@ -2616,6 +2624,28 @@ class CircleSharedSkillsTests(unittest.TestCase):
             with open(key_file, "w", encoding="utf-8") as f:
                 f.write("sk-from-file\n")
             self.assertEqual(bridge.resolve_secret_value("", key_file), "sk-from-file")
+
+        # 12. run_work_worker self-heals a stranded inflight row after transient retry-update SQLite error
+        with tempfile.TemporaryDirectory() as directory:
+            queue = bridge.DurableWorkQueue(os.path.join(directory, "q_heal.db"), scope="hub/a")
+            queue.enqueue({"sequence": 202, "taskId": "heal-1", "requesterAgentId": "peer-x", "contextId": "c", "message": "hi"})
+            stop_ev = bridge.threading.Event()
+            idle_ev = bridge.threading.Event()
+            retry_calls = []
+            orig_retry = queue.retry
+            def tracked_retry(seq, delay=None, attempt_count=None):
+                retry_calls.append(seq)
+                orig_retry(seq, delay=delay, attempt_count=attempt_count)
+                stop_ev.set()
+            with mock.patch.object(bridge, "process_queued_task", side_effect=RuntimeError("boom")), \
+                 mock.patch.object(queue, "has_reply", side_effect=RuntimeError("sqlite locked")), \
+                 mock.patch.object(queue, "retry", side_effect=tracked_retry), \
+                 mock.patch.object(bridge.time, "sleep"):
+                bridge.run_work_worker(mock.Mock(), mock.Mock(), queue, "A", stop_event=stop_ev, idle_event=idle_ev)
+            self.assertEqual(retry_calls, [202])
+            with queue._db() as db:
+                state = db.execute("SELECT state FROM work WHERE sequence=202").fetchone()[0]
+                self.assertEqual(state, "pending")
 
 
 def json_item(row):

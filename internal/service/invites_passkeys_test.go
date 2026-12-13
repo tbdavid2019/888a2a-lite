@@ -53,6 +53,7 @@ func newMultiCircleTestHandler(t *testing.T) http.Handler {
 		CircleMode:             circle.ModeMulti,
 		CircleDerivationSecret: "test-derivation-secret-0123456789",
 		AllowDynamicCircles:    true,
+		StandardGatewayEnabled: true,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("config.Validate: %v", err)

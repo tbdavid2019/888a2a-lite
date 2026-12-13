@@ -318,18 +318,19 @@ WHERE agent_id = ? AND revoked_at IS NULL`,
 	return repository.FindAgent(ctx, agentID)
 }
 
-func (repository *Repository) RecoverUnauthenticatedAgentToken(ctx context.Context, agentID, circleID, regKeyHash, newTokenHash string, now, minCreatedAt time.Time) (hub.RegisteredAgent, error) {
+func (repository *Repository) RecoverUnauthenticatedAgentToken(ctx context.Context, agentID, circleID, regKeyHash, expectedTokenHash, newTokenHash string, now, minCreatedAt time.Time) (hub.RegisteredAgent, error) {
 	result, err := repository.executor().ExecContext(ctx, `
 UPDATE agent
 SET token_hash = ?
 WHERE agent_id = ?
   AND circle_id = ?
   AND registration_key_hash = ?
+  AND token_hash = ?
   AND revoked_at IS NULL
   AND expires_at > ?
   AND has_authenticated = 0
   AND created_at >= ?`,
-		newTokenHash, agentID, circleID, regKeyHash, formatTime(now), formatTime(minCreatedAt))
+		newTokenHash, agentID, circleID, regKeyHash, expectedTokenHash, formatTime(now), formatTime(minCreatedAt))
 	if err != nil {
 		return hub.RegisteredAgent{}, err
 	}

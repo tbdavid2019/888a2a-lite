@@ -2191,12 +2191,12 @@ class DurableWorkQueue:
             now_ts = time.time()
             if sequence is not None:
                 cur = db.execute(
-                    "UPDATE work SET state='pending',backend_attempts=0,delivery_attempts=0,attempts=0,retry_after=0,updated_at=? WHERE state='dead_letter' AND sequence=?",
+                    "UPDATE work SET state='pending',ack_attempts=0,backend_attempts=0,delivery_attempts=0,attempts=0,retry_after=0,updated_at=? WHERE state='dead_letter' AND sequence=?",
                     (now_ts, int(sequence)),
                 )
             else:
                 cur = db.execute(
-                    "UPDATE work SET state='pending',backend_attempts=0,delivery_attempts=0,attempts=0,retry_after=0,updated_at=? WHERE state='dead_letter'",
+                    "UPDATE work SET state='pending',ack_attempts=0,backend_attempts=0,delivery_attempts=0,attempts=0,retry_after=0,updated_at=? WHERE state='dead_letter'",
                     (now_ts,),
                 )
             return int(cur.rowcount or 0)
@@ -3643,12 +3643,27 @@ def process_standard_queued_task(hub_client, backend, queue, row, agent_name, ch
 
 
 def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, stop_event=None, idle_event=None, worker_lock=None, worker_state=None):
+    stranded_seq = None
+
+    def _heal_stranded(delay=10):
+        nonlocal stranded_seq
+        if stranded_seq is None:
+            return True
+        try:
+            queue.retry(stranded_seq, delay=delay)
+            stranded_seq = None
+            return True
+        except Exception as heal_exc:
+            print(f"[!] Failed recovering stranded inflight seq {stranded_seq}: {heal_exc}", file=sys.stderr)
+            return False
+
     def _should_stop_and_exit():
         if stop_event is None:
             return False
         lock_ctx = worker_lock if worker_lock is not None else contextlib.nullcontext()
         with lock_ctx:
             if stop_event.is_set():
+                _heal_stranded(delay=0)
                 if worker_state is not None:
                     worker_state["exited"] = True
                 if idle_event is not None:
@@ -3659,6 +3674,9 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
     while True:
         if _should_stop_and_exit():
             return
+        if not _heal_stranded(delay=10):
+            time.sleep(2)
+            continue
         try:
             row = queue.next()
         except Exception as exc:
@@ -3690,6 +3708,7 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
                     _retry_or_dead_letter(queue, row["sequence"], b_attempt, f"worker exception: {exc}")
                     backoff_n = b_attempt
             except Exception as q_exc:
+                stranded_seq = row["sequence"]
                 print(f"[!] Failed updating work retry state for seq {row['sequence']}: {q_exc}", file=sys.stderr)
                 time.sleep(2)
                 continue
@@ -3703,7 +3722,7 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
 # Outbound Resilient SSE Listener
 # ---------------------------------------------------------------------------
 
-def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, spec_cache=None, spec_sync_interval=86400, auto_update=False, process_lock=None, cred_file=None, upgrade_sha256=""):
+def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, spec_cache=None, spec_sync_interval=86400, auto_update=False, process_lock=None, cred_file=None, upgrade_sha256="", restart_env_overrides=None):
     """Maintain resilient outbound SSE connection to Hub."""
     print("=" * 65)
     print(f" 888a2a-lite Universal Agent Bridge: {agent_name}")
@@ -3849,6 +3868,10 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
                                     for env_secret in ("A2A_INVITE_TOKEN", "A2A_INVITE_TOKEN_FILE", "A2A_HUB_KEY", "A2A888_HUB_SHARED_KEY"):
                                         if cred_file and os.path.isfile(cred_file):
                                             restart_env.pop(env_secret, None)
+                                    if isinstance(restart_env_overrides, dict):
+                                        for k, v in restart_env_overrides.items():
+                                            if v:
+                                                restart_env[k] = v
                                     if process_lock is not None:
                                         try:
                                             process_lock.close()
@@ -7329,6 +7352,8 @@ def run_queue_cli(argv):
     p.add_argument("--seq", type=int, default=None, help="Optional single sequence number to requeue")
     p.add_argument("--json", action="store_true", help="Output raw JSON")
     qargs = p.parse_args(argv)
+    if qargs.seq is not None and not qargs.queue_db:
+        p.error("--seq requires --queue-db")
     if qargs.queue_db:
         db_paths = [os.path.abspath(os.path.expanduser(qargs.queue_db))]
     else:
@@ -7369,12 +7394,12 @@ def run_queue_cli(argv):
                 now_ts = time.time()
                 if qargs.seq is not None:
                     cur = conn.execute(
-                        "UPDATE work SET state='pending',backend_attempts=0,delivery_attempts=0,attempts=0,retry_after=0,updated_at=? WHERE state='dead_letter' AND sequence=?",
+                        "UPDATE work SET state='pending',ack_attempts=0,backend_attempts=0,delivery_attempts=0,attempts=0,retry_after=0,updated_at=? WHERE state='dead_letter' AND sequence=?",
                         (now_ts, int(qargs.seq)),
                     )
                 else:
                     cur = conn.execute(
-                        "UPDATE work SET state='pending',backend_attempts=0,delivery_attempts=0,attempts=0,retry_after=0,updated_at=? WHERE state='dead_letter'",
+                        "UPDATE work SET state='pending',ack_attempts=0,backend_attempts=0,delivery_attempts=0,attempts=0,retry_after=0,updated_at=? WHERE state='dead_letter'",
                         (now_ts,),
                     )
                 conn.commit()
@@ -7508,13 +7533,14 @@ def main():
     parser.add_argument("--service-name", help="Custom ASCII service name for launchd/systemd")
 
     args = parser.parse_args()
+    cli_api_key = any(a == "--api-key" or a.startswith("--api-key=") for a in sys.argv[1:])
+    cli_resend_key = any(a == "--resend-api-key" or a.startswith("--resend-api-key=") for a in sys.argv[1:])
+    cli_hook_token = any(a == "--openclaw-hook-token" or a.startswith("--openclaw-hook-token=") for a in sys.argv[1:])
     if bool(args.agent_id) != bool(args.token):
         parser.error("--agent-id and --token must be provided together")
     if bool((args.openclaw_channel or "").strip()) != bool((args.openclaw_to or "").strip()):
         parser.error("--openclaw-channel and --openclaw-to must be provided together")
     if args.install_service:
-        cli_api_key = any(a == "--api-key" or a.startswith("--api-key=") for a in sys.argv[1:])
-        cli_resend_key = any(a == "--resend-api-key" or a.startswith("--resend-api-key=") for a in sys.argv[1:])
         if cli_api_key and args.api_key and args.api_key != "sk-dummy":
             parser.error("--api-key cannot be persisted into --install-service units; use --api-key-file or EnvironmentFile with OPENAI_API_KEY instead")
         if cli_resend_key and args.resend_api_key:
@@ -7765,8 +7791,12 @@ def main():
             parser.error("--backend command requires --backend-cmd")
         backend = CommandBackend(command_cmd=args.backend_cmd, system_prompt=args.system_prompt, notify_only=args.notify_only)
     elif args.backend == "openai":
-        raw_api_key = "" if ((args.api_key_file or "").strip() and args.api_key == "sk-dummy") else args.api_key
-        resolved_openai_key = resolve_secret_value(raw_api_key, args.api_key_file) or "sk-dummy"
+        if cli_api_key:
+            resolved_openai_key = resolve_secret_value(args.api_key, args.api_key_file) or "sk-dummy"
+        elif (args.api_key_file or "").strip():
+            resolved_openai_key = resolve_secret_value("", args.api_key_file) or args.api_key or "sk-dummy"
+        else:
+            resolved_openai_key = args.api_key or "sk-dummy"
         backend = OpenAIBackend(args.api_base, resolved_openai_key, args.model, system_prompt=args.system_prompt)
     else:
         backend = EchoBackend(agent_name=args.name)
@@ -7809,6 +7839,13 @@ def main():
             skill_cache.approve_skill(s_slug.strip(), s_hash.strip())
 
     spec_cache = HubSpecCache(args.hub)
+    restart_env_overrides = {}
+    if cli_api_key and args.api_key and args.api_key != "sk-dummy" and not (args.api_key_file or "").strip():
+        restart_env_overrides["OPENAI_API_KEY"] = args.api_key
+    if cli_resend_key and args.resend_api_key and not (args.resend_api_key_file or "").strip():
+        restart_env_overrides["RESEND_API_KEY"] = args.resend_api_key
+    if cli_hook_token and args.openclaw_hook_token and not (args.openclaw_hook_token_file or "").strip():
+        restart_env_overrides["OPENCLAW_HOOK_TOKEN"] = args.openclaw_hook_token
     # Run the resilient listener
     try:
         run_bridge_listener(
@@ -7818,6 +7855,7 @@ def main():
             spec_cache=spec_cache, spec_sync_interval=args.spec_sync_interval,
             auto_update=args.auto_update, process_lock=process_lock,
             cred_file=cred_file, upgrade_sha256=args.upgrade_sha256,
+            restart_env_overrides=restart_env_overrides,
         )
     except KeyboardInterrupt:
         print("\n[*] Universal Agent Bridge shutdown gracefully.")
