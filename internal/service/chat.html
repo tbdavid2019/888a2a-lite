@@ -1925,8 +1925,11 @@
     },
   };
 
+  const PROFILE_TS_KEY = "a2a_profiles_ts_v1";
   let memoryFallbackProfiles = {};
   let memoryFallbackActivePid = "";
+  let memoryFallbackUpdatedAt = 0;
+  let memoryFallbackHistory = {};
 
   function getStorage(kind) {
     try { return window[kind] || null; } catch { return null; }
@@ -2118,20 +2121,66 @@
     return `${circleId || "public"}:${agentId}`;
   }
 
-  function loadProfiles() {
-    try {
-      const lsRaw = safeGetItem(getStorage("localStorage"), PROFILE_KEY);
-      const ssRaw = safeGetItem(getStorage("sessionStorage"), PROFILE_KEY);
-      const raw = lsRaw ? JSON.parse(lsRaw) : (ssRaw ? JSON.parse(ssRaw) : memoryFallbackProfiles);
-      const cleaned = {};
-      Object.entries(raw || {}).forEach(([k, v]) => {
-        if (v && v.agentId && v.token) {
-          const pid = profileIdFor(v.circleId, v.agentId);
-          cleaned[pid] = { ...v, profileId: pid };
+  function readAuthoritativeProfileState() {
+    const ls = getStorage("localStorage");
+    const ss = getStorage("sessionStorage");
+    const parseCandidate = (store, fallbackTs) => {
+      if (!store) return null;
+      const raw = safeGetItem(store, PROFILE_KEY);
+      if (raw == null) return null;
+      const ts = Number(safeGetItem(store, PROFILE_TS_KEY) || "") || fallbackTs;
+      try {
+        const obj = JSON.parse(raw || "{}");
+        if (obj && typeof obj === "object") {
+          return { raw: obj, activePid: safeGetItem(store, ACTIVE_PROFILE_KEY) || "", ts };
         }
-      });
-      return cleaned;
-    } catch { return { ...memoryFallbackProfiles }; }
+      } catch {}
+      return null;
+    };
+    const lsCand = parseCandidate(ls, 1);
+    const ssCand = parseCandidate(ss, 2);
+    const memCand = memoryFallbackUpdatedAt > 0
+      ? { raw: memoryFallbackProfiles, activePid: memoryFallbackActivePid, ts: memoryFallbackUpdatedAt }
+      : null;
+    let winner = memCand;
+    for (const c of [lsCand, ssCand]) {
+      if (!c) continue;
+      if (!winner || c.ts > winner.ts) winner = c;
+    }
+    return winner || { raw: {}, activePid: "", ts: 0 };
+  }
+
+  function loadProfiles() {
+    const state = readAuthoritativeProfileState();
+    const cleaned = {};
+    Object.entries(state.raw || {}).forEach(([k, v]) => {
+      if (v && v.agentId && v.token) {
+        const pid = profileIdFor(v.circleId, v.agentId);
+        cleaned[pid] = { ...v, profileId: pid };
+      }
+    });
+    return cleaned;
+  }
+
+  function writeProfileState(all, activePid) {
+    const ts = Math.max(Date.now(), memoryFallbackUpdatedAt + 1);
+    memoryFallbackProfiles = all;
+    memoryFallbackActivePid = activePid;
+    memoryFallbackUpdatedAt = ts;
+    const serialized = JSON.stringify(all);
+    const persistTo = (store) => {
+      if (!store) return false;
+      const okP = safeSetItem(store, PROFILE_KEY, serialized);
+      const okA = activePid ? safeSetItem(store, ACTIVE_PROFILE_KEY, activePid) : (safeRemoveItem(store, ACTIVE_PROFILE_KEY), true);
+      if (okP && okA) {
+        safeSetItem(store, PROFILE_TS_KEY, String(ts));
+        return true;
+      }
+      return false;
+    };
+    const okLs = persistTo(getStorage("localStorage"));
+    const okSs = persistTo(getStorage("sessionStorage"));
+    return okLs || okSs;
   }
 
   function renderSavedProfilesPicker() {
@@ -2157,33 +2206,17 @@
     const pid = profileIdFor(prof.circleId, prof.agentId);
     const stored = { ...prof, profileId: pid };
     all[pid] = stored;
-    memoryFallbackProfiles = all;
-    memoryFallbackActivePid = pid;
-    const serialized = JSON.stringify(all);
-    const ls = getStorage("localStorage");
-    const ss = getStorage("sessionStorage");
-    if (!safeSetItem(ls, PROFILE_KEY, serialized)) {
-      safeSetItem(ss, PROFILE_KEY, serialized);
-    }
-    if (!safeSetItem(ls, ACTIVE_PROFILE_KEY, pid)) {
-      safeSetItem(ss, ACTIVE_PROFILE_KEY, pid);
-    }
+    const persisted = writeProfileState(all, pid);
     renderSavedProfilesPicker();
-    return stored;
+    return { ...stored, _persisted: persisted };
   }
 
   function removeProfile(pid) {
+    const state = readAuthoritativeProfileState();
     const all = loadProfiles();
     delete all[pid];
-    memoryFallbackProfiles = all;
-    if (memoryFallbackActivePid === pid) memoryFallbackActivePid = "";
-    const serialized = JSON.stringify(all);
-    const ls = getStorage("localStorage");
-    const ss = getStorage("sessionStorage");
-    safeSetItem(ls, PROFILE_KEY, serialized);
-    safeSetItem(ss, PROFILE_KEY, serialized);
-    if (safeGetItem(ls, ACTIVE_PROFILE_KEY) === pid) safeRemoveItem(ls, ACTIVE_PROFILE_KEY);
-    if (safeGetItem(ss, ACTIVE_PROFILE_KEY) === pid) safeRemoveItem(ss, ACTIVE_PROFILE_KEY);
+    const nextActive = state.activePid === pid ? "" : state.activePid;
+    writeProfileState(all, nextActive);
     renderSavedProfilesPicker();
   }
 
@@ -2195,15 +2228,40 @@
   function loadHistory(targetSession = session) {
     const k = historyKey(targetSession);
     if (!k) return {};
-    try { return JSON.parse(localStorage.getItem(k) || "{}") || {}; }
-    catch { return {}; }
+    if (memoryFallbackHistory[k]) return memoryFallbackHistory[k];
+    const ls = getStorage("localStorage");
+    const ss = getStorage("sessionStorage");
+    const lsRaw = safeGetItem(ls, k);
+    const ssRaw = safeGetItem(ss, k);
+    const lsTs = Number(safeGetItem(ls, `${k}:ts`) || "") || 1;
+    const ssTs = Number(safeGetItem(ss, `${k}:ts`) || "") || 2;
+    const ordered = ssRaw && (!lsRaw || ssTs > lsTs) ? [ssRaw, lsRaw] : [lsRaw, ssRaw];
+    for (const raw of ordered) {
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          memoryFallbackHistory[k] = parsed;
+          return parsed;
+        }
+      } catch {}
+    }
+    return {};
   }
 
   function saveHistory(store, targetSession = session) {
     const k = historyKey(targetSession);
     if (!k) return false;
-    localStorage.setItem(k, JSON.stringify(store));
-    return true;
+    memoryFallbackHistory[k] = store;
+    const serialized = JSON.stringify(store);
+    const ts = String(Date.now());
+    const ls = getStorage("localStorage");
+    const ss = getStorage("sessionStorage");
+    const okLs = safeSetItem(ls, k, serialized);
+    if (okLs) safeSetItem(ls, `${k}:ts`, ts);
+    const okSs = safeSetItem(ss, k, serialized);
+    if (okSs) safeSetItem(ss, `${k}:ts`, ts);
+    return okLs || okSs;
   }
 
   function appendLocalMessage(threadKey, entry, targetSession = session) {
@@ -2569,6 +2627,8 @@
         const pendingScope = `${displayName}\0${sharedKey}`;
         let persistentStore = ssStore;
         let entryKey = "";
+        let scopeLocked = false;
+        let savedInviteProf = null;
         const scrubLegacyScope = (store, sHash = "", uHash = "") => {
           const rawLegacy = safeGetItem(store, legacyStoreKey);
           if (!rawLegacy) return;
@@ -2608,158 +2668,159 @@
             }
           } catch {}
         };
-        if (isInvite) {
-          await withNamedLock("a2a_pending_reg_lock_v1", async (usedWebLock) => {
-            window.__a2aPendingReg = window.__a2aPendingReg || {};
-            let saltInLS = false;
-            let salt = safeGetItem(lsStore, pendingPepperKey) || "";
-            if (salt) {
-              saltInLS = true;
-            } else {
-              salt = safeGetItem(ssStore, pendingPepperKey) || window.__a2aPendingSalt || "";
+        const migrateLegacyPendingFromStore = (store, sHash = "", uHash = "") => {
+          if (!store) return null;
+          if (uHash) {
+            const unsaltedKey = `${keyPrefix}${uHash}`;
+            const val = safeGetItem(store, unsaltedKey) || "";
+            if (val) return { idem: val, cleanup: () => safeRemoveItem(store, unsaltedKey) };
+          }
+          const rawLegacy = safeGetItem(store, legacyStoreKey);
+          if (!rawLegacy) return null;
+          try {
+            const parsed = JSON.parse(rawLegacy);
+            if (!parsed || typeof parsed !== "object") return null;
+            if (typeof parsed.scope === "string" && parsed.scope === pendingScope && typeof parsed.idem === "string" && parsed.idem) {
+              return { idem: parsed.idem, cleanup: () => safeRemoveItem(store, legacyStoreKey) };
             }
-            if (!salt && window.crypto && window.crypto.getRandomValues) {
-              const buf = new Uint8Array(16);
-              window.crypto.getRandomValues(buf);
-              const candidateSalt = Array.from(buf).map(b => b.toString(16).padStart(2, "0")).join("");
-              if (usedWebLock && safeSetItem(lsStore, pendingPepperKey, candidateSalt)) {
-                salt = candidateSalt;
+            if (typeof parsed.scopeHash === "string" && ((uHash && parsed.scopeHash === uHash) || (sHash && parsed.scopeHash === sHash)) && typeof parsed.idem === "string" && parsed.idem) {
+              return { idem: parsed.idem, cleanup: () => safeRemoveItem(store, legacyStoreKey) };
+            }
+            if (parsed.byScopeHash && typeof parsed.byScopeHash === "object") {
+              const m = parsed.byScopeHash;
+              const match = (sHash && typeof m[sHash] === "string" && m[sHash]) || (uHash && typeof m[uHash] === "string" && m[uHash]) || "";
+              if (match) return { idem: match, cleanup: () => scrubLegacyScope(store, sHash, uHash) };
+            }
+            if (typeof parsed[pendingScope] === "string" && parsed[pendingScope]) {
+              return { idem: parsed[pendingScope], cleanup: () => scrubLegacyScope(store, sHash, uHash) };
+            }
+          } catch {}
+          return null;
+        };
+        if (isInvite) {
+          try {
+            await withNamedLock("a2a_pending_reg_lock_v1", async (usedWebLock) => {
+              scopeLocked = usedWebLock;
+              window.__a2aPendingReg = window.__a2aPendingReg || {};
+              let saltInLS = false;
+              let salt = usedWebLock ? (safeGetItem(lsStore, pendingPepperKey) || "") : "";
+              if (salt) {
                 saltInLS = true;
               } else {
-                safeSetItem(ssStore, pendingPepperKey, candidateSalt);
-                window.__a2aPendingSalt = candidateSalt;
-                salt = candidateSalt;
+                salt = safeGetItem(ssStore, pendingPepperKey) || window.__a2aPendingSalt || "";
               }
-            }
-            const saltedHex = await digestHex(`${salt}\0${pendingScope}`);
-            if (saltedHex) {
-              scopeHash = saltedHex;
-              unsaltedHash = await digestHex(pendingScope);
-              persistentStore = (saltInLS && usedWebLock) ? lsStore : ssStore;
-            } else {
-              scopeHash = `fnv_${fnv64Hex(`${salt}\0${pendingScope}`)}`;
-              persistentStore = ssStore;
-            }
-            entryKey = `${keyPrefix}${scopeHash}`;
-          });
-          await withNamedLock(`a2a_pending_scope_${scopeHash}`, async () => {
-            await withNamedLock("a2a_pending_reg_lock_v1", async () => {
-              // Check dedicated per-scope key first (isolated per scope, serialized across tabs via Web Lock)
-              idem = safeGetItem(persistentStore, entryKey) || (persistentStore !== ssStore ? safeGetItem(ssStore, entryKey) || "" : "");
-              let cleanupLegacy = null;
-              // Migrate any prior shared legacy store entry if matching (delete only after new key persists)
-              if (!idem && unsaltedHash) {
-                const legacyUnsaltedKey = `${keyPrefix}${unsaltedHash}`;
-                idem = safeGetItem(lsStore, legacyUnsaltedKey) || "";
-                if (idem) cleanupLegacy = () => safeRemoveItem(lsStore, legacyUnsaltedKey);
-              }
-              if (!idem) {
-                const rawLegacy = safeGetItem(lsStore, legacyStoreKey);
-                if (rawLegacy) {
-                  try {
-                    const parsed = JSON.parse(rawLegacy);
-                    if (parsed && typeof parsed === "object") {
-                      if (typeof parsed.scope === "string" && parsed.scope === pendingScope && typeof parsed.idem === "string") {
-                        idem = parsed.idem;
-                        cleanupLegacy = () => safeRemoveItem(lsStore, legacyStoreKey);
-                      } else if (typeof parsed.scopeHash === "string" && (parsed.scopeHash === unsaltedHash || parsed.scopeHash === scopeHash) && typeof parsed.idem === "string") {
-                        idem = parsed.idem;
-                        cleanupLegacy = () => safeRemoveItem(lsStore, legacyStoreKey);
-                      } else if (parsed.byScopeHash && typeof parsed.byScopeHash === "object") {
-                        const m = parsed.byScopeHash;
-                        let matched = false;
-                        if (typeof m[scopeHash] === "string" && m[scopeHash]) { idem = m[scopeHash]; matched = true; }
-                        else if (unsaltedHash && typeof m[unsaltedHash] === "string" && m[unsaltedHash]) { idem = m[unsaltedHash]; matched = true; }
-                        if (matched) {
-                          cleanupLegacy = () => {
-                            delete m[scopeHash];
-                            if (unsaltedHash) delete m[unsaltedHash];
-                            if (Object.keys(m).length === 0) safeRemoveItem(lsStore, legacyStoreKey);
-                            else safeSetItem(lsStore, legacyStoreKey, JSON.stringify({ byScopeHash: m }));
-                          };
-                        }
-                      }
-                    }
-                  } catch {}
+              if (!salt && window.crypto && window.crypto.getRandomValues) {
+                const buf = new Uint8Array(16);
+                window.crypto.getRandomValues(buf);
+                const candidateSalt = Array.from(buf).map(b => b.toString(16).padStart(2, "0")).join("");
+                if (usedWebLock && safeSetItem(lsStore, pendingPepperKey, candidateSalt)) {
+                  salt = candidateSalt;
+                  saltInLS = true;
+                } else {
+                  safeSetItem(ssStore, pendingPepperKey, candidateSalt);
+                  window.__a2aPendingSalt = candidateSalt;
+                  salt = candidateSalt;
                 }
               }
-              if (!idem) {
-                const ssLegacy = safeGetItem(ssStore, legacyStoreKey);
-                if (ssLegacy) {
-                  try {
-                    const sp = JSON.parse(ssLegacy);
-                    if (sp && sp.byScopeHash && typeof sp.byScopeHash[scopeHash] === "string") {
-                      idem = sp.byScopeHash[scopeHash];
-                      cleanupLegacy = () => scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
-                    } else if (sp && sp.byScopeHash && unsaltedHash && typeof sp.byScopeHash[unsaltedHash] === "string") {
-                      idem = sp.byScopeHash[unsaltedHash];
-                      cleanupLegacy = () => scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
-                    } else if (sp && typeof sp[pendingScope] === "string") {
-                      idem = sp[pendingScope];
-                      cleanupLegacy = () => scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
-                    }
-                  } catch {}
+              const saltedHex = await digestHex(`${salt}\0${pendingScope}`);
+              if (saltedHex) {
+                scopeHash = saltedHex;
+                unsaltedHash = await digestHex(pendingScope);
+                persistentStore = (saltInLS && usedWebLock) ? lsStore : ssStore;
+              } else {
+                scopeHash = `fnv_${fnv64Hex(`${salt}\0${pendingScope}`)}`;
+                persistentStore = ssStore;
+              }
+              entryKey = `${keyPrefix}${scopeHash}`;
+            });
+            await withNamedLock(`a2a_pending_scope_${scopeHash}`, async (usedScopeWebLock) => {
+              await withNamedLock("a2a_pending_reg_lock_v1", async (usedInnerWebLock) => {
+                const allowLS = scopeLocked && usedScopeWebLock && usedInnerWebLock;
+                if (!allowLS) persistentStore = ssStore;
+                idem = safeGetItem(persistentStore, entryKey) || (persistentStore !== ssStore ? safeGetItem(ssStore, entryKey) || "" : "");
+                const cleanups = [];
+                if (!idem && allowLS) {
+                  const mig = migrateLegacyPendingFromStore(lsStore, scopeHash, unsaltedHash);
+                  if (mig) { idem = mig.idem; cleanups.push(mig.cleanup); }
                 }
-              }
-              if (!idem && window.__a2aPendingReg[scopeHash]) {
-                idem = window.__a2aPendingReg[scopeHash];
-              }
-              if (!idem) {
-                idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
-              }
-              window.__a2aPendingReg[scopeHash] = idem;
-              let persisted = safeSetItem(persistentStore, entryKey, idem);
-              if (!persisted && persistentStore !== ssStore) {
-                persisted = safeSetItem(ssStore, entryKey, idem);
-                if (persisted) persistentStore = ssStore;
-              }
-              if (persisted) {
-                if (cleanupLegacy) cleanupLegacy();
-                scrubLegacyScope(lsStore, scopeHash, unsaltedHash);
-                scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
-              }
-            });
-            setStatus("connect-status", "正在向 Hub 註冊瀏覽器工作台身分...");
-            const data = await hubFetch("/hub/v1/agents/register", {
-              method: "POST",
-              headers,
-              body: JSON.stringify({
-                displayName,
-                providerFamily: "browser",
-                transportId: "http-json",
-                capabilities: ["text/plain"],
-                registrationIdempotencyKey: idem,
-              }),
-            }, null);
-            const ident = data.identity || {};
-            if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整憑證");
-            const prof = saveProfile({
-              agentId: ident.agentId,
-              token: ident.agentToken,
-              displayName: ident.displayName || displayName,
-              circleId: ident.circleId || "public",
-              canInvite: Boolean(ident.canInvite),
-              note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
-            });
-            // Verify authenticated session with Hub before clearing recovery key so Hub locks has_authenticated = 1
-            await hubFetch(`/hub/v1/agents/${encodeURIComponent(ident.agentId)}`, {}, prof);
-            try {
-              await withNamedLock("a2a_pending_reg_lock_v1", async () => {
-                if (safeGetItem(persistentStore, entryKey) === idem) safeRemoveItem(persistentStore, entryKey);
-                if (safeGetItem(ssStore, entryKey) === idem) safeRemoveItem(ssStore, entryKey);
-                if (unsaltedHash) safeRemoveItem(lsStore, `${keyPrefix}${unsaltedHash}`);
-                scrubLegacyScope(lsStore, scopeHash, unsaltedHash);
-                scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
+                if (!idem) {
+                  const mig = migrateLegacyPendingFromStore(ssStore, scopeHash, unsaltedHash);
+                  if (mig) { idem = mig.idem; cleanups.push(mig.cleanup); }
+                }
+                if (!idem && window.__a2aPendingReg[scopeHash]) {
+                  idem = window.__a2aPendingReg[scopeHash];
+                }
+                if (!idem) {
+                  idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+                }
+                window.__a2aPendingReg[scopeHash] = idem;
+                let persisted = safeSetItem(persistentStore, entryKey, idem);
+                if (!persisted && persistentStore !== ssStore) {
+                  persisted = safeSetItem(ssStore, entryKey, idem);
+                  if (persisted) persistentStore = ssStore;
+                }
+                if (persisted) {
+                  cleanups.forEach((fn) => fn());
+                  if (allowLS) scrubLegacyScope(lsStore, scopeHash, unsaltedHash);
+                  scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
+                  if (unsaltedHash) safeRemoveItem(ssStore, `${keyPrefix}${unsaltedHash}`);
+                }
               });
-            } catch {}
-            if (window.__a2aPendingReg && scopeHash) delete window.__a2aPendingReg[scopeHash];
-            await connectWithSession(prof);
-            resetChatURL();
-            setStatus("connect-status", "已成功連線！", "ok");
-          });
+              setStatus("connect-status", "正在向 Hub 註冊瀏覽器工作台身分...");
+              const data = await hubFetch("/hub/v1/agents/register", {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                  displayName,
+                  providerFamily: "browser",
+                  transportId: "http-json",
+                  capabilities: ["text/plain"],
+                  registrationIdempotencyKey: idem,
+                }),
+              }, null);
+              const ident = data.identity || {};
+              if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整憑證");
+              const prof = saveProfile({
+                agentId: ident.agentId,
+                token: ident.agentToken,
+                displayName: ident.displayName || displayName,
+                circleId: ident.circleId || "public",
+                canInvite: Boolean(ident.canInvite),
+                note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
+              });
+              savedInviteProf = prof;
+              if (prof._persisted) {
+                // Only confirm Hub auth (which flips has_authenticated = 1) when durable profile storage succeeded
+                await hubFetch(`/hub/v1/agents/${encodeURIComponent(ident.agentId)}`, {}, prof);
+                try {
+                  await withNamedLock("a2a_pending_reg_lock_v1", async (lockOk) => {
+                    if (safeGetItem(persistentStore, entryKey) === idem) safeRemoveItem(persistentStore, entryKey);
+                    if (safeGetItem(ssStore, entryKey) === idem) safeRemoveItem(ssStore, entryKey);
+                    if (unsaltedHash) {
+                      if (scopeLocked && lockOk) safeRemoveItem(lsStore, `${keyPrefix}${unsaltedHash}`);
+                      safeRemoveItem(ssStore, `${keyPrefix}${unsaltedHash}`);
+                    }
+                    if (scopeLocked && lockOk) scrubLegacyScope(lsStore, scopeHash, unsaltedHash);
+                    scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
+                  });
+                } catch {}
+                if (window.__a2aPendingReg && scopeHash) delete window.__a2aPendingReg[scopeHash];
+                await connectWithSession(prof);
+                setStatus("connect-status", "已成功連線！", "ok");
+              } else {
+                await connectWithSession(prof);
+                setStatus("connect-status", "已連線！但瀏覽器儲存空間無法寫入，請立即點擊左側「複製憑證」備份以免重整後遺失。", "warn");
+              }
+            });
+          } catch (invErr) {
+            if (savedInviteProf && savedInviteProf._persisted) {
+              throw new Error(`已取得並儲存本機憑證（${savedInviteProf.agentId}），但連線驗證逾時（${invErr.message || "網路錯誤"}）；請直接點上方「切換 / 已儲存憑證」連線，無需重用邀請碼。`);
+            }
+            throw invErr;
+          }
         } else {
-          await withNamedLock("a2a_pending_reg_lock_v1", async () => {
-            scrubLegacyScope(lsStore);
+          await withNamedLock("a2a_pending_reg_lock_v1", async (usedWebLock) => {
+            if (usedWebLock) scrubLegacyScope(lsStore);
             scrubLegacyScope(ssStore);
             idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
           });
@@ -2786,7 +2847,6 @@
             note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
           });
           await connectWithSession(prof);
-          resetChatURL();
           setStatus("connect-status", "已成功連線！", "ok");
         }
       } else {
@@ -2806,9 +2866,8 @@
           circleId: agentObj.circleId || "public",
           note,
         });
-        resetChatURL();
-        setStatus("connect-status", "憑證驗證成功！", "ok");
         await connectWithSession(prof);
+        setStatus("connect-status", "憑證驗證成功！", "ok");
       }
     } catch (err) {
       setStatus("connect-status", err.message || "連線失敗", "error");
@@ -3274,7 +3333,6 @@
       if (gmId && seenGroupMsgIds.has(gmId)) {
         persisted = true;
       } else {
-        if (gmId) trackBounded(seenGroupMsgIds, gmId);
         const store = loadHistory(current);
         const existing = store[targetThread] || [];
         const dk = gmId ? `gm:${gmId}` : `seq:${seq}`;
@@ -3288,6 +3346,7 @@
           createdAt: item.createdAt,
           state: `SEQ #${seq}`,
         }, current);
+        if (gmId && persisted) trackBounded(seenGroupMsgIds, gmId);
       }
     } else {
       const peerId = item.requesterAgentId;
@@ -3677,7 +3736,6 @@
     const prof = loadProfiles()[pid];
     if (!prof) return;
     try {
-      resetChatURL();
       await connectWithSession(prof);
     } catch (err) {
       setStatus("connect-status", err.message || "切換失敗", "error");
@@ -4914,9 +4972,8 @@
       canInvite: Boolean(data.canInvite || ident.canInvite),
       note: ident.circleId && ident.circleId !== "public" ? "Passkey 私密圈" : "Passkey",
     });
-    resetChatURL();
-    setStatus("connect-status", "Passkey 登入成功！", "ok");
     await connectWithSession(prof);
+    setStatus("connect-status", "Passkey 登入成功！", "ok");
   }
 
   async function initializePasskeyConditionalUI() {
@@ -5281,7 +5338,8 @@
   renderSavedProfilesPicker();
   renderChatArea();
   const hasHashInvite = consumeHashInviteToken();
-  const activePid = safeGetLS(ACTIVE_PROFILE_KEY) || safeGetItem(getStorage("sessionStorage"), ACTIVE_PROFILE_KEY) || memoryFallbackActivePid;
+  const initialProfileState = readAuthoritativeProfileState();
+  const activePid = initialProfileState.activePid;
   const profiles = loadProfiles();
   if (!hasHashInvite && activePid && profiles[activePid]) {
     detectPasskeyCapabilities().then(() => {
