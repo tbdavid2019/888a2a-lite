@@ -2022,6 +2022,8 @@
   let activeChat = null; // { type: "peer" | "group", id: string, title: string }
   let ackedSeqs = new Set();
   let failedSeqs = new Set();
+  let failedAckSeqs = new Set();
+  let inboxSyncDegraded = false;
   let seenGroupMsgIds = new Set();
   let lastSeq = 0;
   let maxAckedSeq = 0;
@@ -2124,19 +2126,69 @@
     return `${circleId || "public"}:${agentId}`;
   }
 
-  function readAuthoritativeProfileState(allowLS = true) {
+  let webLocksUsable = null;
+
+  async function withNamedLock(lockName, fn) {
+    const runInTabMutex = async (usedWebLock) => {
+      if (!usedWebLock) webLocksUsable = false;
+      window.__a2aLockQueues = window.__a2aLockQueues || {};
+      const prev = window.__a2aLockQueues[lockName] || Promise.resolve();
+      const run = prev.catch(() => {}).then(() => fn(usedWebLock));
+      window.__a2aLockQueues[lockName] = run.catch(() => {});
+      return await run;
+    };
+    let lockReqFn = null;
+    try {
+      const lockApi = typeof navigator !== "undefined" ? navigator.locks : null;
+      if (lockApi && typeof lockApi.request === "function") {
+        lockReqFn = lockApi.request.bind(lockApi);
+      }
+    } catch {
+      lockReqFn = null;
+    }
+    if (lockReqFn) {
+      let fnStarted = false;
+      try {
+        return await lockReqFn(lockName, async () => {
+          fnStarted = true;
+          if (webLocksUsable === null) webLocksUsable = true;
+          return await runInTabMutex(true);
+        });
+      } catch (err) {
+        if (!fnStarted) return await runInTabMutex(false);
+        throw err;
+      }
+    }
+    return await runInTabMutex(false);
+  }
+
+  async function probeWebLocksSupport() {
+    if (webLocksUsable !== null) return webLocksUsable;
+    await withNamedLock("a2a_probe_lock_v1", (used) => {
+      webLocksUsable = Boolean(used);
+    });
+    return webLocksUsable;
+  }
+
+  function canUseSharedLS() {
+    return webLocksUsable === true;
+  }
+
+  function readAuthoritativeProfileState(allowLS = canUseSharedLS()) {
     const ls = allowLS ? getStorage("localStorage") : null;
     const ss = getStorage("sessionStorage");
     const parseCandidate = (store, fallbackTs) => {
       if (!store) return null;
       const raw = safeGetItem(store, PROFILE_KEY);
       if (raw == null) return null;
-      const ts = Number(safeGetItem(store, PROFILE_TS_KEY) || "") || fallbackTs;
       try {
         const obj = JSON.parse(raw || "{}");
-        if (obj && typeof obj === "object") {
-          return { raw: obj, activePid: safeGetItem(store, ACTIVE_PROFILE_KEY) || "", ts };
+        if (!obj || typeof obj !== "object") return null;
+        if (obj._v === 2 && obj.profiles && typeof obj.profiles === "object") {
+          return { raw: obj.profiles, activePid: typeof obj.activePid === "string" ? obj.activePid : "", ts: Number(obj.ts) || fallbackTs };
         }
+        const ts = Number(safeGetItem(store, PROFILE_TS_KEY) || "") || fallbackTs;
+        return { raw: obj, activePid: safeGetItem(store, ACTIVE_PROFILE_KEY) || "", ts };
       } catch {}
       return null;
     };
@@ -2154,55 +2206,62 @@
     return winner || { raw: {}, activePid: "", ts: 0 };
   }
 
-  function loadProfiles(allowLS = true) {
+  function loadProfiles(allowLS = canUseSharedLS()) {
     const state = readAuthoritativeProfileState(allowLS);
     const cleaned = {};
     Object.entries(state.raw || {}).forEach(([k, v]) => {
       if (v && v.agentId && v.token) {
         const pid = profileIdFor(v.circleId, v.agentId);
-        const { _persisted, _allowLS, ...cleanVal } = v;
-        cleaned[pid] = { ...cleanVal, profileId: pid };
+        const { _persisted, _durablyShared, _allowLS, ...cleanVal } = v;
+        cleaned[pid] = { ...cleanVal, profileId: pid, _allowLS: allowLS };
       }
     });
     return cleaned;
   }
 
-  function writeProfileState(all, activePid, opts = {}) {
-    const allowLS = opts.allowLS !== false;
-    const ls = allowLS ? getStorage("localStorage") : null;
-    const ss = getStorage("sessionStorage");
-    const existingMaxTs = Math.max(
-      ls ? (Number(safeGetItem(ls, PROFILE_TS_KEY) || "") || 0) : 0,
-      Number(safeGetItem(ss, PROFILE_TS_KEY) || "") || 0,
-      memoryFallbackUpdatedAt,
-      2
-    );
-    const ts = Math.max(Date.now(), existingMaxTs + 1);
+  function sanitizeProfileMap(all) {
     const cleanAll = {};
     Object.entries(all || {}).forEach(([k, v]) => {
       if (v && typeof v === "object") {
-        const { _persisted, _allowLS, ...rest } = v;
+        const { _persisted, _durablyShared, _allowLS, ...rest } = v;
         cleanAll[k] = rest;
       }
     });
-    memoryFallbackProfiles = cleanAll;
-    memoryFallbackActivePid = activePid;
-    memoryFallbackUpdatedAt = ts;
-    const serialized = JSON.stringify(cleanAll);
+    return cleanAll;
+  }
+
+  function writeProfileStateUnlocked(all, activePid, allowLS) {
+    const ls = allowLS ? getStorage("localStorage") : null;
+    const ss = getStorage("sessionStorage");
+    const lsState = ls ? readAuthoritativeProfileState(true) : { ts: 0 };
+    const ssState = readAuthoritativeProfileState(false);
+    const existingMaxTs = Math.max(lsState.ts || 0, ssState.ts || 0, memoryFallbackUpdatedAt, 2);
+    const ts = Math.max(Date.now(), existingMaxTs + 1);
+    const cleanAll = sanitizeProfileMap(all);
+    // Atomic single-key envelope prevents PROFILE_KEY / PROFILE_TS_KEY / ACTIVE_PROFILE_KEY partial mismatches
+    const serialized = JSON.stringify({ _v: 2, ts, activePid: activePid || "", profiles: cleanAll });
     const persistTo = (store) => {
       if (!store) return false;
-      const okP = safeSetItem(store, PROFILE_KEY, serialized);
-      const okA = activePid ? safeSetItem(store, ACTIVE_PROFILE_KEY, activePid) : (safeRemoveItem(store, ACTIVE_PROFILE_KEY), true);
-      const okT = safeSetItem(store, PROFILE_TS_KEY, String(ts));
-      return okP && okA && okT;
+      const okEnvelope = safeSetItem(store, PROFILE_KEY, serialized);
+      if (okEnvelope) {
+        if (activePid) safeSetItem(store, ACTIVE_PROFILE_KEY, activePid);
+        else safeRemoveItem(store, ACTIVE_PROFILE_KEY);
+        safeSetItem(store, PROFILE_TS_KEY, String(ts));
+      }
+      return okEnvelope;
     };
     const okLs = allowLS ? persistTo(ls) : false;
     const okSs = persistTo(ss);
-    return okLs || okSs;
+    if (okLs || okSs) {
+      memoryFallbackProfiles = cleanAll;
+      memoryFallbackActivePid = activePid || "";
+      memoryFallbackUpdatedAt = ts;
+    }
+    return { persisted: okLs || okSs, okLs, okSs };
   }
 
   function renderSavedProfilesPicker() {
-    const allowLS = session?._allowLS !== false;
+    const allowLS = canUseSharedLS() && session?._allowLS !== false;
     const all = loadProfiles(allowLS);
     const entries = Object.values(all);
     const row = $("saved-profiles-row");
@@ -2220,26 +2279,30 @@
     row.classList.remove("hidden");
   }
 
-  function saveProfile(prof, opts = {}) {
-    const allowLS = opts.allowLS !== false;
-    const all = loadProfiles(allowLS);
-    const pid = profileIdFor(prof.circleId, prof.agentId);
-    const { _persisted, _allowLS, ...cleanProf } = prof;
-    const stored = { ...cleanProf, profileId: pid };
-    all[pid] = stored;
-    const persisted = writeProfileState(all, pid, { allowLS });
-    renderSavedProfilesPicker();
-    return { ...stored, _persisted: persisted, _allowLS: allowLS };
+  async function saveProfile(prof, opts = {}) {
+    return await withNamedLock("a2a_profile_state_lock_v1", async (usedLock) => {
+      const allowLS = usedLock && canUseSharedLS() && opts.allowLS !== false;
+      const all = loadProfiles(allowLS);
+      const pid = profileIdFor(prof.circleId, prof.agentId);
+      const { _persisted, _durablyShared, _allowLS, ...cleanProf } = prof;
+      const stored = { ...cleanProf, profileId: pid };
+      all[pid] = stored;
+      const wr = writeProfileStateUnlocked(all, pid, allowLS);
+      renderSavedProfilesPicker();
+      return { ...stored, _persisted: wr.persisted, _durablyShared: wr.okLs, _allowLS: allowLS };
+    });
   }
 
-  function removeProfile(pid, opts = {}) {
-    const allowLS = opts.allowLS !== false;
-    const state = readAuthoritativeProfileState(allowLS);
-    const all = loadProfiles(allowLS);
-    delete all[pid];
-    const nextActive = state.activePid === pid ? "" : state.activePid;
-    writeProfileState(all, nextActive, { allowLS });
-    renderSavedProfilesPicker();
+  async function removeProfile(pid, opts = {}) {
+    return await withNamedLock("a2a_profile_state_lock_v1", async (usedLock) => {
+      const allowLS = usedLock && canUseSharedLS() && opts.allowLS !== false;
+      const state = readAuthoritativeProfileState(allowLS);
+      const all = loadProfiles(allowLS);
+      delete all[pid];
+      const nextActive = state.activePid === pid ? "" : state.activePid;
+      writeProfileStateUnlocked(all, nextActive, allowLS);
+      renderSavedProfilesPicker();
+    });
   }
 
   function historyKey(targetSession = session) {
@@ -2251,20 +2314,24 @@
     try { return JSON.parse(JSON.stringify(obj || {})); } catch { return {}; }
   }
 
-  function loadHistory(targetSession = session) {
+  function loadHistoryWithMeta(targetSession = session) {
     const k = historyKey(targetSession);
-    if (!k) return {};
-    const allowLS = targetSession?._allowLS !== false;
+    if (!k) return { data: {}, ts: 0 };
+    const allowLS = canUseSharedLS() && targetSession?._allowLS !== false;
     const ls = allowLS ? getStorage("localStorage") : null;
     const ss = getStorage("sessionStorage");
     const parseHist = (store, fallbackTs) => {
       if (!store) return null;
       const raw = safeGetItem(store, k);
       if (raw == null) return null;
-      const ts = Number(safeGetItem(store, `${k}:ts`) || "") || fallbackTs;
       try {
         const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object") return { data: parsed, ts };
+        if (!parsed || typeof parsed !== "object") return null;
+        if (parsed._v === 2 && parsed.threads && typeof parsed.threads === "object") {
+          return { data: parsed.threads, ts: Number(parsed.ts) || fallbackTs };
+        }
+        const ts = Number(safeGetItem(store, `${k}:ts`) || "") || fallbackTs;
+        return { data: parsed, ts };
       } catch {}
       return null;
     };
@@ -2277,26 +2344,28 @@
       if (!c) continue;
       if (!winner || c.ts > winner.ts) winner = c;
     }
-    return winner ? cloneHistoryObj(winner.data) : {};
+    return winner ? { data: cloneHistoryObj(winner.data), ts: winner.ts } : { data: {}, ts: 0 };
   }
 
-  function saveHistory(store, targetSession = session) {
+  function loadHistory(targetSession = session) {
+    return loadHistoryWithMeta(targetSession).data;
+  }
+
+  function saveHistoryUnlocked(store, targetSession = session, usedLock = canUseSharedLS()) {
     const k = historyKey(targetSession);
     if (!k) return false;
-    const allowLS = targetSession?._allowLS !== false;
+    const allowLS = usedLock && canUseSharedLS() && targetSession?._allowLS !== false;
     const ls = allowLS ? getStorage("localStorage") : null;
     const ss = getStorage("sessionStorage");
-    const existingMaxTs = Math.max(
-      ls ? (Number(safeGetItem(ls, `${k}:ts`) || "") || 0) : 0,
-      Number(safeGetItem(ss, `${k}:ts`) || "") || 0,
-      memoryFallbackHistoryTs[k] || 0,
-      2
-    );
-    const ts = Math.max(Date.now(), existingMaxTs + 1);
-    const serialized = JSON.stringify(store);
+    const liveMeta = loadHistoryWithMeta(targetSession);
+    const ts = Math.max(Date.now(), liveMeta.ts + 1, memoryFallbackHistoryTs[k] || 0, 2);
+    // Atomic single-key envelope prevents k / k:ts mismatch
+    const serialized = JSON.stringify({ _v: 2, ts, threads: store || {} });
     const persistHist = (st) => {
       if (!st) return false;
-      return safeSetItem(st, k, serialized) && safeSetItem(st, `${k}:ts`, String(ts));
+      const ok = safeSetItem(st, k, serialized);
+      if (ok) safeSetItem(st, `${k}:ts`, String(ts));
+      return ok;
     };
     const okLs = allowLS ? persistHist(ls) : false;
     const okSs = persistHist(ss);
@@ -2308,14 +2377,18 @@
     return false;
   }
 
-  function appendLocalMessage(threadKey, entry, targetSession = session) {
-    const store = loadHistory(targetSession);
-    const list = store[threadKey] || [];
-    if (entry.dedupKey && list.some((m) => m.dedupKey === entry.dedupKey)) return true;
-    list.push(entry);
-    if (list.length > 200) list.splice(0, list.length - 200);
-    store[threadKey] = list;
-    return saveHistory(store, targetSession);
+  async function appendLocalMessage(threadKey, entry, targetSession = session) {
+    const k = historyKey(targetSession);
+    if (!k) return false;
+    return await withNamedLock(`a2a_history_lock_${k}`, (usedLock) => {
+      const store = loadHistory(targetSession);
+      const list = store[threadKey] || [];
+      if (entry.dedupKey && list.some((m) => m.dedupKey === entry.dedupKey)) return true;
+      list.push(entry);
+      if (list.length > 200) list.splice(0, list.length - 200);
+      store[threadKey] = list;
+      return saveHistoryUnlocked(store, targetSession, usedLock);
+    });
   }
 
   function buildEmptyState(title, desc, sub = "") {
@@ -2497,6 +2570,8 @@
     Object.keys(unreadCounts).forEach((k) => delete unreadCounts[k]);
     ackedSeqs = new Set();
     failedSeqs = new Set();
+    failedAckSeqs = new Set();
+    inboxSyncDegraded = false;
     seenGroupMsgIds = new Set();
     lastSeq = 0;
     maxAckedSeq = 0;
@@ -2563,6 +2638,9 @@
         refreshRosterAndGroups(myEpoch).catch(() => {});
         refreshCircleResources(myEpoch).catch(() => {});
         refreshCircleSkills(myEpoch).catch(() => {});
+        if (inboxSyncDegraded || failedSeqs.size > 0) {
+          catchupInbox(myEpoch).catch(() => {});
+        }
       }
     }, 15000);
 
@@ -2639,37 +2717,6 @@
         };
         const lsStore = getStorage("localStorage");
         const ssStore = getStorage("sessionStorage");
-        const withNamedLock = async (lockName, fn) => {
-          const runInTabMutex = async (usedWebLock) => {
-            window.__a2aLockQueues = window.__a2aLockQueues || {};
-            const prev = window.__a2aLockQueues[lockName] || Promise.resolve();
-            const run = prev.catch(() => {}).then(() => fn(usedWebLock));
-            window.__a2aLockQueues[lockName] = run.catch(() => {});
-            return await run;
-          };
-          let lockReqFn = null;
-          try {
-            const lockApi = typeof navigator !== "undefined" ? navigator.locks : null;
-            if (lockApi && typeof lockApi.request === "function") {
-              lockReqFn = lockApi.request.bind(lockApi);
-            }
-          } catch {
-            lockReqFn = null;
-          }
-          if (lockReqFn) {
-            let fnStarted = false;
-            try {
-              return await lockReqFn(lockName, async () => {
-                fnStarted = true;
-                return await runInTabMutex(true);
-              });
-            } catch (err) {
-              if (!fnStarted) return await runInTabMutex(false);
-              throw err;
-            }
-          }
-          return await runInTabMutex(false);
-        };
         const pendingScope = `${displayName}\0${sharedKey}`;
         let persistentStore = ssStore;
         let entryKey = "";
@@ -2789,14 +2836,15 @@
                 regAllowLS = scopeWebLockOk && usedInnerWebLock;
                 if (!regAllowLS) persistentStore = ssStore;
                 idem = safeGetItem(persistentStore, entryKey) || (persistentStore !== ssStore ? safeGetItem(ssStore, entryKey) || "" : "");
-                const cleanups = [];
+                const lsCleanups = [];
+                const ssCleanups = [];
                 if (!idem && regAllowLS) {
                   const mig = migrateLegacyPendingFromStore(lsStore, scopeHash, unsaltedHash);
-                  if (mig) { idem = mig.idem; cleanups.push(mig.cleanup); }
+                  if (mig) { idem = mig.idem; lsCleanups.push(mig.cleanup); }
                 }
                 if (!idem) {
                   const mig = migrateLegacyPendingFromStore(ssStore, scopeHash, unsaltedHash);
-                  if (mig) { idem = mig.idem; cleanups.push(mig.cleanup); }
+                  if (mig) { idem = mig.idem; ssCleanups.push(mig.cleanup); }
                 }
                 if (!idem && window.__a2aPendingReg[scopeHash]) {
                   idem = window.__a2aPendingReg[scopeHash];
@@ -2805,17 +2853,24 @@
                   idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
                 }
                 window.__a2aPendingReg[scopeHash] = idem;
-                let persisted = safeSetItem(persistentStore, entryKey, idem);
-                if (!persisted && persistentStore !== ssStore) {
-                  persisted = safeSetItem(ssStore, entryKey, idem);
-                  if (persisted) persistentStore = ssStore;
-                }
-                if (persisted) {
-                  cleanups.forEach((fn) => fn());
-                  if (regAllowLS) {
-                    scrubLegacyScope(lsStore, scopeHash, unsaltedHash);
-                    if (unsaltedHash) safeRemoveItem(lsStore, `${keyPrefix}${unsaltedHash}`);
+                let lsPersisted = false;
+                let ssPersisted = false;
+                if (persistentStore === lsStore) {
+                  lsPersisted = safeSetItem(lsStore, entryKey, idem);
+                  if (!lsPersisted) {
+                    ssPersisted = safeSetItem(ssStore, entryKey, idem);
+                    if (ssPersisted) persistentStore = ssStore;
                   }
+                } else {
+                  ssPersisted = safeSetItem(ssStore, entryKey, idem);
+                }
+                if (lsPersisted && regAllowLS) {
+                  lsCleanups.forEach((fn) => fn());
+                  scrubLegacyScope(lsStore, scopeHash, unsaltedHash);
+                  if (unsaltedHash) safeRemoveItem(lsStore, `${keyPrefix}${unsaltedHash}`);
+                }
+                if (lsPersisted || ssPersisted) {
+                  ssCleanups.forEach((fn) => fn());
                   scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
                   if (unsaltedHash) safeRemoveItem(ssStore, `${keyPrefix}${unsaltedHash}`);
                 }
@@ -2834,7 +2889,7 @@
               }, null);
               const ident = data.identity || {};
               if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整憑證");
-              const prof = saveProfile({
+              const prof = await saveProfile({
                 agentId: ident.agentId,
                 token: ident.agentToken,
                 displayName: ident.displayName || displayName,
@@ -2844,12 +2899,12 @@
               }, { allowLS: regAllowLS && scopeWebLockOk });
               savedInviteProf = prof;
               if (!prof._persisted) {
-                // Avoid sending authenticated requests that permanently lock has_authenticated = 1 when neither storage layer can persist the token
+                switchConnectMode("resume");
                 if ($("resume-agent-id")) $("resume-agent-id").value = prof.agentId;
                 if ($("resume-token")) $("resume-token").value = prof.token;
                 if ($("resume-name")) $("resume-name").value = prof.displayName || "";
                 if ($("resume-key")) $("resume-key").value = prof.note || "";
-                throw new Error("瀏覽器限制寫入 localStorage／sessionStorage，為避免永久鎖定一次性邀請恢復權限，已暫停自動連線並將新憑證帶入「接續既有 Agent ID / Token」分頁，請先備份憑證後手動接續連線。");
+                throw new Error("瀏覽器限制寫入 localStorage／sessionStorage，為避免永久鎖定一次性邀請恢復權限，已暫停自動連線並切換至「接續既有 Agent ID / Token」分頁預填新憑證，請先備份後再手動連線。");
               }
               await hubFetch(`/hub/v1/agents/${encodeURIComponent(ident.agentId)}`, {}, prof);
               try {
@@ -2869,7 +2924,11 @@
               } catch {}
               if (window.__a2aPendingReg && scopeHash) delete window.__a2aPendingReg[scopeHash];
               await connectWithSession(prof);
-              setStatus("connect-status", "已成功連線！", "ok");
+              if (prof._durablyShared) {
+                setStatus("connect-status", "已成功連線！", "ok");
+              } else {
+                setStatus("connect-status", "已成功連線（目前僅以分頁 sessionStorage 暫存憑證；關閉分頁前建議點擊左側「複製憑證」備份）。", "warn");
+              }
             });
           } catch (invErr) {
             if (savedInviteProf && savedInviteProf._persisted) {
@@ -2899,7 +2958,7 @@
           }, null);
           const ident = data.identity || {};
           if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整憑證");
-          const prof = saveProfile({
+          const prof = await saveProfile({
             agentId: ident.agentId,
             token: ident.agentToken,
             displayName: ident.displayName || displayName,
@@ -2908,7 +2967,11 @@
             note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
           }, { allowLS: regAllowLS });
           await connectWithSession(prof);
-          setStatus("connect-status", "已成功連線！", "ok");
+          if (prof._persisted) {
+            setStatus("connect-status", "已成功連線！", "ok");
+          } else {
+            setStatus("connect-status", "已連線！但瀏覽器儲存空間無法寫入，重整後憑證將遺失，請立即複製備份。", "warn");
+          }
         }
       } else {
         const agentId = $("resume-agent-id").value.trim();
@@ -2920,7 +2983,7 @@
         setStatus("connect-status", "正在驗證 Agent 憑證...");
         const selfCard = await hubFetch(`/hub/v1/agents/${encodeURIComponent(agentId)}`, {}, probeSession);
         const agentObj = selfCard.agent || selfCard;
-        const prof = saveProfile({
+        const prof = await saveProfile({
           agentId,
           token,
           displayName: displayName || agentObj.displayName || agentId,
@@ -3215,11 +3278,10 @@
     if (!session || expectedEpoch !== sessionEpoch) return;
     const current = session;
     try {
-      const store = loadHistory(current);
+      const k = historyKey(current);
+      if (!k) return;
       const tKey = `group:${groupId}`;
-      const existing = store[tKey] || [];
-      const byId = new Map(existing.map((m) => [m.dedupKey, m]));
-      const fetchedGmIds = [];
+      const fetchedById = new Map();
       let afterId = 0;
       while (expectedEpoch === sessionEpoch && session === current) {
         const data = await hubFetch(`/hub/v1/groups/${encodeURIComponent(groupId)}/history?afterId=${afterId}&limit=100`, {}, current);
@@ -3229,8 +3291,7 @@
         msgs.forEach((gm) => {
           const msgId = gm.groupMessageId ?? gm.id;
           const dk = msgId != null ? `gm:${msgId}` : `gm-ts:${gm.createdAt}:${gm.senderAgentId}`;
-          if (msgId != null) fetchedGmIds.push(msgId);
-          byId.set(dk, {
+          fetchedById.set(dk, {
             dedupKey: dk,
             fromSelf: gm.senderAgentId === current.agentId,
             senderId: gm.senderAgentId,
@@ -3238,16 +3299,32 @@
             text: gm.message,
             createdAt: gm.createdAt,
             state: "GROUP",
+            _gmId: msgId,
           });
         });
         const nextId = Number(data.nextId || 0);
         if (!nextId || nextId <= afterId) break;
         afterId = nextId;
       }
-      store[tKey] = Array.from(byId.values()).slice(-200);
-      if (saveHistory(store, current)) {
-        fetchedGmIds.forEach((id) => trackBounded(seenGroupMsgIds, id));
-      }
+      if (expectedEpoch !== sessionEpoch || session !== current) return;
+      await withNamedLock(`a2a_history_lock_${k}`, (usedLock) => {
+        const latestStore = loadHistory(current);
+        const existing = latestStore[tKey] || [];
+        const merged = new Map(existing.map((m) => [m.dedupKey, m]));
+        fetchedById.forEach((v, dk) => merged.set(dk, v));
+        const retained = Array.from(merged.values()).slice(-200);
+        const retainedClean = retained.map(({ _gmId, ...entry }) => entry);
+        latestStore[tKey] = retainedClean;
+        if (saveHistoryUnlocked(latestStore, current, usedLock)) {
+          retained.forEach((m) => {
+            if (m._gmId != null) trackBounded(seenGroupMsgIds, m._gmId);
+            else if (typeof m.dedupKey === "string" && m.dedupKey.startsWith("gm:")) {
+              const parsedId = m.dedupKey.slice(3);
+              if (parsedId) trackBounded(seenGroupMsgIds, Number(parsedId) || parsedId);
+            }
+          });
+        }
+      });
     } catch (err) {
       if (expectedEpoch === sessionEpoch) setStatus("composer-status", `載入群組歷史失敗：${err.message}`, "error");
     }
@@ -3401,7 +3478,7 @@
         const existing = store[targetThread] || [];
         const dk = gmId ? `gm:${gmId}` : `seq:${seq}`;
         shouldNotify = !existing.some((m) => m.dedupKey === dk);
-        persisted = appendLocalMessage(targetThread, {
+        persisted = await appendLocalMessage(targetThread, {
           dedupKey: dk,
           fromSelf: item.requesterAgentId === current.agentId,
           senderId: item.requesterAgentId,
@@ -3419,7 +3496,7 @@
       const existing = store[targetThread] || [];
       const dk = `seq:${seq}`;
       shouldNotify = !existing.some((m) => m.dedupKey === dk);
-      persisted = appendLocalMessage(targetThread, {
+      persisted = await appendLocalMessage(targetThread, {
         dedupKey: dk,
         fromSelf: false,
         senderId: peerId,
@@ -3448,7 +3525,9 @@
     const advanceContiguousSeq = (completedSeq) => {
       if (expectedEpoch !== sessionEpoch || session !== current) return;
       failedSeqs.delete(completedSeq);
+      failedAckSeqs.delete(completedSeq);
       if (completedSeq > maxAckedSeq) maxAckedSeq = completedSeq;
+      if (inboxSyncDegraded) return;
       if (failedSeqs.size === 0) {
         if (maxAckedSeq > lastSeq) lastSeq = maxAckedSeq;
       } else {
@@ -3466,7 +3545,10 @@
           advanceContiguousSeq(seq);
         }
       } catch {
-        if (expectedEpoch === sessionEpoch && session === current) failedSeqs.add(seq);
+        if (expectedEpoch === sessionEpoch && session === current) {
+          failedSeqs.add(seq);
+          failedAckSeqs.add(seq);
+        }
       }
     } else {
       advanceContiguousSeq(seq);
@@ -3476,7 +3558,10 @@
   async function catchupInbox(expectedEpoch = sessionEpoch) {
     if (!session || expectedEpoch !== sessionEpoch) return;
     const current = session;
-    let cursor = lastSeq;
+    const startCursor = lastSeq;
+    let cursor = startCursor;
+    const returnedSeqs = new Set();
+    let syncOk = true;
     try {
       while (expectedEpoch === sessionEpoch && session === current) {
         const data = await hubFetch(`/hub/v1/agents/${encodeURIComponent(current.agentId)}/inbox?afterSequence=${cursor}&limit=100`, {}, current);
@@ -3485,13 +3570,34 @@
         if (!items.length) break;
         let maxBatchSeq = cursor;
         for (const item of items) {
-          if (typeof item.sequence === "number" && item.sequence > maxBatchSeq) maxBatchSeq = item.sequence;
+          if (typeof item.sequence === "number") {
+            returnedSeqs.add(item.sequence);
+            if (item.sequence > maxBatchSeq) maxBatchSeq = item.sequence;
+          }
           await handleIncomingItem(item, expectedEpoch);
         }
         if (maxBatchSeq <= cursor) break;
         cursor = maxBatchSeq;
       }
-    } catch {}
+    } catch {
+      syncOk = false;
+      if (expectedEpoch === sessionEpoch && session === current) inboxSyncDegraded = true;
+    }
+    if (syncOk && expectedEpoch === sessionEpoch && session === current) {
+      inboxSyncDegraded = false;
+      // If an earlier ACK succeeded on Hub before response loss, a clean Poll from <= seq omits it
+      failedAckSeqs.forEach((s) => {
+        if (s > startCursor && !returnedSeqs.has(s)) {
+          failedAckSeqs.delete(s);
+          failedSeqs.delete(s);
+          trackBounded(ackedSeqs, s);
+          if (s > maxAckedSeq) maxAckedSeq = s;
+        }
+      });
+      if (failedSeqs.size === 0 && maxAckedSeq > lastSeq) {
+        lastSeq = maxAckedSeq;
+      }
+    }
   }
 
   async function startSSE(expectedEpoch = sessionEpoch) {
@@ -3632,7 +3738,7 @@
             message: text,
           }),
         }, current);
-        localSaved = appendLocalMessage(tKey, {
+        localSaved = await appendLocalMessage(tKey, {
           dedupKey: `sent:${reqMeta.idempotencyKey}`,
           fromSelf: true,
           senderId: current.agentId,
@@ -3652,7 +3758,7 @@
         }, current);
         const gm = res.message || {};
         const gmId = gm.groupMessageId ?? gm.id;
-        localSaved = appendLocalMessage(tKey, {
+        localSaved = await appendLocalMessage(tKey, {
           dedupKey: gmId != null ? `gm:${gmId}` : `sent:${reqMeta.idempotencyKey}`,
           fromSelf: true,
           senderId: current.agentId,
@@ -3823,11 +3929,11 @@
       setStatus("connect-status", err.message || "切換失敗", "error");
     }
   });
-  $("btn-forget-saved").addEventListener("click", () => {
+  $("btn-forget-saved").addEventListener("click", async () => {
     const pid = $("saved-profile-select").value;
     if (!pid) return;
     const wasCurrent = session && session.profileId === pid;
-    removeProfile(pid);
+    await removeProfile(pid);
     if (wasCurrent) {
       resetChatURL();
       resetDisconnectedUI("已移除該本機憑證。", "ok");
@@ -5046,7 +5152,7 @@
     const data = await res.json();
     const ident = data.identity || {};
     if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整 Passkey 憑證");
-    const prof = saveProfile({
+    const prof = await saveProfile({
       agentId: ident.agentId,
       token: ident.agentToken,
       displayName: data.displayName || ident.agentId,
@@ -5413,32 +5519,35 @@
   }
 
   // Boot
-  const savedTheme = safeGetLS(THEME_KEY) || ((window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light");
-  applyTheme(savedTheme, false);
-  applyI18n(currentLang);
-  loadHubBanner();
-  renderSavedProfilesPicker();
-  renderChatArea();
-  const hasHashInvite = consumeHashInviteToken();
-  const initialProfileState = readAuthoritativeProfileState();
-  const activePid = initialProfileState.activePid;
-  const profiles = loadProfiles();
-  if (!hasHashInvite && activePid && profiles[activePid]) {
-    detectPasskeyCapabilities().then(() => {
-      if ($("btn-manage-passkeys") && session) $("btn-manage-passkeys").classList.toggle("hidden", !passkeySupported);
-    });
-    connectWithSession(profiles[activePid]).catch((err) => {
-      if (err && (err.status === 401 || err.status === 403)) {
-        removeProfile(activePid);
-        resetDisconnectedUI("既有瀏覽器憑證已失效或被吊銷，請重新加入。", "error");
-        initializePasskeyConditionalUI();
-      } else {
-        resetDisconnectedUI(`暫時無法連線至 Hub（${err?.message || "網路錯誤"}），已保留本機憑證，可點「切換」重試。`, "error");
-      }
-    });
-  } else {
-    initializePasskeyConditionalUI();
-  }
+  void (async () => {
+    await probeWebLocksSupport();
+    const savedTheme = safeGetLS(THEME_KEY) || ((window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light");
+    applyTheme(savedTheme, false);
+    applyI18n(currentLang);
+    loadHubBanner();
+    renderSavedProfilesPicker();
+    renderChatArea();
+    const hasHashInvite = consumeHashInviteToken();
+    const initialProfileState = readAuthoritativeProfileState();
+    const activePid = initialProfileState.activePid;
+    const profiles = loadProfiles();
+    if (!hasHashInvite && activePid && profiles[activePid]) {
+      detectPasskeyCapabilities().then(() => {
+        if ($("btn-manage-passkeys") && session) $("btn-manage-passkeys").classList.toggle("hidden", !passkeySupported);
+      });
+      connectWithSession(profiles[activePid]).catch((err) => {
+        if (err && (err.status === 401 || err.status === 403)) {
+          void removeProfile(activePid);
+          resetDisconnectedUI("既有瀏覽器憑證已失效或被吊銷，請重新加入。", "error");
+          initializePasskeyConditionalUI();
+        } else {
+          resetDisconnectedUI(`暫時無法連線至 Hub（${err?.message || "網路錯誤"}），已保留本機憑證，可點「切換」重試。`, "error");
+        }
+      });
+    } else {
+      initializePasskeyConditionalUI();
+    }
+  })();
 })();
 </script>
 </body>
