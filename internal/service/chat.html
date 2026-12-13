@@ -1950,7 +1950,20 @@
     } catch (err) {
       const name = String(err?.name || "");
       const isQuota = name === "QuotaExceededError" || name === "NS_ERROR_DOM_QUOTA_REACHED" || err?.code === 22 || err?.code === 1014;
-      return { ok: false, blocked: !isQuota };
+      if (!isQuota) return { ok: false, blocked: true };
+      let hasData = true;
+      try { hasData = store.length > 0; } catch { hasData = false; }
+      if (hasData) return { ok: false, blocked: false };
+      let probeOk = false;
+      try {
+        store.setItem("__a2a_ls_probe", "1");
+        probeOk = true;
+      } catch {} finally {
+        if (probeOk) {
+          try { store.removeItem("__a2a_ls_probe"); } catch {}
+        }
+      }
+      return { ok: false, blocked: !probeOk };
     }
   }
 
@@ -2322,14 +2335,20 @@
 
   async function removeProfile(pid, opts = {}) {
     return await withNamedLock("a2a_profile_state_lock_v1", async (usedLock) => {
+      if (typeof opts.shouldProceed === "function" && !opts.shouldProceed()) {
+        return { removed: false, skipped: true };
+      }
       const allowLS = usedLock && canUseSharedLS() && opts.allowLS !== false;
       const state = readAuthoritativeProfileState(allowLS);
       const all = loadProfiles(allowLS);
+      if (opts.expectedToken !== undefined && (!all[pid] || all[pid].token !== opts.expectedToken)) {
+        return { removed: false, skipped: true };
+      }
       delete all[pid];
       const nextActive = state.activePid === pid ? "" : state.activePid;
       const wr = writeProfileStateUnlocked(all, nextActive, allowLS);
       renderSavedProfilesPicker();
-      return wr.persisted;
+      return { removed: wr.persisted, skipped: false };
     });
   }
 
@@ -3376,27 +3395,24 @@
       if (expectedEpoch !== sessionEpoch || session !== current) return;
       await withNamedLock(`a2a_history_lock_${k}`, (usedLock) => {
         if (expectedEpoch !== sessionEpoch || session !== current) return;
-        const latestStore = loadHistory(current);
+        const latestStore = loadHistory(current, false);
         const existing = latestStore[tKey] || [];
         const merged = new Map(existing.map((m) => [m.dedupKey, m]));
         fetchedById.forEach((v, dk) => merged.set(dk, v));
         const sortChrono = (a, b) => {
+          const tA = Date.parse(a.createdAt || "") || 0;
+          const tB = Date.parse(b.createdAt || "") || 0;
+          if (tA !== tB) return tA - tB;
           const dkA = String(a.dedupKey || "");
           const dkB = String(b.dedupKey || "");
           const matchA = /^gm:(\d+)$/.exec(dkA);
           const matchB = /^gm:(\d+)$/.exec(dkB);
-          const bucketA = matchA ? 0 : 1;
-          const bucketB = matchB ? 0 : 1;
+          const idA = matchA ? Number(matchA[1]) : NaN;
+          const idB = matchB ? Number(matchB[1]) : NaN;
+          const bucketA = Number.isFinite(idA) ? 0 : 1;
+          const bucketB = Number.isFinite(idB) ? 0 : 1;
           if (bucketA !== bucketB) return bucketA - bucketB;
-          if (bucketA === 0) {
-            const idA = Number(matchA[1]);
-            const idB = Number(matchB[1]);
-            if (idA !== idB) return idA - idB;
-          } else {
-            const tA = Date.parse(a.createdAt || "") || 0;
-            const tB = Date.parse(b.createdAt || "") || 0;
-            if (tA !== tB) return tA - tB;
-          }
+          if (bucketA === 0 && idA !== idB) return idA - idB;
           if (dkA < dkB) return -1;
           if (dkA > dkB) return 1;
           return 0;
@@ -3404,7 +3420,9 @@
         const retained = Array.from(merged.values()).sort(sortChrono).slice(-200);
         const retainedClean = retained.map(({ _gmId, ...entry }) => entry);
         latestStore[tKey] = retainedClean;
-        saveHistoryUnlocked(latestStore, current, usedLock);
+        if (!saveHistoryUnlocked(latestStore, current, usedLock)) {
+          setStatus("composer-status", "瀏覽器儲存空間寫入失敗，無法完整保存群組歷史紀錄。", "warn");
+        }
       });
     } catch (err) {
       if (expectedEpoch === sessionEpoch) setStatus("composer-status", `載入群組歷史失敗：${err.message}`, "error");
@@ -4017,17 +4035,23 @@
     const pid = $("saved-profile-select").value;
     const prof = loadProfiles()[pid];
     if (!prof) return;
+    const switchEpoch = sessionEpoch + 1;
     try {
       await connectWithSession(prof);
     } catch (err) {
-      setStatus("connect-status", err.message || "切換失敗", "error");
+      if (sessionEpoch === switchEpoch && !session) {
+        resetDisconnectedUI(err.message || "切換失敗", "error");
+      } else if (sessionEpoch === switchEpoch) {
+        setStatus("connect-status", err.message || "切換失敗", "error");
+      }
     }
   });
   $("btn-forget-saved").addEventListener("click", async () => {
     const pid = $("saved-profile-select").value;
     if (!pid) return;
     const wasCurrent = session && session.profileId === pid;
-    const removedOk = await removeProfile(pid);
+    const rmRes = await removeProfile(pid);
+    const removedOk = rmRes.removed;
     if (wasCurrent) {
       resetChatURL();
       if (removedOk) {
@@ -5646,13 +5670,21 @@
       detectPasskeyCapabilities().then(() => {
         if ($("btn-manage-passkeys") && session) $("btn-manage-passkeys").classList.toggle("hidden", !passkeySupported);
       });
+      const bootProf = profiles[activePid];
       const bootEpoch = sessionEpoch + 1;
-      connectWithSession(profiles[activePid]).catch(async (err) => {
+      connectWithSession(bootProf).catch(async (err) => {
         if (sessionEpoch !== bootEpoch || session) return;
         if (err && (err.status === 401 || err.status === 403)) {
-          const removedOk = await removeProfile(activePid);
+          const rmRes = await removeProfile(activePid, {
+            expectedToken: bootProf.token,
+            shouldProceed: () => sessionEpoch === bootEpoch && !session,
+          });
           if (sessionEpoch !== bootEpoch || session) return;
-          resetDisconnectedUI(removedOk ? "既有瀏覽器憑證已失效或被吊銷，請重新加入。" : "既有瀏覽器憑證已失效，但無法從儲存空間移除，請重新加入。", removedOk ? "error" : "warn");
+          if (rmRes.skipped) {
+            resetDisconnectedUI("既有瀏覽器憑證已在其他操作或分頁中更新或移除，請重新選擇或加入。", "warn");
+          } else {
+            resetDisconnectedUI(rmRes.removed ? "既有瀏覽器憑證已失效或被吊銷，請重新加入。" : "既有瀏覽器憑證已失效，但無法從儲存空間移除，請重新加入。", rmRes.removed ? "error" : "warn");
+          }
           initializePasskeyConditionalUI();
         } else {
           resetDisconnectedUI(`暫時無法連線至 Hub（${err?.message || "網路錯誤"}），已保留本機憑證，可點「切換」重試。`, "error");
