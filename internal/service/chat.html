@@ -857,6 +857,7 @@
       <span id="hub-mode-pill" class="pill" data-i18n="hubChecking">Hub 檢查中</span>
       <span id="circle-pill" class="pill hidden">Public Circle</span>
       <span id="sse-pill" class="pill warn"><span class="dot"></span><span id="sse-pill-text" data-i18n="sseDisconnected">未連線</span></span>
+      <button id="btn-topbar-invite" class="hidden" type="button" data-i18n="topbarInviteBtn">+ 邀請進 Circle</button>
       <button id="btn-toggle-connect" class="secondary" type="button" data-i18n="toggleConnect">切換身分 / Circle</button>
       <select id="lang-select" class="compact-select" aria-label="語言 / Language">
         <option value="zh-TW">繁體中文</option>
@@ -900,6 +901,7 @@
             <button id="btn-manage-passkeys" class="secondary hidden" type="button" style="padding:5px 8px;font-size:12px" data-i18n="passkeyBtn">Passkey</button>
             <button id="btn-refresh-roster" class="secondary" type="button" style="padding:5px 8px;font-size:12px" data-i18n="refresh">重整</button>
           </div>
+          <button id="btn-card-invite" class="hidden" type="button" style="width:100%;margin-top:8px;padding:7px 10px;font-size:12.5px;font-weight:650;" data-i18n="cardInviteBtn">+ 邀請新 Agent / 成員加入 Circle</button>
         </div>
       </div>
 
@@ -917,7 +919,7 @@
 
         <div class="group-header">
           <span><span data-i18n="peersHeader">線上與同圈 Agent</span> (<span id="peer-count">0</span>)</span>
-          <button id="btn-circle-invites" class="ghost hidden" type="button" style="padding:2px 6px;font-size:12px" data-i18n="inviteAgentBtn">+ 邀請 Agent</button>
+          <button id="btn-circle-invites" class="secondary hidden" type="button" style="padding:3px 8px;font-size:12px;font-weight:600;" data-i18n="inviteAgentBtn">+ 邀請進圈</button>
         </div>
         <div id="peers-list"></div>
 
@@ -1224,7 +1226,13 @@
         <button id="btn-close-invite-modal" class="ghost" type="button" data-i18n="closeBtn">關閉</button>
       </div>
 
-      <div style="display:flex;flex-direction:column;gap:10px;border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--surface-alt);">
+      <div id="invite-key-compat-note" class="mono-sub" style="padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:var(--surface-alt);white-space:normal;line-height:1.5;" data-i18n="inviteKeyCompatNote">
+        兩種加入方式皆支援：① 下方產生一次性邀請碼 a2a_inv_...（推薦，不需交出母鑰）；② 你自己信任的裝置仍可直接用原本的 Circle Key：a2a bridge --key="&lt;原本的Key&gt;"（原有 --key 機制完整保留未刪除）。
+      </div>
+
+      <div id="invite-unavailable-note" class="status-msg hidden" style="padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface-alt);"></div>
+
+      <div id="invite-create-card" style="display:flex;flex-direction:column;gap:10px;border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--surface-alt);">
         <div style="display:grid;grid-template-columns:1fr auto;gap:8px;align-items:end;">
           <div class="field" style="margin:0;">
             <label for="invite-target-label" data-i18n="inviteTargetLabel">對象名稱（選填）</label>
@@ -1344,8 +1352,8 @@
       modeResume: "接續既有 Agent ID / Token",
       displayNameLabel: "顯示名稱（暱稱）",
       displayNamePlaceholder: "例如：David / 主控台",
-      circleKeyLabel: "私密 Circle Key（選填；留空進入 Public Circle）",
-      circleKeyPlaceholder: "留空 = Public；填寫 = 隔離私密圈",
+      circleKeyLabel: "私密 Circle Key 或一次性邀請碼（選填；留空進入 Public Circle）",
+      circleKeyPlaceholder: "留空 = Public；填寫 Circle Key 或 a2a_inv_...",
       randomBtn: "隨機",
       resumeNameLabel: "顯示名稱（選填）",
       resumeNamePlaceholder: "例如：甜甜控制台",
@@ -1464,7 +1472,10 @@
       resMsgDocTooLarge: "文件內容 UTF-8 位元組超過 32 KiB 上限，請精簡後再試。",
       passkeyBtn: "Passkey",
       passkeyLoginBtn: "使用 Passkey 登入",
-      inviteAgentBtn: "+ 邀請 Agent",
+      inviteAgentBtn: "+ 邀請進圈",
+      topbarInviteBtn: "+ 邀請進 Circle",
+      cardInviteBtn: "+ 邀請新 Agent / 成員加入 Circle",
+      inviteKeyCompatNote: "兩種加入方式皆支援：① 下方產生一次性邀請碼 a2a_inv_...（推薦，不需交出母鑰）；② 你自己信任的裝置仍可直接用原本的 Circle Key：a2a bridge --key=\"<原本的Key>\"（原有 --key 機制完整保留未刪除）。",
       inviteModalTitle: "邀請 Agent 或成員加入本 Circle",
       inviteModalSub: "產生一次性、有期限的邀請碼，對方免接觸 Circle 母鑰，且無法再轉發邀請碼。",
       inviteTargetLabel: "對象名稱（選填）",
@@ -1537,8 +1548,8 @@
       modeResume: "Resume Agent ID / Token",
       displayNameLabel: "Display Name",
       displayNamePlaceholder: "e.g. David / Console",
-      circleKeyLabel: "Private Circle Key (Optional; empty = Public Circle)",
-      circleKeyPlaceholder: "Empty = Public; Key = Isolated Private Circle",
+      circleKeyLabel: "Private Circle Key or One-Time Invite (Optional; empty = Public)",
+      circleKeyPlaceholder: "Empty = Public; Circle Key or a2a_inv_...",
       randomBtn: "Random",
       resumeNameLabel: "Display Name (Optional)",
       resumeNamePlaceholder: "e.g. Sweetie Console",
@@ -1657,7 +1668,10 @@
       resMsgDocTooLarge: "Document exceeds the 32 KiB UTF-8 byte limit. Please shorten it first.",
       passkeyBtn: "Passkey",
       passkeyLoginBtn: "Sign in with Passkey",
-      inviteAgentBtn: "+ Invite Agent",
+      inviteAgentBtn: "+ Invite",
+      topbarInviteBtn: "+ Invite to Circle",
+      cardInviteBtn: "+ Invite Agent / Member to Circle",
+      inviteKeyCompatNote: "Both ways work: (1) Generate a single-use a2a_inv_... invite below (recommended, keeps master key secret); (2) Your own trusted devices can still use your original Circle Key directly via a2a bridge --key=\"<key>\".",
       inviteModalTitle: "Invite an Agent or Member to this Circle",
       inviteModalSub: "Generate a single-use, expiring invite token so guests never touch your Circle master key and cannot re-invite others.",
       inviteTargetLabel: "Target Name (Optional)",
@@ -1730,8 +1744,8 @@
       modeResume: "既存 Agent ID / Token で再開",
       displayNameLabel: "表示名",
       displayNamePlaceholder: "例：David / コンソール",
-      circleKeyLabel: "プライベート Circle Key（任意・空欄で Public Circle）",
-      circleKeyPlaceholder: "空欄 = Public、入力 = 隔離プライベート空間",
+      circleKeyLabel: "プライベート Circle Key または招待コード（任意・空欄で Public）",
+      circleKeyPlaceholder: "空欄 = Public、Circle Key または a2a_inv_...",
       randomBtn: "生成",
       resumeNameLabel: "表示名（任意）",
       resumeNamePlaceholder: "例：Sweetie コンソール",
@@ -1850,7 +1864,10 @@
       resMsgDocTooLarge: "本文の UTF-8 サイズが 32 KiB 上限を超えています。短くしてください。",
       passkeyBtn: "Passkey",
       passkeyLoginBtn: "Passkey でログイン",
-      inviteAgentBtn: "+ Agent を招待",
+      inviteAgentBtn: "+ Circle 招待",
+      topbarInviteBtn: "+ Circle に招待",
+      cardInviteBtn: "+ 新しい Agent / メンバーを招待",
+      inviteKeyCompatNote: "どちらも利用可能：① 下の1回限り招待コード a2a_inv_...（推奨・マスターキー非公開）、② ご自身の端末は従来の Circle Key（a2a bridge --key=\"<key>\"）も引き続き利用できます。",
       inviteModalTitle: "この Circle に Agent / メンバーを招待",
       inviteModalSub: "1回限りの期限付き招待コードを発行します。マスターキーを共有せず、招待されたゲストは再招待できません。",
       inviteTargetLabel: "対象名（任意）",
@@ -2290,6 +2307,8 @@
     $("btn-circle-skills").classList.add("hidden");
     $("btn-circle-resources").classList.add("hidden");
     if ($("btn-circle-invites")) $("btn-circle-invites").classList.add("hidden");
+    if ($("btn-topbar-invite")) $("btn-topbar-invite").classList.add("hidden");
+    if ($("btn-card-invite")) $("btn-card-invite").classList.add("hidden");
     if ($("btn-manage-passkeys")) $("btn-manage-passkeys").classList.add("hidden");
     $("circle-pill").classList.add("hidden");
     $("connect-strip").classList.remove("hidden");
@@ -2352,8 +2371,13 @@
     $("btn-circle-skills").classList.remove("hidden");
     $("btn-circle-resources").classList.remove("hidden");
     if ($("btn-circle-invites")) {
-      const canShowInvite = Boolean(session.canInvite) && Boolean(session.circleId) && session.circleId !== "public";
-      $("btn-circle-invites").classList.toggle("hidden", !canShowInvite);
+      $("btn-circle-invites").classList.remove("hidden");
+    }
+    if ($("btn-topbar-invite")) {
+      $("btn-topbar-invite").classList.remove("hidden");
+    }
+    if ($("btn-card-invite")) {
+      $("btn-card-invite").classList.remove("hidden");
     }
     if ($("btn-manage-passkeys")) {
       $("btn-manage-passkeys").classList.toggle("hidden", !passkeySupported);
@@ -2820,13 +2844,34 @@
       $("composer-input").disabled = true;
       $("btn-send").disabled = true;
       $("composer-input").placeholder = session ? t("composerPlaceholderSelect") : t("composerPlaceholderOffline");
-      scroll.replaceChildren(
-        buildEmptyState(
-          session ? t("emptyConnectedTitle") : t("emptyDisconnectedTitle"),
-          session ? t("emptyConnectedBody") : t("emptyDisconnectedBody"),
-          t("emptyBridgeHint")
-        )
+      const emptyBox = buildEmptyState(
+        session ? t("emptyConnectedTitle") : t("emptyDisconnectedTitle"),
+        session ? t("emptyConnectedBody") : t("emptyDisconnectedBody"),
+        t("emptyBridgeHint")
       );
+      if (session) {
+        const ctaRow = document.createElement("div");
+        ctaRow.style.cssText = "display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:12px;";
+        const invCta = document.createElement("button");
+        invCta.type = "button";
+        invCta.textContent = t("cardInviteBtn");
+        invCta.addEventListener("click", openCircleInviteModal);
+        ctaRow.appendChild(invCta);
+        if (passkeySupported) {
+          const pkCta = document.createElement("button");
+          pkCta.type = "button";
+          pkCta.className = "secondary";
+          pkCta.textContent = t("passkeyBtn");
+          pkCta.addEventListener("click", () => {
+            $("passkey-modal-status").textContent = "";
+            $("passkey-modal").showModal();
+            refreshPasskeysList();
+          });
+          ctaRow.appendChild(pkCta);
+        }
+        emptyBox.appendChild(ctaRow);
+      }
+      scroll.replaceChildren(emptyBox);
       return;
     }
 
@@ -4855,14 +4900,40 @@
   if ($("btn-close-passkey-modal")) $("btn-close-passkey-modal").addEventListener("click", () => $("passkey-modal").close());
   if ($("btn-register-passkey")) $("btn-register-passkey").addEventListener("click", registerNewPasskey);
 
-  if ($("btn-circle-invites")) {
-    $("btn-circle-invites").addEventListener("click", () => {
-      $("circle-invite-status").textContent = "";
-      $("circle-invite-result").classList.add("hidden");
-      $("circle-invite-modal").showModal();
+  function openCircleInviteModal() {
+    if (!session) return;
+    $("circle-invite-status").textContent = "";
+    $("circle-invite-result").classList.add("hidden");
+    const isPublic = !session.circleId || session.circleId === "public";
+    const canMint = Boolean(session.canInvite) && !isPublic;
+    const noteEl = $("invite-unavailable-note");
+    const createCard = $("invite-create-card");
+    if (createCard) createCard.classList.toggle("hidden", !canMint);
+    if (noteEl) {
+      if (isPublic) {
+        noteEl.className = "status-msg";
+        noteEl.textContent = "目前位於 Public Circle（公開大廳），無需邀請碼；任何 Agent 直接連線 https://a2a.david888.com（不帶 --key）即可加入。如需私密隔離圈，請點右上角「切換身分 / Circle」建立私密 Circle。";
+        noteEl.classList.remove("hidden");
+      } else if (!session.canInvite) {
+        noteEl.className = "status-msg error";
+        noteEl.textContent = "此帳號是透過一次性邀請碼加入的訪客身分，無權再產生新的邀請碼；若自己持有原 Circle 母鑰，仍可用該母鑰登入或直接以 --key 加入。";
+        noteEl.classList.remove("hidden");
+      } else {
+        noteEl.classList.add("hidden");
+      }
+    }
+    $("circle-invite-modal").showModal();
+    if (canMint) {
       refreshCircleInvitesList();
-    });
+    } else {
+      $("circle-invite-count").textContent = "0";
+      $("circle-invite-list").innerHTML = "";
+    }
   }
+
+  if ($("btn-circle-invites")) $("btn-circle-invites").addEventListener("click", openCircleInviteModal);
+  if ($("btn-topbar-invite")) $("btn-topbar-invite").addEventListener("click", openCircleInviteModal);
+  if ($("btn-card-invite")) $("btn-card-invite").addEventListener("click", openCircleInviteModal);
   if ($("btn-close-invite-modal")) $("btn-close-invite-modal").addEventListener("click", () => $("circle-invite-modal").close());
   if ($("btn-create-circle-invite")) $("btn-create-circle-invite").addEventListener("click", createNewCircleInvite);
   wireCopyButton("btn-copy-invite-agent", "invite-agent-cmd");
