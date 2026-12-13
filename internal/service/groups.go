@@ -309,13 +309,27 @@ func (service *Service) AcceptInvitation(ctx context.Context, agentID, token str
 	now := service.now().UTC()
 	var member hub.GroupMember
 	err := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
-		if inv, findErr := tx.Groups().FindInvitation(ctx, invitationID); findErr == nil && inv.State == hub.InvitationPending {
-			if members, listErr := tx.Groups().ListMembers(ctx, inv.GroupID); listErr == nil && len(members) >= service.maxGroupMembers() {
-				return ErrGroupLimit
+		if pol, polErr := tx.Policy().GetPolicy(ctx); errors.Is(polErr, store.ErrNotFound) {
+			if saveErr := tx.Policy().SavePolicy(ctx, service.policyFromConfig()); saveErr != nil {
+				return saveErr
+			}
+		} else if polErr != nil {
+			return polErr
+		} else if pol.MaxGroupMembers != service.maxGroupMembers() {
+			pol.MaxGroupMembers = service.maxGroupMembers()
+			if saveErr := tx.Policy().SavePolicy(ctx, pol); saveErr != nil {
+				return saveErr
 			}
 		}
 		var acceptErr error
 		member, acceptErr = tx.Groups().AcceptInvitation(ctx, invitationID, agentID, now)
+		if errors.Is(acceptErr, store.ErrInvalidState) {
+			if inv, findErr := tx.Groups().FindInvitation(ctx, invitationID); findErr == nil && inv.State == hub.InvitationPending && inv.InviteeAgentID == agentID && inv.ExpiresAt.After(now) {
+				if members, listErr := tx.Groups().ListMembers(ctx, inv.GroupID); listErr == nil && len(members) >= service.maxGroupMembers() {
+					return ErrGroupLimit
+				}
+			}
+		}
 		return acceptErr
 	})
 	if err == nil {
@@ -617,7 +631,6 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 		return hub.MeetingSession{}, fmt.Errorf("%w: triggerMessageId or idempotencyKey is required", ErrValidation)
 	}
 
-	now := service.now().UTC()
 	sessionID, err := generateSessionID()
 	if err != nil {
 		return hub.MeetingSession{}, err
@@ -629,14 +642,25 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 	}
 
 	var (
+		now            time.Time
 		createdSession hub.MeetingSession
 		isNew          bool
 		enqueuedItem   hub.InboxItem
 		secAgentID     string
 	)
 	txErr := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		now = service.now().UTC()
 		if triggerMessageID != "" {
 			if existing, findErr := tx.MeetingSessions().FindMeetingSessionByTrigger(ctx, service.config.HubID, actor.CircleID, groupID, triggerMessageID); findErr == nil {
+				createdSession = existing
+				isNew = false
+				return nil
+			} else if !errors.Is(findErr, store.ErrNotFound) {
+				return findErr
+			}
+		}
+		if idempotencyKey != "" {
+			if existing, findErr := tx.MeetingSessions().FindMeetingSessionByJob(ctx, service.config.HubID, actor.CircleID, synthJobID); findErr == nil {
 				createdSession = existing
 				isNew = false
 				return nil
@@ -654,7 +678,7 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 		}
 
 		sec, err := tx.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, actor.CircleID, groupID)
-		if err != nil || sec.State != hub.SecretaryActive || sec.LeaseExpiresAt.Before(now) {
+		if err != nil || sec.State != hub.SecretaryActive || !sec.LeaseExpiresAt.After(now) {
 			return fmt.Errorf("%w: group has no active secretary with valid lease", ErrValidation)
 		}
 		secMember, secMemberErr := tx.Groups().FindMember(ctx, groupID, sec.AgentID)
@@ -769,24 +793,30 @@ func (service *Service) ConcludeMeetingSession(ctx context.Context, agentID, tok
 	if err != nil {
 		return hub.MeetingSession{}, err
 	}
-	session, err := service.store.MeetingSessions().GetMeetingSession(ctx, service.config.HubID, member.CircleID, sessionID)
-	if err != nil {
-		return hub.MeetingSession{}, err
-	}
-	if session.GroupID != groupID {
-		return hub.MeetingSession{}, ErrForbidden
-	}
-	now := service.now().UTC()
-	if !member.CanManageMembers() {
-		sec, secErr := service.store.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, member.CircleID, groupID)
-		if secErr != nil || sec.State != hub.SecretaryActive || sec.LeaseExpiresAt.Before(now) || agentID != sec.AgentID {
-			return hub.MeetingSession{}, ErrForbidden
+	var (
+		session hub.MeetingSession
+		now     time.Time
+	)
+	txErr := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		now = service.now().UTC()
+		var getErr error
+		session, getErr = tx.MeetingSessions().GetMeetingSession(ctx, service.config.HubID, member.CircleID, sessionID)
+		if getErr != nil {
+			return getErr
 		}
-	}
-
-	err = service.store.MeetingSessions().UpdateMeetingSessionState(ctx, service.config.HubID, member.CircleID, sessionID, session.State, hub.MeetingSessionConcluded, &now)
-	if err != nil {
-		return hub.MeetingSession{}, err
+		if session.GroupID != groupID {
+			return ErrForbidden
+		}
+		if !member.CanManageMembers() {
+			sec, secErr := tx.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, member.CircleID, groupID)
+			if secErr != nil || sec.State != hub.SecretaryActive || !sec.LeaseExpiresAt.After(now) || agentID != sec.AgentID {
+				return ErrForbidden
+			}
+		}
+		return tx.MeetingSessions().UpdateMeetingSessionState(ctx, service.config.HubID, member.CircleID, sessionID, session.State, hub.MeetingSessionConcluded, &now)
+	})
+	if txErr != nil {
+		return hub.MeetingSession{}, txErr
 	}
 	session.State = hub.MeetingSessionConcluded
 	session.ConcludedAt = &now

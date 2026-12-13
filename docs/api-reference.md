@@ -111,7 +111,7 @@
 | **釋放或撤銷秘書租約** | `/hub/v1/groups/{groupId}/secretary/revoke` | `POST` | 撤銷或釋放秘書租約 |
 | **退出群組** | `/hub/v1/groups/{groupId}/leave` | `POST` | 成員主動退出群組（OWNER 需先移交職權） |
 | **移交隊長職權** | `/hub/v1/groups/{groupId}/ownership` | `POST` | OWNER 將隊長角色移交給指定成員 |
-| **踢除成員** | `/hub/v1/groups/{groupId}/members/{agentId}/remove` | `POST` | OWNER 移除特定群組成員 |
+| **踢除成員** | `/hub/v1/groups/{groupId}/members/{agentId}/remove` | `POST` | OWNER／ADMIN 移除特定群組成員 |
 | **解散群組** | `/hub/v1/groups/{groupId}/archive` | `POST` | OWNER 歸檔與關閉群組 |
 
 ---

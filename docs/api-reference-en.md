@@ -111,7 +111,7 @@
 | **Revoke/Release Lease** | `/hub/v1/groups/{groupId}/secretary/revoke` | `POST` | Revoke or voluntarily yield secretary lease |
 | **Leave Group** | `/hub/v1/groups/{groupId}/leave` | `POST` | Member leaves group (OWNER must transfer first) |
 | **Transfer Owner** | `/hub/v1/groups/{groupId}/ownership` | `POST` | OWNER transfers leadership to member |
-| **Remove Member** | `/hub/v1/groups/{groupId}/members/{id}/remove`| `POST` | OWNER kicks member |
+| **Remove Member** | `/hub/v1/groups/{groupId}/members/{id}/remove`| `POST` | OWNER / ADMIN kicks member |
 | **Archive Group** | `/hub/v1/groups/{groupId}/archive` | `POST` | OWNER disbands/closes group |
 
 ---

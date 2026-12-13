@@ -2072,7 +2072,20 @@
   let activeAuthAbort = null;
   let passkeyExplicitInFlight = false;
   let passkeyExplicitSeq = 0;
+  const PASSKEY_ATTEMPT_TS_KEY = "a2a_passkey_attempt_ts_v1";
   let lastPasskeyAttemptStartMs = 0;
+
+  async function allocatePasskeyAttemptTs() {
+    return await withNamedLock("a2a_profile_state_lock_v1", (usedLock) => {
+      const store = (usedLock && canUseSharedLS()) ? getStorage("localStorage") : getStorage("sessionStorage");
+      const rawPrev = store ? Number(safeGetItem(store, PASSKEY_ATTEMPT_TS_KEY) || "0") : 0;
+      const prev = Number.isFinite(rawPrev) ? rawPrev : 0;
+      const next = Math.max(Date.now(), prev + 1, lastPasskeyAttemptStartMs + 1);
+      lastPasskeyAttemptStartMs = next;
+      if (store) safeSetItem(store, PASSKEY_ATTEMPT_TS_KEY, String(next));
+      return next;
+    });
+  }
   let pendingSendsByThread = new Map(); // threadKey -> { threadKey, text, idempotencyKey, taskId }
   let draftsByThread = new Map(); // threadKey -> draft text
   let threadStatusByThread = new Map(); // threadKey -> { text, kind }
@@ -2553,14 +2566,20 @@
         const gmNum = Number(gmSelf[1]);
         const ownTs = Number.isFinite(incomingEntry._sortTs) ? incomingEntry._sortTs : (Date.parse(incomingEntry?.createdAt || "") || 0);
         let floorTs = ownTs;
+        let ceilTs = Infinity;
         list.forEach((m) => {
           const mm = /^gm:(\d+)$/.exec(String(m?.dedupKey || ""));
-          if (mm && Number(mm[1]) < gmNum) {
-            const mTs = Number.isFinite(m._sortTs) ? m._sortTs : (Date.parse(m?.createdAt || "") || 0);
-            if (mTs > floorTs) floorTs = mTs;
-          }
+          if (!mm) return;
+          const mNum = Number(mm[1]);
+          const mTs = Number.isFinite(m._sortTs) ? m._sortTs : (Date.parse(m?.createdAt || "") || 0);
+          if (mNum < gmNum && mTs > floorTs) floorTs = mTs;
+          if (mNum > gmNum && mTs < ceilTs) ceilTs = mTs;
         });
-        if (floorTs > ownTs) incomingEntry = { ...incomingEntry, _sortTs: floorTs };
+        let targetTs = floorTs;
+        if (Number.isFinite(ceilTs) && targetTs > ceilTs && ceilTs >= floorTs) {
+          targetTs = ceilTs;
+        }
+        if (targetTs !== ownTs) incomingEntry = { ...incomingEntry, _sortTs: targetTs };
       }
       const sorted = [...list, incomingEntry].sort(compareHistoryEntries);
       let retained = sorted.length > 200 ? sorted.slice(-200) : sorted;
@@ -5098,7 +5117,7 @@
     const ttlRaw = $("chat-skill-ttl").value;
     const body = { content, expectedVersion: circleSkillExpectedVer, idempotencyKey: skillIdemKey("ui-put") };
     if (ttlRaw !== "") body.ttlSeconds = Number(ttlRaw);
-    const skillSnap = () => `${$("chat-skill-slug")?.value || ""}\0${$("chat-skill-ttl")?.value || ""}\0${$("chat-skill-content")?.value || ""}`;
+    const skillSnap = () => `${skillEditorMode}\0${$("chat-skill-slug")?.value || ""}\0${$("chat-skill-ttl")?.value || ""}\0${$("chat-skill-content")?.value || ""}`;
     const preSubmitSkillSnap = skillSnap();
     if (submitBtn) submitBtn.disabled = true;
     try {
@@ -5106,12 +5125,19 @@
       if (myEpoch !== sessionEpoch || session !== current) return;
       if (mySkillEp === skillEditorEpoch) {
         const nextVer = Number(savedSkill?.version || savedSkill?.skill?.version || (circleSkillExpectedVer + 1));
-        circleSkillExpectedVer = nextVer;
+        const currentSlug = ($("chat-skill-slug")?.value || "").trim().toLowerCase();
         if (skillSnap() === preSubmitSkillSnap) {
+          circleSkillExpectedVer = nextVer;
           $("skill-editor-card").classList.add("hidden");
           $("chat-skill-status").textContent = "";
         } else {
-          if ($("chat-skill-slug")) $("chat-skill-slug").readOnly = true;
+          if (!currentSlug || currentSlug === slug) {
+            circleSkillExpectedVer = nextVer;
+            if ($("chat-skill-slug")) {
+              $("chat-skill-slug").value = slug;
+              $("chat-skill-slug").readOnly = true;
+            }
+          }
           $("chat-skill-status").textContent = "已發布先前回傳版本，保留您目前編輯中內容。";
         }
       }
@@ -5690,12 +5716,19 @@
       if (myEpoch !== sessionEpoch || session !== current) return;
       if (myResEp === resEditorEpoch) {
         const nextVer = Number(savedRes?.version || savedRes?.resource?.version || (circleResExpectedVer + 1));
-        circleResExpectedVer = nextVer;
+        const currentSlug = ($("chat-res-slug")?.value || "").trim().toLowerCase();
         if (resSnap() === preSubmitResSnap) {
+          circleResExpectedVer = nextVer;
           clearResourceEditorForm();
           $("resource-editor-card").classList.add("hidden");
         } else {
-          if ($("chat-res-slug")) $("chat-res-slug").readOnly = true;
+          if (!currentSlug || currentSlug === slug) {
+            circleResExpectedVer = nextVer;
+            if ($("chat-res-slug")) {
+              $("chat-res-slug").value = slug;
+              $("chat-res-slug").readOnly = true;
+            }
+          }
           $("chat-res-status").textContent = "已儲存上一版本，保留您目前編輯中內容。";
         }
       }
@@ -5813,9 +5846,13 @@
     }
   }
 
-  async function completePasskeyLoginVerify(challengeId, publicKey, encoded, verifyEpoch = sessionEpoch, abortCtrl = null, attemptStartedAtMs = Math.max(Date.now(), ++lastPasskeyAttemptStartMs)) {
+  async function completePasskeyLoginVerify(challengeId, publicKey, encoded, verifyEpoch = sessionEpoch, abortCtrl = null, attemptStartedAtMs = null) {
     const isCurrentAttempt = () => sessionEpoch === verifyEpoch && !session && (!abortCtrl || (passkeyAutofillController === abortCtrl && !abortCtrl.signal.aborted));
     if (!isCurrentAttempt()) return;
+    if (typeof attemptStartedAtMs !== "number") {
+      attemptStartedAtMs = await allocatePasskeyAttemptTs();
+      if (!isCurrentAttempt()) return;
+    }
     // Do not abort /login/verify after WebAuthn submission so newly issued device session tokens are always saved
     const res = await fetch("/hub/v1/passkeys/login/verify", {
       method: "POST",
@@ -5853,9 +5890,26 @@
       attemptStartedAtMs,
       preserveActiveIf: () => !isCurrentAttempt(),
     });
-    if (!prof || prof._keptNewer || !isCurrentAttempt()) return;
-    if (!(await connectInteractiveSession(prof))) return;
-    if (prof._durablyShared) {
+    if (!prof || !isCurrentAttempt()) return;
+    const connectProf = prof._keptNewer
+      ? {
+          agentId: ident.agentId,
+          token: ident.agentToken,
+          expiresAt: ident.expiresAt || "",
+          displayName: data.displayName || ident.agentId,
+          circleId: ident.circleId || "public",
+          canInvite: Boolean(data.canInvite || ident.canInvite),
+          profileId: prof.profileId,
+          note: ident.circleId && ident.circleId !== "public" ? "Passkey 私密圈" : "Passkey",
+          _persisted: prof._persisted,
+          _durablyShared: prof._durablyShared,
+          _allowLS: false,
+        }
+      : prof;
+    if (!(await connectInteractiveSession(connectProf))) return;
+    if (prof._keptNewer) {
+      setStatus("connect-status", "Passkey 已登入目前分頁（共用工作階段保留較新分頁之本機憑證）。", "warn");
+    } else if (prof._durablyShared) {
       setStatus("connect-status", "Passkey 登入成功！", "ok");
     } else if (prof._persisted) {
       setStatus("connect-status", "已連線（目前僅以分頁 sessionStorage 暫存憑證；關閉分頁前建議點擊左側「複製憑證」備份）。", "warn");
@@ -5911,6 +5965,8 @@
     const btn = $("btn-passkey-login");
     if (btn) btn.disabled = true;
     try {
+      const attemptStartedAtMs = await allocatePasskeyAttemptTs();
+      if (startEpoch !== sessionEpoch || passkeyAutofillController !== myCtrl || myCtrl.signal.aborted) return;
       setStatus("connect-status", "請使用指紋、Face ID 或裝置 Passkey 驗證...");
       const optRes = await fetch("/hub/v1/passkeys/login/options", { method: "POST", signal: myCtrl.signal });
       if (!optRes.ok) throw new Error(`HTTP ${optRes.status}`);
@@ -5933,7 +5989,7 @@
         throw err;
       }
       if (!cred || startEpoch !== sessionEpoch || passkeyAutofillController !== myCtrl || myCtrl.signal.aborted) return;
-      await completePasskeyLoginVerify(optData.challengeId, publicKey, serializeCredentialCompat(cred), startEpoch, myCtrl);
+      await completePasskeyLoginVerify(optData.challengeId, publicKey, serializeCredentialCompat(cred), startEpoch, myCtrl, attemptStartedAtMs);
     } catch (err) {
       if (err?.name === "AbortError") return;
       if (myExplicitId === passkeyExplicitSeq) passkeyExplicitInFlight = false;

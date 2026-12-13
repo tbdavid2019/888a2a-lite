@@ -980,7 +980,8 @@ class SecretaryWorkStore:
             cur = conn.execute("""
                 UPDATE group_action_items
                 SET status = ?, needs_review = 0, approved_by = ?, approved_at = ?
-                WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND action_id = ? AND status <> 'DISPATCHED'
+                WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND action_id = ?
+                  AND status IN ('DRAFT', 'APPROVED') AND needs_review <> 2
             """, (new_status, actor_agent_id, now, hub_id, circle_id, group_id, session_id, action_id))
             return cur.rowcount > 0
 
@@ -997,15 +998,23 @@ class SecretaryWorkStore:
             assignee = row["assignee"]
             if not assignee or not assignee.startswith("agent-"):
                 raise ValueError(f"Invalid assignee Agent ID: {assignee}")
+            claim = conn.execute("""
+                UPDATE group_action_items SET needs_review = 2
+                WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND action_id = ?
+                  AND status = 'APPROVED' AND needs_review <> 2
+            """, (hub_id, circle_id, group_id, session_id, action_id))
+            if claim.rowcount != 1:
+                raise ValueError("Action item is no longer dispatchable")
 
-            task_payload = {
-                "type": "ACTION_ITEM_DISPATCH",
-                "actionId": action_id,
-                "title": row["title"],
-                "deadline": row["deadline"],
-                "groupId": group_id,
-                "sessionId": session_id,
-            }
+        task_payload = {
+            "type": "ACTION_ITEM_DISPATCH",
+            "actionId": action_id,
+            "title": row["title"],
+            "deadline": row["deadline"],
+            "groupId": group_id,
+            "sessionId": session_id,
+        }
+        try:
             res = hub_client.send_task(
                 assignee,
                 json.dumps(task_payload),
@@ -1013,11 +1022,22 @@ class SecretaryWorkStore:
             )
             if not res:
                 raise RuntimeError("Failed to dispatch action item to Hub")
+        except Exception:
+            with self._get_conn() as conn:
+                conn.execute("""
+                    UPDATE group_action_items SET needs_review = 0
+                    WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND action_id = ?
+                      AND status = 'APPROVED' AND needs_review = 2
+                """, (hub_id, circle_id, group_id, session_id, action_id))
+            raise
+
+        with self._get_conn() as conn:
             conn.execute("""
-                UPDATE group_action_items SET status = 'DISPATCHED'
+                UPDATE group_action_items SET status = 'DISPATCHED', needs_review = 0
                 WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND action_id = ?
+                  AND needs_review = 2
             """, (hub_id, circle_id, group_id, session_id, action_id))
-            return res
+        return res
 
     def propose_charter_amendment(self, hub_id, circle_id, group_id, amendment_id, base_version, proposed_content, diff, proposer):
         now = datetime.now(timezone.utc).isoformat()
@@ -1459,6 +1479,18 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
     charter_version = synth_req.get("charterVersion", 0)
     hub_id = synth_req.get("hubId", getattr(hub_client, "hub_id", "public"))
     circle_id = synth_req.get("circleId", "public")
+    expected_epoch = synth_req.get("epoch")
+
+    if expected_epoch is not None and callable(getattr(hub_client, "get_group_secretary", None)):
+        try:
+            appt = hub_client.get_group_secretary(group_id)
+            if isinstance(appt, dict) and appt.get("epoch") is not None:
+                if appt.get("state") != "ACTIVE" or int(appt["epoch"]) != int(expected_epoch) or (getattr(hub_client, "agent_id", None) and appt.get("agentId") not in (None, hub_client.agent_id)):
+                    print(f"[!] [Secretary] Stale epoch/lease for group '{group_id}' (expected epoch={expected_epoch}, hub={appt}); ignoring synthesis.")
+                    queue.finish(seq)
+                    return
+        except Exception:
+            pass
 
     print(f"[*] [Secretary] Processing meeting synthesis task for group '{group_id}' (Session: {session_id}, Rev: #{start_rev}~#{cutoff_rev})...")
 

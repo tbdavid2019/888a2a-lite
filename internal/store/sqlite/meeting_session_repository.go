@@ -35,7 +35,7 @@ func (repository *Repository) CreateMeetingSession(ctx context.Context, session 
 			}
 		}
 		if session.SynthesisJobID != "" {
-			existing, err := tx.findMeetingSessionByJob(ctx, session.HubID, session.CircleID, session.SynthesisJobID)
+			existing, err := tx.FindMeetingSessionByJob(ctx, session.HubID, session.CircleID, session.SynthesisJobID)
 			if err == nil {
 				session = existing
 				isNew = false
@@ -75,7 +75,7 @@ SELECT hub_id, circle_id, group_id, session_id, start_revision, cutoff_revision,
 FROM meeting_session WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND trigger_message_id = ?`, hubID, circleID, groupID, triggerMessageID))
 }
 
-func (repository *Repository) findMeetingSessionByJob(ctx context.Context, hubID, circleID, jobID string) (hub.MeetingSession, error) {
+func (repository *Repository) FindMeetingSessionByJob(ctx context.Context, hubID, circleID, jobID string) (hub.MeetingSession, error) {
 	return scanMeetingSession(repository.executor().QueryRowContext(ctx, `
 SELECT hub_id, circle_id, group_id, session_id, start_revision, cutoff_revision,
        trigger_message_id, triggered_by, charter_version, state, synthesis_job_id, created_at, concluded_at

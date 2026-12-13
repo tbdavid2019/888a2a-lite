@@ -366,6 +366,10 @@ WHERE i.invitee_agent_id = ? ORDER BY i.id`, inviteeAgentID)
 func (repository *Repository) AcceptInvitation(ctx context.Context, id uint64, agentID string, acceptedAt time.Time) (hub.GroupMember, error) {
 	var member hub.GroupMember
 	err := repository.withTransaction(ctx, func(tx *Repository) error {
+		// Upgrade deferred SQLite tx to RESERVED write lock immediately before reading counts/invitations.
+		if _, err := tx.executor().ExecContext(ctx, `UPDATE group_invitation SET state = state WHERE id = ?`, id); err != nil {
+			return err
+		}
 		invitation, err := tx.FindInvitation(ctx, id)
 		if err != nil {
 			return err
