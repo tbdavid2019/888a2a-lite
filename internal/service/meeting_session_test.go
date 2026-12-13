@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -205,8 +206,12 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 		t.Fatalf("unauthorized conclude should return 403, got %d", badConclude.Code)
 	}
 
-	// 8. Secretary concludes session -> OK
-	goodConclude := doJSON(t, handler, http.MethodPost, concludePath, secAgent.ID, secAgent.Token, map[string]any{"decisions": 2, "actions": 3})
+	// 8. Secretary concludes session -> OK (and wrong epoch fence is rejected even for re-appointed secretary)
+	staleEpochConclude := doJSON(t, handler, http.MethodPost, concludePath, secAgent.ID, secAgent.Token, map[string]any{"decisions": 2, "actions": 3, "epoch": 99})
+	if staleEpochConclude.Code != http.StatusForbidden {
+		t.Fatalf("stale epoch conclude should return 403, got %d/%s", staleEpochConclude.Code, staleEpochConclude.Body.String())
+	}
+	goodConclude := doJSON(t, handler, http.MethodPost, concludePath, secAgent.ID, secAgent.Token, map[string]any{"decisions": 2, "actions": 3, "epoch": 1})
 	if goodConclude.Code != http.StatusOK {
 		t.Fatalf("secretary conclude session: %d/%s", goodConclude.Code, goodConclude.Body.String())
 	}
@@ -295,5 +300,51 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 	cancelConclude := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions/sess-cancelled-1/conclude", owner.ID, owner.Token, map[string]any{"decisions": 0, "actions": 0})
 	if cancelConclude.Code != http.StatusConflict {
 		t.Fatalf("concluding CANCELLED session should return 409 Conflict, got %d/%s", cancelConclude.Code, cancelConclude.Body.String())
+	}
+
+	// 13. Retrying a duplicate idempotencyKey with "/minutes" inspects stored non-command message and does not spoof trigger
+	reappoint := doJSON(t, handler, http.MethodPut, secPath, owner.ID, owner.Token, map[string]any{
+		"agentId":       secAgent.ID,
+		"expectedEpoch": 1,
+		"leaseSeconds":  3600,
+	})
+	if reappoint.Code != http.StatusOK {
+		t.Fatalf("reappoint secretary failed: %d/%s", reappoint.Code, reappoint.Body.String())
+	}
+	origMsg := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/messages", owner.ID, owner.Token, map[string]string{
+		"message":        "plain chat message",
+		"idempotencyKey": "dup-noncmd-1",
+	})
+	if origMsg.Code != http.StatusCreated {
+		t.Fatalf("send origMsg: %d/%s", origMsg.Code, origMsg.Body.String())
+	}
+	dupCmdRetry := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/messages", owner.ID, owner.Token, map[string]string{
+		"message":        "/minutes",
+		"idempotencyKey": "dup-noncmd-1",
+	})
+	if dupCmdRetry.Code != http.StatusOK && dupCmdRetry.Code != http.StatusCreated {
+		t.Fatalf("dupCmdRetry: %d/%s", dupCmdRetry.Code, dupCmdRetry.Body.String())
+	}
+	var dupBody struct {
+		Message   hub.GroupMessage `json:"message"`
+		Duplicate bool             `json:"duplicate"`
+	}
+	decodeResponse(t, dupCmdRetry, &dupBody)
+	if !dupBody.Duplicate {
+		t.Fatalf("expected duplicate=true on retry")
+	}
+	sessionsRes := doJSON(t, handler, http.MethodGet, "/hub/v1/groups/"+group.GroupID+"/sessions", owner.ID, owner.Token, nil)
+	if sessionsRes.Code != http.StatusOK {
+		t.Fatalf("list sessions: %d/%s", sessionsRes.Code, sessionsRes.Body.String())
+	}
+	var sessList struct {
+		Sessions []hub.MeetingSession `json:"sessions"`
+	}
+	decodeResponse(t, sessionsRes, &sessList)
+	dupTriggerID := fmt.Sprintf("%d", dupBody.Message.ID)
+	for _, s := range sessList.Sessions {
+		if s.TriggerMessageID == dupTriggerID {
+			t.Fatalf("duplicate retry spoofed trigger session for non-command message %s: %+v", dupTriggerID, s)
+		}
 	}
 }

@@ -38,4 +38,5 @@ type ConcludeMeetingSessionInput struct {
 	Summary   string `json:"summary,omitempty"`
 	Decisions int    `json:"decisions,omitempty"`
 	Actions   int    `json:"actions,omitempty"`
+	Epoch     *int64 `json:"epoch,omitempty"`
 }

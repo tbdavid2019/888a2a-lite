@@ -2740,6 +2740,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             mock_hub = mock.Mock()
+            mock_hub.hub_id = "hub-1"
             mock_hub.agent_id = "agent-sec"
             mock_hub.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
             mock_hub.list_group_messages.side_effect = RuntimeError("transient network error")
@@ -2940,6 +2941,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 wstore.dispatch_action_item("hub-1", "pub", "grp-1", "s-claim", "act-stale", mock_hub)
             with wstore._get_conn() as conn:
                 conn.execute("UPDATE group_action_items SET needs_review=2, claim_expires_at='2000-01-01T00:00:00+00:00' WHERE session_id='s-claim' AND action_id='act-stale'")
+            self.assertFalse(wstore.approve_action_item("hub-1", "pub", "grp-1", "s-claim", "act-stale", "owner", approve=False))
             mock_hub.send_task.return_value = {"taskId": "task-recovered"}
             drec = wstore.dispatch_action_item("hub-1", "pub", "grp-1", "s-claim", "act-stale", mock_hub)
             self.assertEqual(drec["taskId"], "task-recovered")
@@ -2957,6 +2959,51 @@ class CircleSharedSkillsTests(unittest.TestCase):
             hub_race.send_task.side_effect = cancel_during_send
             with self.assertRaises(RuntimeError):
                 wstore.dispatch_action_item("hub-1", "pub", "grp-1", "s-cancel-race", "act-race", hub_race)
+
+            # Malformed lease dict raises retryable error instead of dropping task, and retry after conclude skips LLM even if lease later revokes.
+            hub_bad_dict = mock.Mock()
+            hub_bad_dict.agent_id = ""
+            hub_bad_dict.get_group_secretary.return_value = {"state": "ACTIVE"}
+            q_bad = _Q()
+            with self.assertRaises(bridge.SecretaryDeliveryRetryError):
+                bridge.process_secretary_synthesis_task(
+                    hub_bad_dict, backend_never, q_bad, 407,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-bad-dict", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(q_bad.finished, [])
+
+            hub_retry_deliv = mock.Mock()
+            hub_retry_deliv.hub_id = "hub-1"
+            hub_retry_deliv.agent_id = "agent-sec"
+            hub_retry_deliv.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 3, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_retry_deliv.send_group_message.side_effect = [
+                bridge.urllib.error.URLError("broadcast glitch"),
+                {"groupMessageId": 99},
+            ]
+            backend_once = mock.Mock()
+            backend_once.agent_name = "mock"
+            backend_once.execute.return_value = json.dumps({"summary": "Durable minutes", "decisions": [], "actionItems": []})
+            q_deliv = _Q()
+            with self.assertRaises(bridge.SecretaryDeliveryRetryError), mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_retry_deliv, backend_once, q_deliv, 408,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-deliv", "epoch": 3, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(hub_retry_deliv.conclude_meeting_session.call_args.kwargs.get("epoch"), 3)
+            # Even if lease later becomes revoked on Hub, retry completes remaining broadcast without re-running LLM or re-concluding!
+            hub_retry_deliv.get_group_secretary.return_value = {"state": "REVOKED", "agentId": "agent-sec", "epoch": 3, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_retry_deliv.conclude_meeting_session.reset_mock()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_retry_deliv, backend_once, q_deliv, 408,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-deliv", "epoch": 3, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(backend_once.execute.call_count, 1)
+            hub_retry_deliv.conclude_meeting_session.assert_not_called()
+            self.assertEqual(q_deliv.finished, [408])
 
 
 def json_item(row):

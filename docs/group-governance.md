@@ -58,7 +58,7 @@ Hub 在接受章程更新時，會嚴格執行安全性驗證：
 - 必須為合法 UTF-8 編碼且小於 32KB。
 - 拒絕原生 HTML 標籤（如 `<script>`、`<iframe>`、`<div>`）與事件處理器（`onload=`、`onerror=`）。
 - 拒絕包含私密憑證格式（API Key、Token、Password、私鑰）。
-- 拒絕包含未受控外部外部資源鏈結。
+- 拒絕包含未受控外部資源鏈結。
 
 ### 章程端點
 - `GET /hub/v1/groups/{groupId}/charter`：讀取章程（支援 `If-None-Match` HTTP 304 快取機制）。
@@ -160,7 +160,7 @@ $$\text{Local Safety Policy} > \text{Human-approved Group Charter} > \text{Untru
 | **Hub 群組核心領域** | `internal/hub/group.go` | 定義 `Group`, `GroupMember`, `Charter`, `SecretaryLease`, `MeetingSession` 等結構體 |
 | **Hub 群組服務邏輯** | `internal/service/groups.go` | 群組成員、廣播、章程 CAS、秘書任命、會議會話控制 |
 | **Hub HTTP 路由適配** | `internal/service/http.go` | 負責 `/hub/v1/groups/...` 全套 RESTful API 路由與驗證 |
-| **Hub SQLite WAL 儲存** | `internal/store/sqlite/sqlite.go` | 資料庫遷移版本 1～9，包含章程歷史、秘書租約與會議會話表 |
+| **Hub SQLite WAL 儲存** | `internal/store/sqlite/sqlite.go` | 資料庫遷移版本 1～17，包含章程歷史、秘書租約與會議會話表 |
 | **Hub 群組持久層實作** | `internal/store/sqlite/group_repository.go` | SQL 操作、CAS 交易、不可變會話截斷與審計紀錄 |
 | **客戶端橋接（雙同步）** | `examples/worker/a2a_bridge.py` <br/> `internal/service/a2a_bridge.py` | 秘書守護行程、`work.db` 本地記憶庫、審批狀態機、Markdown 匯出與發布箱 |
 | **客戶端整合測試套件** | `examples/worker/test_a2a_bridge.py` | 覆蓋章程快取、秘書提煉、審批派發、脫敏、SSRF 防禦與 Outbox 重試 |

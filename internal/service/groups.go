@@ -548,7 +548,7 @@ func (service *Service) SendGroupMessage(ctx context.Context, agentID, token, gr
 				})
 			}
 		}
-		text := strings.TrimSpace(input.Message)
+		text := strings.TrimSpace(message.Message)
 		cmd := strings.ToLower(text)
 		if cmd == "/minutes" || cmd == "/wrapup" || cmd == "/summary" || strings.HasPrefix(cmd, "/minutes ") || strings.HasPrefix(cmd, "/wrapup ") || strings.HasPrefix(cmd, "/summary ") {
 			agent, agentErr := service.store.Agents().FindAgent(ctx, agentID)
@@ -917,6 +917,20 @@ func (service *Service) ConcludeMeetingSession(ctx context.Context, agentID, tok
 				return secErr
 			}
 			if sec.State != hub.SecretaryActive || !sec.LeaseExpiresAt.After(now) || agentID != sec.AgentID {
+				return ErrForbidden
+			}
+			if input.Epoch != nil && *input.Epoch != sec.Epoch {
+				return ErrForbidden
+			}
+		} else if input.Epoch != nil {
+			sec, secErr := tx.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, member.CircleID, groupID)
+			if secErr != nil {
+				if errors.Is(secErr, store.ErrNotFound) {
+					return ErrForbidden
+				}
+				return secErr
+			}
+			if sec.State != hub.SecretaryActive || !sec.LeaseExpiresAt.After(now) || *input.Epoch != sec.Epoch {
 				return ErrForbidden
 			}
 		}
