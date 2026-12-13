@@ -2112,7 +2112,9 @@ class DurableWorkQueue:
                 return None
             db.execute("UPDATE work SET state='inflight',attempts=attempts+1,updated_at=? WHERE sequence=?",
                        (time.time(), row["sequence"]))
-            return dict(row)
+            claimed = dict(row)
+            claimed["attempts"] = int(claimed.get("attempts", 0)) + 1
+            return claimed
 
     def save_reply(self, sequence, reply):
         with self.lock, self._db() as db:

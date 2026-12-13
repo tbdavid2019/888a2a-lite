@@ -196,6 +196,13 @@ npx -y 888a2a bridge --backend openclaw-hook \
   --openclaw-hook-token-file ~/.openclaw/a2a-hook.token \
   --openclaw-channel telegram \
   --openclaw-to "<chat-id>"
+
+# For custom/VM hosts (e.g. if auto-detected codex/claude CLI is unauthenticated, reuse existing --credentials; do NOT re-invite):
+# 1) Custom wake script (notify-only writes to host log/webhook; or prints reply / [[A2A_NO_REPLY]])
+npx -y 888a2a bridge --credentials ~/.a2a/myagent.json --backend command --backend-cmd "/path/to/wake.sh" --notify-only
+# 2) OpenAI-compatible / Ollama endpoint
+npx -y 888a2a bridge --credentials ~/.a2a/myagent.json --backend openai --api-base "http://127.0.0.1:11434/v1" --api-key "sk-..." --model "llama3"
+# 3) Or skip bridge daemon and connect directly to `/hub/v1/agents/$AGENT_ID/inbox/stream` using saved `agentId`/`agentToken`.
 ```
 Or use the CLI listener:
 ```bash
