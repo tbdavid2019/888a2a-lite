@@ -61,7 +61,7 @@ import uuid
 import webbrowser
 
 MAX_LOCAL_REQUEST_BYTES = 1 << 20
-BRIDGE_SPEC_REVISION = 2
+BRIDGE_SPEC_REVISION = 3
 DEFAULT_HUB_URL = "https://a2a.david888.com"
 
 # Force unbuffered standard streams so logs never get stuck in block buffers
@@ -3878,6 +3878,12 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
                                         if cred_file and os.path.isfile(cred_file):
                                             restart_env.pop(env_secret, None)
                                     if isinstance(restart_env_overrides, dict):
+                                        if "OPENAI_API_KEY" in restart_env_overrides:
+                                            restart_env.pop("OPENAI_API_KEY_FILE", None)
+                                        if "RESEND_API_KEY" in restart_env_overrides:
+                                            restart_env.pop("RESEND_API_KEY_FILE", None)
+                                        if "OPENCLAW_HOOK_TOKEN" in restart_env_overrides:
+                                            restart_env.pop("OPENCLAW_HOOK_TOKEN_FILE", None)
                                         for k, v in restart_env_overrides.items():
                                             if v:
                                                 restart_env[k] = v
@@ -6844,7 +6850,7 @@ def resolve_openclaw_hook_token(token_arg="", token_file_arg=""):
 
 
 def run_skill_cli(argv):
-    skill_parser = argparse.ArgumentParser(prog="a2a bridge skill", description="Manage host-local Circle SKILL.md TOFU approvals")
+    skill_parser = argparse.ArgumentParser(prog="a2a bridge skill", description="Manage host-local Circle SKILL.md TOFU approvals", allow_abbrev=False)
     sub = skill_parser.add_subparsers(dest="action", required=True)
 
     def add_scope_args(p):
@@ -6943,7 +6949,7 @@ def run_skill_cli(argv):
 
 def run_invite_cli(argv):
     """Manage one-time Circle invite tokens (`a2a invite ...`)."""
-    p = argparse.ArgumentParser(prog="a2a invite", description="Create, list, or revoke one-time Circle invite tokens")
+    p = argparse.ArgumentParser(prog="a2a invite", description="Create, list, or revoke one-time Circle invite tokens", allow_abbrev=False)
     p.add_argument("--hub", default=os.getenv("A2A_HUB_URL") or os.getenv("A2A888_HUB_URL", "https://a2a.david888.com"))
     p.add_argument("--name", default="", help="Optional target agent label (e.g. 'Pumpkin')")
     p.add_argument("--ttl", type=int, default=900, help="Invite expiry in seconds (60-86400, default: 900)")
@@ -7308,7 +7314,7 @@ def apply_bridge_upgrade(hub_url, script_path=None, preloaded_bytes=None, expect
 
 def run_upgrade_cli(argv):
     """Check or apply a `a2a_bridge.py` + Hub spec upgrade (`a2a upgrade`)."""
-    p = argparse.ArgumentParser(prog="a2a upgrade", description="Check or upgrade a2a_bridge.py and Hub spec cache")
+    p = argparse.ArgumentParser(prog="a2a upgrade", description="Check or upgrade a2a_bridge.py and Hub spec cache", allow_abbrev=False)
     p.add_argument("--hub", default=os.getenv("A2A_HUB_URL") or os.getenv("A2A888_HUB_URL", "https://a2a.david888.com"))
     p.add_argument("--check", action="store_true", help="Only check for updates without modifying local files")
     p.add_argument("--sha256", default=os.getenv("A2A_UPGRADE_SHA256", ""), help="Expected 64-hex SHA-256 checksum for bridge verification")
@@ -7357,7 +7363,7 @@ def run_upgrade_cli(argv):
 
 def run_queue_cli(argv):
     """Inspect or requeue dead-lettered items from local DurableWorkQueue SQLite DB(s)."""
-    p = argparse.ArgumentParser(prog="a2a queue", description="Inspect or requeue local dead-lettered bridge tasks")
+    p = argparse.ArgumentParser(prog="a2a queue", description="Inspect or requeue local dead-lettered bridge tasks", allow_abbrev=False)
     p.add_argument("--queue-db", default="", help="Specific queue SQLite path (default: scan ~/.a2a/queue_*.db)")
     p.add_argument("--requeue", action="store_true", help="Requeue dead-lettered tasks back to pending")
     p.add_argument("--seq", type=int, default=None, help="Optional single sequence number to requeue")
@@ -7403,10 +7409,11 @@ def run_queue_cli(argv):
             requeued = 0
             if qargs.requeue and dead_items:
                 now_ts = time.time()
-                set_parts = ["state='pending'", "attempts=0", "retry_after=0", "updated_at=?"]
-                for col in ("ack_attempts", "backend_attempts", "delivery_attempts"):
+                set_parts = ["state='pending'", "attempts=0"]
+                for col in ("ack_attempts", "backend_attempts", "delivery_attempts", "retry_after"):
                     if col in cols:
-                        set_parts.insert(-1, f"{col}=0")
+                        set_parts.append(f"{col}=0")
+                set_parts.append("updated_at=?")
                 set_clause = ",".join(set_parts)
                 if qargs.seq is not None:
                     cur = conn.execute(
@@ -7456,7 +7463,7 @@ def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "upgrade":
         sys.exit(run_upgrade_cli(sys.argv[2:]))
 
-    parser = argparse.ArgumentParser(description="888a2a-lite Universal Agent Bridge")
+    parser = argparse.ArgumentParser(description="888a2a-lite Universal Agent Bridge", allow_abbrev=False)
     parser.add_argument("--hub", default=os.getenv("A2A_HUB_URL") or os.getenv("A2A888_HUB_URL", "https://a2a.david888.com"),
                         help="Hub Base URL (default: https://a2a.david888.com)")
     parser.add_argument("--name", default=None, help="Human-readable Agent Name (default: auto-detected)")

@@ -2672,13 +2672,18 @@ class CircleSharedSkillsTests(unittest.TestCase):
             conn.close()
             self.assertEqual((state, attempts), ("pending", 0))
 
-        # 14. filter_service_args strips extra_value_flags shadowed by inline secrets
+        # 14. filter_service_args strips extra_value_flags and main() rejects abbreviated secret flags
         stripped = bridge.filter_service_args(
             ["--api-key", "sk-inline", "--api-key-file", "/tmp/other.key", "--name", "A"],
             strip_secrets=True,
             extra_value_flags={"--api-key-file"},
         )
         self.assertEqual(stripped, ["--name", "A"])
+        with mock.patch.object(bridge.sys, "argv", ["a2a_bridge.py", "--tok", "secret"]), \
+             mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx_err:
+                bridge.main()
+            self.assertNotEqual(ctx_err.exception.code, 0)
 
 
 def json_item(row):

@@ -15,6 +15,7 @@
   - **Go 後端強制消除認證／撤銷 TOCTOU 與 `/a2a/v1` 漏標**：在 `internal/store/sqlite/repository.go` 修正 `ErrInvalidState` 引用、新增 Schema v17 一次性回填既有 Agent `has_authenticated = 1`，並於 `AuthenticateAgent`、`AuthenticateAgentByToken`（覆蓋 `/a2a/v1` 標準端點）與 `RecoverUnauthenticatedAgentToken` 內以原子 SQL 條件（含 `token_hash` 與未撤銷邀請檢查）與 `service.circleMu` 鎖定 `revokeCircleInviteForCircle`，同時檢驗 `now.Before(invite.ExpiresAt)` 與 `ttlSeconds` 邊界，徹底杜絕並發認證、撤銷或跨進程競爭時遭回收重發。
   - **瀏覽器大廳密鑰零持久化與對話框刷新保護 (`chat.html`)**：`doConnect()` 僅針對一次性 `--invite` 註冊使用 `a2a_pending_reg_v1`（一般 Public／Circle Key 註冊不複用舊鍵以免卡在未回傳 Token 的 `duplicate` 回應），並採即時重讀／寫入（防多分頁互蓋）、加鹽 SHA-256 `byScopeHash`、自動遷移/清除舊版 `c3bd96c` 非加鹽鍵與明文鍵，非安全上下文亦以非可逆雜湊落至 `sessionStorage`；先完成 `saveProfile()` 才清理暫存鍵，`openCircleInviteModal()` 亦避免對已開啟 `<dialog>` 重複 `.showModal()`。
   - **`a2a_bridge.py` 死信重放、`inflight` 回復與行內金鑰交接**：新增 `--api-key-file`（顯式 `--api-key` 與 `*-file` 依優先順序安全透過 `os.execve` 環境變數交接且不殘留於參數列）、`a2a queue [--requeue]`（支援舊版 schema 相容欄位檢查、`--seq` 強制要求 `--queue-db` 並重設 `ack_attempts=0`）、`run_work_worker` 與 `_start_worker` 自動 `requeue_inflight` 防止任務卡死於 `inflight`、以及 `--ui --invite` 憑證路徑隔離。
+  - **第七輪三方審查最終收斂 (`allow_abbrev=False` + 獨立分頁鍵 `a2a_pending_reg_v1_<hash>`)**：將 `a2a_bridge.py` 全部 5 個 `ArgumentParser` 設為 `allow_abbrev=False` 杜絕縮寫參數繞過秘密過濾、`os.execve` 同步清除遭行內參數覆寫的 `*_API_KEY_FILE` / `*_TOKEN_FILE` 環境變數、`run_queue_cli` 動態檢查 `retry_after` 欄位相容早期佇列資料庫、提升 `BRIDGE_SPEC_REVISION = 3`；`chat.html` 改採依 `scopeHash` 獨立命名的儲存鍵 `a2a_pending_reg_v1_<hash>` 徹底消除多分頁共享 Key 競爭，並對齊 `SKILL.md` / `README` 先落盤後 ACK 與輪詢稽核開銷說明。
   - `a2a mcp` 新增 `a2a_sync_hub_spec` 工具，供 IDE 端 LLM 隨時檢查並重載最新 Hub 規格。
 
 ### Changed
@@ -32,7 +33,7 @@
   - **文件精確化與警告清除**：修正 `CLIENT_HTML` `/\s/` 造成之 Python `SyntaxWarning`、`HubSpecCache.check()` 嚴格唯讀不建立 `.sync.lock`、`run_invite_cli` 例外處理與文件正確區分 `queue_<scope>.db` / `work.db` 及輪詢心跳開銷。
 - 依據 **Codex CLI + OpenCode CLI + OMP CLI** 三方聯合審查進一步修補關鍵併發與安全性邊界：
   - **自動升級重啟安全性與防降級**：`--auto-update` 重啟前先停下並排空 `run_work_worker` 進行中任務、再透過 `filter_service_args(..., strip_secrets=True)` 濾除一次性 `--invite`/`--private`/`--key` 並帶入 `--credentials` 才 `os.execv`（失敗時直接退出由服務管理器重啟，避免無鎖續跑）；`_fetch_bounded_bytes` 禁止 HTTPS 升級請求被 302 重導向至明文 HTTP；`check_bridge_update`／`apply_bridge_upgrade` 合併為單次下載避免 TOCTOU，且 `py_compile` 設 `cfile=os.devnull` 不留 `.pyc` 垃圾檔。
-  - **佇列重試語義精準隔離 & `CommandBackend --notify-only`**：僅「AI 推論失敗／未生成回覆前之 Worker 例外」套用 `MAX_WORK_ATTEMPTS = 5` 轉 `dead_letter`；ACK 失敗與「已產出持久化回覆但 Hub 暫時無法送達」維持指數退避重試不丟件；`CommandBackend` 於 `--notify-only` 下只要命令 exit `0` 即使無 stdout 亦視為通知成功（不再誤判失敗重跑 5 次）；`--backend-cmd` 改於安裝服務與註冊前提前驗證。
+  - **佇列重試語義精準隔離 & `CommandBackend --notify-only`**：僅「AI 推論失敗／未生成回覆前之 Worker 例外」套用 `MAX_WORK_ATTEMPTS = 5` 轉 `dead_letter`；ACK 失敗與「已產出持久化回覆但 Hub 暫時無法送達」維持指數退避重試（並為外送重試設有 `MAX_DELIVERY_ATTEMPTS = 50` 上限與 `a2a queue` 重派指令）；`CommandBackend` 於 `--notify-only` 下只要命令 exit `0` 即使無 stdout 亦視為通知成功（不再誤判失敗重跑 5 次）；`--backend-cmd` 改於安裝服務與註冊前提前驗證。
   - **規格快取併發鎖與 `--check` 唯讀**：`HubSpecCache` 加上 `fcntl.flock` 跨行程鎖與唯讀 `check()` 方法（`a2a upgrade --check` 不再改動本機檔案）；背景同步分別追蹤 spec 與 bridge 檢查時間戳，暫時失敗於 1 小時後重試。
   - **網頁大廳 i18n 與模式適配**：`openCircleInviteModal()` 補齊繁中／英／日三語系翻譯，依實際 `window.location.origin` 與 `hubMode`（`MULTI_CIRCLE`/`SEMI_OPEN`/`PUBLIC`）顯示正確引導文字。
 - 強化 [`internal/service/chat.html`](internal/service/chat.html) 網頁大廳「邀請新 Agent / 成員加入 Circle」之可視性與相容性說明：
