@@ -1952,7 +1952,11 @@
       const isQuota = name === "QuotaExceededError" || name === "NS_ERROR_DOM_QUOTA_REACHED" || err?.code === 22 || err?.code === 1014;
       if (!isQuota) return { ok: false, blocked: true };
       let hasData = true;
-      try { hasData = store.length > 0; } catch { hasData = false; }
+      try {
+        hasData = store.length > 0 && !(store.length === 1 && store.key(0) === "__a2a_ls_probe");
+      } catch {
+        hasData = false;
+      }
       if (hasData) return { ok: false, blocked: false };
       let probeOk = false;
       try {
@@ -1960,7 +1964,7 @@
         probeOk = true;
       } catch {} finally {
         if (probeOk) {
-          try { store.removeItem("__a2a_ls_probe"); } catch {}
+          try { store.removeItem("__a2a_ls_probe"); } catch { probeOk = false; }
         }
       }
       return { ok: false, blocked: !probeOk };
@@ -2477,6 +2481,7 @@
     if (!resp.ok) {
       const err = new Error(data.error?.message || `HTTP ${resp.status}`);
       err.status = resp.status;
+      err.code = data.error?.code || "";
       throw err;
     }
     return data;
@@ -2724,6 +2729,25 @@
 
     await applyRouteFromURL(myEpoch);
     if (myEpoch === sessionEpoch) renderChatArea();
+  }
+
+  async function connectInteractiveSession(prof) {
+    const attemptEpoch = sessionEpoch + 1;
+    try {
+      await connectWithSession(prof);
+    } catch (err) {
+      if (err && typeof err === "object") err._attemptEpoch = attemptEpoch;
+      throw err;
+    }
+  }
+
+  function handleInteractiveConnectError(err, fallbackMsg) {
+    const msg = err?.message || fallbackMsg;
+    if (!session && err?._attemptEpoch && sessionEpoch === err._attemptEpoch) {
+      resetDisconnectedUI(msg, "error");
+    } else if (!err?._attemptEpoch || sessionEpoch <= err._attemptEpoch) {
+      setStatus("connect-status", msg, "error");
+    }
   }
 
   function resetChatURL() {
@@ -3001,7 +3025,7 @@
                 });
               } catch {}
               if (window.__a2aPendingReg && scopeHash) delete window.__a2aPendingReg[scopeHash];
-              await connectWithSession(prof);
+              await connectInteractiveSession(prof);
               if (prof._durablyShared) {
                 setStatus("connect-status", "已成功連線！", "ok");
               } else {
@@ -3010,7 +3034,9 @@
             });
           } catch (invErr) {
             if (savedInviteProf && savedInviteProf._persisted) {
-              throw new Error(`已取得並儲存本機憑證（${savedInviteProf.agentId}），但連線驗證逾時（${invErr.message || "網路錯誤"}）；請直接點上方「切換 / 已儲存憑證」連線，無需重用邀請碼。`);
+              const wrapped = new Error(`已取得並儲存本機憑證（${savedInviteProf.agentId}），但連線驗證逾時（${invErr.message || "網路錯誤"}）；請直接點上方「切換 / 已儲存憑證」連線，無需重用邀請碼。`);
+              wrapped._attemptEpoch = invErr?._attemptEpoch;
+              throw wrapped;
             }
             throw invErr;
           }
@@ -3044,7 +3070,7 @@
             canInvite: Boolean(ident.canInvite),
             note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
           }, { allowLS: regAllowLS });
-          await connectWithSession(prof);
+          await connectInteractiveSession(prof);
           if (prof._durablyShared) {
             setStatus("connect-status", "已成功連線！", "ok");
           } else if (prof._persisted) {
@@ -3070,7 +3096,7 @@
           circleId: agentObj.circleId || "public",
           note,
         });
-        await connectWithSession(prof);
+        await connectInteractiveSession(prof);
         if (prof._durablyShared) {
           setStatus("connect-status", "憑證驗證成功！", "ok");
         } else if (prof._persisted) {
@@ -3080,7 +3106,7 @@
         }
       }
     } catch (err) {
-      setStatus("connect-status", err.message || "連線失敗", "error");
+      handleInteractiveConnectError(err, "連線失敗");
     } finally {
       btn.disabled = false;
     }
@@ -3100,11 +3126,16 @@
     invitations = (invResp.invitations || []).filter((inv) => inv.state === "PENDING");
     renderHubModePill();
     if (activeChat && activeChat.type === "group") {
+      const reqGroupId = activeChat.id;
       try {
-        const r = await hubFetch(`/hub/v1/groups/${encodeURIComponent(activeChat.id)}/roster`, {}, current);
-        if (expectedEpoch === sessionEpoch && session === current) groupRoster = r.members || [];
+        const r = await hubFetch(`/hub/v1/groups/${encodeURIComponent(reqGroupId)}/roster`, {}, current);
+        if (expectedEpoch === sessionEpoch && session === current && activeChat?.type === "group" && activeChat.id === reqGroupId) {
+          groupRoster = r.members || [];
+        }
       } catch {
-        if (expectedEpoch === sessionEpoch) groupRoster = [];
+        if (expectedEpoch === sessionEpoch && session === current && activeChat?.type === "group" && activeChat.id === reqGroupId) {
+          groupRoster = [];
+        }
       }
     }
     renderSidebar();
@@ -3370,7 +3401,7 @@
       const fetchedById = new Map();
       let afterId = 0;
       while (expectedEpoch === sessionEpoch && session === current) {
-        const data = await hubFetch(`/hub/v1/groups/${encodeURIComponent(groupId)}/history?afterId=${afterId}&limit=100`, {}, current);
+        const data = await hubFetch(`/hub/v1/groups/${encodeURIComponent(groupId)}/history?afterId=${afterId}`, {}, current);
         if (expectedEpoch !== sessionEpoch || session !== current) return;
         const msgs = data.messages || [];
         if (!msgs.length) break;
@@ -3421,11 +3452,15 @@
         const retainedClean = retained.map(({ _gmId, ...entry }) => entry);
         latestStore[tKey] = retainedClean;
         if (!saveHistoryUnlocked(latestStore, current, usedLock)) {
-          setStatus("composer-status", "瀏覽器儲存空間寫入失敗，無法完整保存群組歷史紀錄。", "warn");
+          if (activeChat?.type === "group" && activeChat.id === groupId) {
+            setStatus("composer-status", "瀏覽器儲存空間寫入失敗，無法完整保存群組歷史紀錄。", "warn");
+          }
         }
       });
     } catch (err) {
-      if (expectedEpoch === sessionEpoch) setStatus("composer-status", `載入群組歷史失敗：${err.message}`, "error");
+      if (expectedEpoch === sessionEpoch && session === current && activeChat?.type === "group" && activeChat.id === groupId) {
+        setStatus("composer-status", `載入群組歷史失敗：${err.message}`, "error");
+      }
     }
   }
 
@@ -4035,24 +4070,20 @@
     const pid = $("saved-profile-select").value;
     const prof = loadProfiles()[pid];
     if (!prof) return;
-    const switchEpoch = sessionEpoch + 1;
     try {
-      await connectWithSession(prof);
+      await connectInteractiveSession(prof);
     } catch (err) {
-      if (sessionEpoch === switchEpoch && !session) {
-        resetDisconnectedUI(err.message || "切換失敗", "error");
-      } else if (sessionEpoch === switchEpoch) {
-        setStatus("connect-status", err.message || "切換失敗", "error");
-      }
+      handleInteractiveConnectError(err, "切換失敗");
     }
   });
   $("btn-forget-saved").addEventListener("click", async () => {
     const pid = $("saved-profile-select").value;
     if (!pid) return;
-    const wasCurrent = session && session.profileId === pid;
+    const wasCurrent = Boolean(session && session.profileId === pid);
     const rmRes = await removeProfile(pid);
     const removedOk = rmRes.removed;
-    if (wasCurrent) {
+    const isCurrentAfter = session ? session.profileId === pid : wasCurrent;
+    if (isCurrentAfter) {
       resetChatURL();
       if (removedOk) {
         resetDisconnectedUI("已移除該本機憑證。", "ok");
@@ -5289,7 +5320,7 @@
       canInvite: Boolean(data.canInvite || ident.canInvite),
       note: ident.circleId && ident.circleId !== "public" ? "Passkey 私密圈" : "Passkey",
     });
-    await connectWithSession(prof);
+    await connectInteractiveSession(prof);
     if (prof._durablyShared) {
       setStatus("connect-status", "Passkey 登入成功！", "ok");
     } else if (prof._persisted) {
@@ -5325,6 +5356,7 @@
       await completePasskeyLoginVerify(optData.challengeId, publicKey, serializeCredentialCompat(cred));
     } catch (err) {
       if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) return;
+      handleInteractiveConnectError(err, "Passkey 登入失敗");
     }
   }
 
@@ -5356,7 +5388,7 @@
       if (!cred) return;
       await completePasskeyLoginVerify(optData.challengeId, publicKey, serializeCredentialCompat(cred));
     } catch (err) {
-      setStatus("connect-status", err.message || "Passkey 登入失敗", "error");
+      handleInteractiveConnectError(err, "Passkey 登入失敗");
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -5674,7 +5706,7 @@
       const bootEpoch = sessionEpoch + 1;
       connectWithSession(bootProf).catch(async (err) => {
         if (sessionEpoch !== bootEpoch || session) return;
-        if (err && (err.status === 401 || err.status === 403)) {
+        if (err && err.status === 401 && (!err.code || err.code === "UNAUTHENTICATED")) {
           const rmRes = await removeProfile(activePid, {
             expectedToken: bootProf.token,
             shouldProceed: () => sessionEpoch === bootEpoch && !session,
@@ -5686,8 +5718,12 @@
             resetDisconnectedUI(rmRes.removed ? "既有瀏覽器憑證已失效或被吊銷，請重新加入。" : "既有瀏覽器憑證已失效，但無法從儲存空間移除，請重新加入。", rmRes.removed ? "error" : "warn");
           }
           initializePasskeyConditionalUI();
+        } else if (err && err.status === 403 && err.code === "CIRCLE_DISABLED") {
+          resetDisconnectedUI("所屬 Circle 目前已停用（已保留本機憑證，恢復啟用後可點「切換」重試）。", "warn");
+          initializePasskeyConditionalUI();
         } else {
           resetDisconnectedUI(`暫時無法連線至 Hub（${err?.message || "網路錯誤"}），已保留本機憑證，可點「切換」重試。`, "error");
+          initializePasskeyConditionalUI();
         }
       });
     } else {
