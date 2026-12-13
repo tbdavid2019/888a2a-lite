@@ -412,13 +412,42 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 	if newEpConclude.Code != http.StatusOK {
 		t.Fatalf("expected 200 for new epoch=3 conclude, got %d/%s", newEpConclude.Code, newEpConclude.Body.String())
 	}
-	// OWNER governance override works for session B even after secretary revoke
+	// OWNER governance override succeeds for session B without epoch after secretary revoke,
+	// whereas supplying a stale/revoked epoch explicitly is rejected even for OWNER.
 	yield3 := doJSON(t, handler, http.MethodPost, secPath+"/revoke", owner.ID, owner.Token, map[string]any{"epoch": 3})
 	if yield3.Code != http.StatusOK {
 		t.Fatalf("yield3: %d/%s", yield3.Code, yield3.Body.String())
 	}
-	ownerOverrideB := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions/"+failoverSessB.SessionID+"/conclude", owner.ID, owner.Token, map[string]any{"decisions": 0, "actions": 0, "epoch": 3})
+	staleOwnerEpoch := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions/"+failoverSessB.SessionID+"/conclude", owner.ID, owner.Token, map[string]any{"decisions": 0, "actions": 0, "epoch": 3})
+	if staleOwnerEpoch.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when OWNER explicitly passes revoked epoch=3, got %d/%s", staleOwnerEpoch.Code, staleOwnerEpoch.Body.String())
+	}
+	ownerOverrideB := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions/"+failoverSessB.SessionID+"/conclude", owner.ID, owner.Token, map[string]any{"decisions": 0, "actions": 0})
 	if ownerOverrideB.Code != http.StatusOK {
-		t.Fatalf("expected OWNER governance override to succeed even after revoke, got %d/%s", ownerOverrideB.Code, ownerOverrideB.Body.String())
+		t.Fatalf("expected OWNER governance override without epoch to succeed after revoke, got %d/%s", ownerOverrideB.Code, ownerOverrideB.Body.String())
+	}
+
+	// 15. Replacement secretary joining mid-meeting can still read pre-join messages inside active SYNTHESIZING session window
+	lateSec := register("late-secretary", "sess-late-sec")
+	_ = doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/invitations", owner.ID, owner.Token, map[string]string{"agentId": lateSec.ID})
+	_ = doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/accept", lateSec.ID, lateSec.Token, nil)
+	reappLate := doJSON(t, handler, http.MethodPut, secPath, owner.ID, owner.Token, map[string]any{"agentId": lateSec.ID, "expectedEpoch": 3, "leaseSeconds": 3600})
+	if reappLate.Code != http.StatusCreated {
+		t.Fatalf("reappoint lateSec failed: %d/%s", reappLate.Code, reappLate.Body.String())
+	}
+	preJoinSess := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions", owner.ID, owner.Token, map[string]string{"command": "/summary", "idempotencyKey": "late-sec-win-1"})
+	if preJoinSess.Code != http.StatusAccepted {
+		t.Fatalf("preJoinSess: %d/%s", preJoinSess.Code, preJoinSess.Body.String())
+	}
+	lateHist := doJSON(t, handler, http.MethodGet, "/hub/v1/groups/"+group.GroupID+"/history?afterId=0&limit=10", lateSec.ID, lateSec.Token, nil)
+	if lateHist.Code != http.StatusOK {
+		t.Fatalf("lateSec history: %d/%s", lateHist.Code, lateHist.Body.String())
+	}
+	var lateHistBody struct {
+		Items []hub.GroupHistoryItem `json:"items"`
+	}
+	decodeResponse(t, lateHist, &lateHistBody)
+	if len(lateHistBody.Items) == 0 {
+		t.Fatalf("expected replacement active secretary to read pre-join messages inside SYNTHESIZING window")
 	}
 }

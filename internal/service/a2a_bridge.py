@@ -987,12 +987,19 @@ class SecretaryWorkStore:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'PENDING', ?, ?)
                 """, (hub_id, circle_id, group_id, session_id, job_id, provider, payload, payload_hash, idem_key, max_attempts, now, now, now))
 
-    def delete_minutes(self, hub_id, circle_id, group_id, session_id):
+    def delete_minutes(self, hub_id, circle_id, group_id, session_id, expected_epoch=None):
         with self._get_conn() as conn:
-            cur = conn.execute("""
-                DELETE FROM group_minutes
-                WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND hub_concluded = 0
-            """, (hub_id, circle_id, group_id, session_id))
+            if expected_epoch is not None:
+                cur = conn.execute("""
+                    DELETE FROM group_minutes
+                    WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ?
+                      AND hub_concluded = 0 AND epoch = ?
+                """, (hub_id, circle_id, group_id, session_id, int(expected_epoch)))
+            else:
+                cur = conn.execute("""
+                    DELETE FROM group_minutes
+                    WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND hub_concluded = 0
+                """, (hub_id, circle_id, group_id, session_id))
             if cur.rowcount == 0:
                 return False
             conn.execute("""
@@ -1222,19 +1229,35 @@ class SecretaryWorkStore:
             """, (hub_id, circle_id, group_id, session_id, job_id)).fetchone()
             return dict(row)
 
-    def process_export_outbox(self, export_handler=None, max_jobs=10):
+    def process_export_outbox(self, export_handler=None, max_jobs=10, hub_id=None, circle_id=None, enabled_providers=None):
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat(timespec="microseconds")
         stale_in_progress = (now_dt - timedelta(seconds=300)).isoformat(timespec="microseconds")
         claim_token = uuid.uuid4().hex
+        clauses = ["((state = 'PENDING' AND next_retry_at <= ?) OR (state = 'IN_PROGRESS' AND updated_at <= ?))"]
+        params = [now, stale_in_progress]
+        if hub_id:
+            clauses.append("hub_id = ?")
+            params.append(hub_id)
+        if circle_id:
+            clauses.append("circle_id = ?")
+            params.append(circle_id)
+        if enabled_providers is not None:
+            prov_list = [str(p).upper() for p in enabled_providers if p]
+            if not prov_list:
+                return []
+            placeholders = ",".join("?" for _ in prov_list)
+            clauses.append(f"provider IN ({placeholders})")
+            params.extend(prov_list)
+        params.append(max_jobs)
+        where_sql = " AND ".join(clauses)
+
         claimed_rows = []
         with self._get_conn() as conn:
-            candidates = conn.execute("""
-                SELECT * FROM export_outbox
-                WHERE (state = 'PENDING' AND next_retry_at <= ?)
-                   OR (state = 'IN_PROGRESS' AND updated_at <= ?)
-                ORDER BY created_at ASC LIMIT ?
-            """, (now, stale_in_progress, max_jobs)).fetchall()
+            candidates = conn.execute(
+                f"SELECT * FROM export_outbox WHERE {where_sql} ORDER BY created_at ASC LIMIT ?",
+                tuple(params),
+            ).fetchall()
             for row in candidates:
                 cur = conn.execute("""
                     UPDATE export_outbox
@@ -1252,12 +1275,13 @@ class SecretaryWorkStore:
         processed = []
         for row in claimed_rows:
             job_id = row["job_id"]
-            hub_id = row["hub_id"]
-            circle_id = row["circle_id"]
+            r_hub_id = row["hub_id"]
+            r_circle_id = row["circle_id"]
             group_id = row["group_id"]
             session_id = row["session_id"]
             provider = row["provider"]
             payload = row["payload"]
+            idem_key = row["idempotency_key"]
             attempts = row["attempts"]
             max_attempts = row["max_attempts"]
 
@@ -1270,7 +1294,7 @@ class SecretaryWorkStore:
                     remote_id = str(res.get("remote_id") or res.get("status") or "")
                     success = True
                 elif provider == "MARKDOWN":
-                    path = export_minutes_markdown(hub_id, circle_id, group_id, session_id, payload)
+                    path = export_minutes_markdown(r_hub_id, r_circle_id, group_id, session_id, payload)
                     remote_id = path
                     success = True
                 elif provider == "WEBHOOK":
@@ -1285,7 +1309,7 @@ class SecretaryWorkStore:
                     if not webhook_url:
                         raise ValueError("No destination webhook URL configured")
                     payload_data = json.loads(payload) if (payload.strip().startswith("{") and payload.strip().endswith("}")) else {"content": payload}
-                    res = export_to_webhook(webhook_url, payload_data, secret=webhook_secret)
+                    res = export_to_webhook(webhook_url, payload_data, secret=webhook_secret, idempotency_key=idem_key)
                     remote_id = str(res.get("status", 200))
                     success = True
                 elif provider == "WIKI":
@@ -1294,7 +1318,7 @@ class SecretaryWorkStore:
                     if not wiki_url:
                         raise ValueError("No wiki API URL configured")
                     title = f"Meeting Minutes - {group_id} - {session_id}"
-                    res = export_to_wiki(wiki_url, title, payload, token=wiki_token)
+                    res = export_to_wiki(wiki_url, title, payload, token=wiki_token, idempotency_key=idem_key)
                     remote_id = str(res.get("status", 200))
                     success = True
                 elif provider == "GITHUB":
@@ -1303,7 +1327,7 @@ class SecretaryWorkStore:
                     if not github_url:
                         raise ValueError("No GitHub API URL configured")
                     title = f"[Minutes] {group_id} - {session_id}"
-                    res = export_to_github(github_url, title, payload, token=github_token)
+                    res = export_to_github(github_url, title, payload, token=github_token, idempotency_key=idem_key)
                     remote_id = str(res.get("status", 200))
                     success = True
                 else:
@@ -1320,7 +1344,7 @@ class SecretaryWorkStore:
                         SET state = 'COMPLETED', remote_id = ?, claim_token = '', updated_at = ?, last_error = NULL
                         WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND job_id = ?
                           AND state = 'IN_PROGRESS' AND claim_token = ?
-                    """, (remote_id, done_now, hub_id, circle_id, group_id, session_id, job_id, claim_token))
+                    """, (remote_id, done_now, r_hub_id, r_circle_id, group_id, session_id, job_id, claim_token))
                     if upd.rowcount == 1:
                         processed.append({"job_id": job_id, "status": "COMPLETED", "remote_id": remote_id})
             else:
@@ -1339,7 +1363,7 @@ class SecretaryWorkStore:
                         SET state = ?, attempts = ?, next_retry_at = ?, last_error = ?, claim_token = '', updated_at = ?
                         WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND job_id = ?
                           AND state = 'IN_PROGRESS' AND claim_token = ?
-                    """, (new_state, new_attempts, next_retry, last_err, done_now, hub_id, circle_id, group_id, session_id, job_id, claim_token))
+                    """, (new_state, new_attempts, next_retry, last_err, done_now, r_hub_id, r_circle_id, group_id, session_id, job_id, claim_token))
                     if upd.rowcount == 1:
                         processed.append({"job_id": job_id, "status": new_state, "error": last_err})
 
@@ -1447,7 +1471,7 @@ def _redact_webhook_value(val, key_name=None):
     return val
 
 
-def export_to_webhook(url, payload_dict, secret=None, host_allowlist=None, allow_insecure=False):
+def export_to_webhook(url, payload_dict, secret=None, host_allowlist=None, allow_insecure=False, idempotency_key=None):
     """Post JSON payload to webhook with HTTPS, timeout, size bounds, and HMAC-SHA256 signature."""
     validate_outbound_url(url, host_allowlist=host_allowlist, allow_insecure_for_test=allow_insecure)
     body_bytes = json.dumps(_redact_webhook_value(payload_dict), ensure_ascii=False).encode("utf-8")
@@ -1455,6 +1479,8 @@ def export_to_webhook(url, payload_dict, secret=None, host_allowlist=None, allow
         "Content-Type": "application/json",
         "User-Agent": "888a2a-lite-secretary/1.0",
     }
+    if idempotency_key:
+        headers["Idempotency-Key"] = str(idempotency_key)
     if secret:
         sig = hmac.new(secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
         headers["X-Hub-Signature-256"] = f"sha256={sig}"
@@ -1465,7 +1491,7 @@ def export_to_webhook(url, payload_dict, secret=None, host_allowlist=None, allow
         return {"status": resp.status, "response": resp_data.decode("utf-8", errors="replace")}
 
 
-def export_to_wiki(api_url, title, content_md, token=None, host_allowlist=None, allow_insecure=False):
+def export_to_wiki(api_url, title, content_md, token=None, host_allowlist=None, allow_insecure=False, idempotency_key=None):
     """Post markdown page to external Wiki endpoint."""
     validate_outbound_url(api_url, host_allowlist=host_allowlist, allow_insecure_for_test=allow_insecure)
     payload = {
@@ -1477,6 +1503,8 @@ def export_to_wiki(api_url, title, content_md, token=None, host_allowlist=None, 
         "Content-Type": "application/json",
         "User-Agent": "888a2a-lite-secretary/1.0",
     }
+    if idempotency_key:
+        headers["Idempotency-Key"] = str(idempotency_key)
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
@@ -1486,7 +1514,7 @@ def export_to_wiki(api_url, title, content_md, token=None, host_allowlist=None, 
         return {"status": resp.status, "response": resp_data.decode("utf-8", errors="replace")}
 
 
-def export_to_github(api_url, title, body_md, token=None, host_allowlist=None, allow_insecure=False):
+def export_to_github(api_url, title, body_md, token=None, host_allowlist=None, allow_insecure=False, idempotency_key=None):
     """Create GitHub Issue or Discussion with markdown minutes."""
     validate_outbound_url(api_url, host_allowlist=host_allowlist, allow_insecure_for_test=allow_insecure)
     payload = {
@@ -1499,6 +1527,8 @@ def export_to_github(api_url, title, body_md, token=None, host_allowlist=None, a
         "Accept": "application/vnd.github.v3+json",
         "User-Agent": "888a2a-lite-secretary/1.0",
     }
+    if idempotency_key:
+        headers["Idempotency-Key"] = str(idempotency_key)
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
@@ -1789,14 +1819,19 @@ def _synthesize_and_persist_minutes(
 
 
 def _session_won_by_self(sess_dict, hub_client, expected_epoch):
+    """Strict proof that this exact worker agent & epoch concluded the session on Hub."""
     if not isinstance(sess_dict, dict) or sess_dict.get("state") != "CONCLUDED":
         return False
     self_agent = getattr(hub_client, "agent_id", None)
     live_by = sess_dict.get("concludedByAgentId")
-    if self_agent and live_by and live_by != self_agent:
+    if not isinstance(live_by, str) or not live_by.strip():
+        return False
+    if self_agent and live_by != self_agent:
         return False
     live_ep = sess_dict.get("concludedEpoch")
-    if expected_epoch is not None and live_ep not in (None, 0):
+    if expected_epoch is not None:
+        if live_ep in (None, 0):
+            return False
         try:
             if int(live_ep) != int(expected_epoch):
                 return False
@@ -1852,8 +1887,18 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
         and expected_epoch is not None
         and int(existing_minutes.get("epoch") or 0) != int(expected_epoch)
     ):
-        work_store.delete_minutes(hub_id, circle_id, group_id, session_id)
-        existing_minutes = None
+        rec_mismatch = _reconcile_hub_session_state(hub_client, group_id, session_id, expected_epoch)
+        if rec_mismatch == "SELF_CONCLUDED":
+            existing_minutes["hub_concluded"] = 1
+        elif rec_mismatch in ("OTHER_CONCLUDED", "INDETERMINATE"):
+            queue.finish(seq)
+            return
+        elif not _verify_active_secretary_lease(hub_client, group_id, expected_epoch):
+            queue.finish(seq)
+            return
+        else:
+            work_store.delete_minutes(hub_id, circle_id, group_id, session_id, expected_epoch=existing_minutes.get("epoch"))
+            existing_minutes = None
 
     if existing_minutes and existing_minutes.get("synth_locked"):
         synth_state = existing_minutes
@@ -3896,7 +3941,7 @@ def _retry_or_dead_letter(queue, seq, attempts_count, reason, max_attempts=MAX_W
     queue.retry(seq, attempt_count=attempts)
 
 
-def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None):
+def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, work_store=None):
     item = json.loads(row["item_json"])
     seq = item.get("sequence")
     task_id = item.get("taskId")
@@ -3943,7 +3988,7 @@ def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cac
             print(f"[!] [Security Guard] Ignoring untrusted MEETING_SYNTHESIS payload on seq {seq} (trust={item.get('trust')!r}).")
             queue.finish(seq)
             return
-        process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req, charter_cache=charter_cache)
+        process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req, charter_cache=charter_cache, work_store=work_store)
         return
 
     # 3. Check and auto-accept invitations if applicable
@@ -4096,10 +4141,21 @@ def process_standard_queued_task(hub_client, backend, queue, row, agent_name, ch
         _retry_or_dead_letter(queue, seq, d_attempt, "standard update delivery failed", max_attempts=MAX_DELIVERY_ATTEMPTS)
 
 
-def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, stop_event=None, idle_event=None, worker_lock=None, worker_state=None, work_db_path=None):
+def _secretary_enabled_providers():
+    providers = {"MARKDOWN"}
+    if os.getenv("A2A_EXPORT_WEBHOOK_URL", "").strip():
+        providers.add("WEBHOOK")
+    if os.getenv("A2A_EXPORT_WIKI_URL", "").strip():
+        providers.add("WIKI")
+    if os.getenv("A2A_EXPORT_GITHUB_URL", "").strip():
+        providers.add("GITHUB")
+    return providers
+
+
+def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, stop_event=None, idle_event=None, worker_lock=None, worker_state=None, work_db_path=None, secretary_mode=False):
     stranded_seq = None
     last_export_sweep = 0.0
-    export_work_store = None
+    export_work_store = SecretaryWorkStore(db_path=work_db_path) if isinstance(work_db_path, str) and work_db_path.strip() else None
 
     def _heal_stranded(delay=10):
         nonlocal stranded_seq
@@ -4143,7 +4199,7 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
             if _should_stop_and_exit():
                 return
             now_mono = time.monotonic()
-            if now_mono - last_export_sweep >= 15.0:
+            if secretary_mode and (now_mono - last_export_sweep >= 15.0):
                 last_export_sweep = now_mono
                 raw_work_db = work_db_path if isinstance(work_db_path, str) and work_db_path.strip() else getattr(backend, "work_db_path", None)
                 resolved_work_db = raw_work_db.strip() if isinstance(raw_work_db, str) and raw_work_db.strip() else os.path.join(os.path.expanduser("~/.a2a"), "work.db")
@@ -4151,7 +4207,13 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
                     try:
                         if export_work_store is None:
                             export_work_store = SecretaryWorkStore(db_path=resolved_work_db)
-                        export_work_store.process_export_outbox()
+                        client_hub = getattr(hub_client, "hub_id", None)
+                        client_circle = getattr(hub_client, "circle_id", None)
+                        export_work_store.process_export_outbox(
+                            hub_id=client_hub if isinstance(client_hub, str) and client_hub.strip() else None,
+                            circle_id=client_circle if isinstance(client_circle, str) and client_circle.strip() else None,
+                            enabled_providers=_secretary_enabled_providers(),
+                        )
                     except Exception as exp_exc:
                         print(f"[!] [WorkWorker] Background export_outbox sweep failed: {exp_exc}", file=sys.stderr)
             time.sleep(0.25)
@@ -4161,7 +4223,7 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
         b_before = 0
         try:
             b_before = queue.get_backend_attempts(row["sequence"])
-            process_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=charter_cache, notify_only=notify_only, skill_cache=skill_cache, resource_cache=resource_cache)
+            process_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=charter_cache, notify_only=notify_only, skill_cache=skill_cache, resource_cache=resource_cache, work_store=export_work_store)
         except Exception as exc:
             print(f"[!] Work seq {row['sequence']} failed; retrying: {exc}", file=sys.stderr)
             backoff_n = 1
@@ -4190,7 +4252,7 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
 # Outbound Resilient SSE Listener
 # ---------------------------------------------------------------------------
 
-def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, spec_cache=None, spec_sync_interval=86400, auto_update=False, process_lock=None, cred_file=None, upgrade_sha256="", restart_env_overrides=None, restart_secret_flags=None):
+def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, spec_cache=None, spec_sync_interval=86400, auto_update=False, process_lock=None, cred_file=None, upgrade_sha256="", restart_env_overrides=None, restart_secret_flags=None, secretary_mode=False):
     """Maintain resilient outbound SSE connection to Hub."""
     print("=" * 65)
     print(f" 888a2a-lite Universal Agent Bridge: {agent_name}")
@@ -4251,6 +4313,7 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
                 notify_only, skill_cache, resource_cache,
                 worker_state["stop"], worker_state["idle"], worker_lock, worker_state,
             ),
+            kwargs={"secretary_mode": secretary_mode},
             daemon=True,
         )
         worker_state["thread"] = t
@@ -8347,6 +8410,7 @@ def main():
             cred_file=cred_file, upgrade_sha256=args.upgrade_sha256,
             restart_env_overrides=restart_env_overrides,
             restart_secret_flags=restart_secret_flags,
+            secretary_mode=(args.role == "secretary"),
         )
     except KeyboardInterrupt:
         print("\n[*] Universal Agent Bridge shutdown gracefully.")

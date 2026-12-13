@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -646,6 +647,10 @@ func (service *Service) GroupHistory(ctx context.Context, agentID, token, groupI
 	if err != nil {
 		return nil, afterID, err
 	}
+	messages, err = service.mergeSecretaryWindowMessages(ctx, groupID, agentID, afterID, limit, messages)
+	if err != nil {
+		return nil, afterID, err
+	}
 	items := make([]hub.GroupHistoryItem, 0, len(messages))
 	next := afterID
 	for _, message := range messages {
@@ -662,6 +667,96 @@ func (service *Service) GroupHistory(ctx context.Context, agentID, token, groupI
 	}
 	service.audit(ctx, hub.Event{Type: hub.EventGroupHistoryViewed, ActorAgentID: agentID, Details: map[string]any{"groupId": groupID, "count": len(items), "afterId": afterID}})
 	return items, next, nil
+}
+
+func (service *Service) mergeSecretaryWindowMessages(ctx context.Context, groupID, agentID string, afterID uint64, limit int, base []hub.GroupMessage) ([]hub.GroupMessage, error) {
+	group, err := service.store.Groups().FindGroup(ctx, groupID)
+	if err != nil {
+		return base, err
+	}
+	now := service.now().UTC()
+	sec, secErr := service.store.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, group.CircleID, groupID)
+	if secErr != nil {
+		if errors.Is(secErr, store.ErrNotFound) {
+			return base, nil
+		}
+		return base, secErr
+	}
+	if sec.State != hub.SecretaryActive || !sec.LeaseExpiresAt.After(now) || sec.AgentID != agentID {
+		return base, nil
+	}
+	openSessions, err := service.store.MeetingSessions().ListSynthesizingMeetingSessions(ctx, service.config.HubID, group.CircleID, groupID)
+	if err != nil {
+		return base, err
+	}
+	type revWindow struct { start, cutoff uint64 }
+	var windows []revWindow
+	var minStart uint64
+	var maxCutoff uint64
+	for _, s := range openSessions {
+		if s.CutoffRevision <= 0 || int64(afterID) >= s.CutoffRevision {
+			continue
+		}
+		st := uint64(0)
+		if s.StartRevision > 0 {
+			st = uint64(s.StartRevision)
+		}
+		cu := uint64(s.CutoffRevision)
+		if cu < st {
+			continue
+		}
+		if len(windows) == 0 || st < minStart {
+			minStart = st
+		}
+		if cu > maxCutoff {
+			maxCutoff = cu
+		}
+		windows = append(windows, revWindow{start: st, cutoff: cu})
+	}
+	if len(windows) == 0 {
+		return base, nil
+	}
+
+	byID := make(map[uint64]hub.GroupMessage, len(base))
+	for _, m := range base {
+		byID[m.ID] = m
+	}
+	var beforeID uint64
+	for {
+		batch, listErr := service.store.Groups().ListGroupMessagesAdminInCircle(ctx, beforeID, 200, groupID, "", group.CircleID)
+		if listErr != nil {
+			return base, listErr
+		}
+		if len(batch) == 0 {
+			break
+		}
+		minBatchID := batch[len(batch)-1].ID
+		for _, m := range batch {
+			if m.ID > afterID && m.ID <= maxCutoff {
+				for _, w := range windows {
+					if m.ID >= w.start && m.ID <= w.cutoff {
+						if _, exists := byID[m.ID]; !exists {
+							byID[m.ID] = m
+						}
+						break
+					}
+				}
+			}
+		}
+		if len(batch) < 200 || minBatchID <= minStart || minBatchID <= afterID+1 {
+			break
+		}
+		beforeID = minBatchID
+	}
+	merged := make([]hub.GroupMessage, 0, len(byID))
+	for _, m := range byID {
+		merged = append(merged, m)
+	}
+	sort.Slice(merged, func(i, j int) bool { return merged[i].ID < merged[j].ID })
+	if len(merged) > limit {
+		merged = merged[:limit]
+	}
+	return merged, nil
 }
 
 func (service *Service) SendGroupMessage(ctx context.Context, agentID, token, groupID string, input hub.GroupMessageInput) (hub.GroupMessage, bool, error) {
@@ -1109,17 +1204,22 @@ func (service *Service) ConcludeMeetingSession(ctx context.Context, agentID, tok
 			}
 			concludedEpoch = sec.Epoch
 		} else {
-			sec, secErr := tx.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, member.CircleID, groupID)
-			if secErr != nil && !errors.Is(secErr, store.ErrNotFound) {
-				return secErr
-			}
-			if secErr == nil && sec.State == hub.SecretaryActive && sec.LeaseExpiresAt.After(now) {
-				if input.Epoch != nil && *input.Epoch != sec.Epoch {
+			if input.Epoch != nil {
+				sec, secErr := tx.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, member.CircleID, groupID)
+				if secErr != nil {
+					if errors.Is(secErr, store.ErrNotFound) {
+						return ErrForbidden
+					}
+					return secErr
+				}
+				if sec.State != hub.SecretaryActive || !sec.LeaseExpiresAt.After(now) || *input.Epoch != sec.Epoch {
 					return ErrForbidden
 				}
 				concludedEpoch = sec.Epoch
-			} else if input.Epoch != nil {
-				concludedEpoch = *input.Epoch
+			} else if sec, secErr := tx.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, member.CircleID, groupID); secErr == nil && sec.State == hub.SecretaryActive && sec.LeaseExpiresAt.After(now) {
+				concludedEpoch = sec.Epoch
+			} else if secErr != nil && !errors.Is(secErr, store.ErrNotFound) {
+				return secErr
 			}
 		}
 		if session.State == hub.MeetingSessionConcluded {

@@ -2454,7 +2454,18 @@
         if (m.dedupKey) byKey.set(m.dedupKey, m);
         else unkeyed.push(m);
       }
-      const combined = [...byKey.values(), ...unkeyed].sort(compareHistoryEntries);
+      const combinedRaw = [...byKey.values(), ...unkeyed];
+      const gmEntries = combinedRaw
+        .map((m) => ({ m, mm: /^gm:(\d+)$/.exec(String(m?.dedupKey || "")) }))
+        .filter((x) => Boolean(x.mm))
+        .sort((a, b) => Number(a.mm[1]) - Number(b.mm[1]));
+      let runningGmTs = 0;
+      gmEntries.forEach(({ m }) => {
+        const ts = Number.isFinite(m._sortTs) ? m._sortTs : (Date.parse(m?.createdAt || "") || 0);
+        if (ts < runningGmTs) m._sortTs = runningGmTs;
+        else runningGmTs = ts;
+      });
+      const combined = combinedRaw.sort(compareHistoryEntries);
       merged[tKey] = combined.length > 200 ? combined.slice(-200) : combined;
     });
     return merged;

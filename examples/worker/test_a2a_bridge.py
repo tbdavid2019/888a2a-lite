@@ -3180,7 +3180,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 sleep_calls.append(1)
                 if len(sleep_calls) >= 2:
                     stop_w.set()
-            t_w = threading.Thread(target=bridge.run_work_worker, args=(hub_wretry, backend_never, q_worker, "SecBot"), kwargs={"stop_event": stop_w, "idle_event": idle_w, "work_db_path": wstore.db_path}, daemon=True)
+            t_w = threading.Thread(target=bridge.run_work_worker, args=(hub_wretry, backend_never, q_worker, "SecBot"), kwargs={"stop_event": stop_w, "idle_event": idle_w, "work_db_path": wstore.db_path, "secretary_mode": True}, daemon=True)
             with mock.patch("time.sleep", fake_sleep), mock.patch("sys.stderr", io.StringIO()):
                 t_w.start()
                 t_w.join(timeout=5)
@@ -3233,6 +3233,119 @@ class CircleSharedSkillsTests(unittest.TestCase):
             self.assertEqual(backend_once.execute.call_count, 1)
             hub_retry_deliv.conclude_meeting_session.assert_not_called()
             self.assertEqual(q_deliv.finished, [408])
+
+            # Pre-migration CONCLUDED response missing concludedByAgentId/concludedEpoch fails closed (OTHER_CONCLUDED, no overwrite).
+            self.assertTrue(wstore.save_minutes(
+                "hub-1", "pub", "grp-1", "s-premig", 1, 1, 1, "Unconfirmed Draft", "# Draft", "mock",
+                [], [], synth_locked=1, epoch=1,
+            ))
+            hub_premig = mock.Mock()
+            hub_premig.hub_id = "hub-1"
+            hub_premig.agent_id = "agent-sec"
+            hub_premig.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_premig.get_meeting_session.return_value = {"sessionId": "s-premig", "state": "CONCLUDED"}
+            q_premig = _Q()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_premig, backend_never, q_premig, 409,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-premig", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(q_premig.finished, [409])
+            self.assertIsNone(wstore.get_minutes("hub-1", "pub", "grp-1", "s-premig"))
+
+            # Stale out-of-order epoch=1 task must NOT delete newer epoch=2 locked draft when Hub is still SYNTHESIZING.
+            self.assertTrue(wstore.save_minutes(
+                "hub-1", "pub", "grp-1", "s-ooo", 1, 1, 1, "Epoch 2 Draft", "# E2", "mock",
+                [], [], synth_locked=1, epoch=2,
+            ))
+            hub_ooo = mock.Mock()
+            hub_ooo.hub_id = "hub-1"
+            hub_ooo.agent_id = "agent-sec"
+            hub_ooo.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 2, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_ooo.get_meeting_session.return_value = {"sessionId": "s-ooo", "state": "SYNTHESIZING"}
+            q_ooo = _Q()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_ooo, backend_never, q_ooo, 410,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-ooo", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(q_ooo.finished, [410])
+            hub_ooo.conclude_meeting_session.assert_not_called()
+            self.assertIsNotNone(wstore.get_minutes("hub-1", "pub", "grp-1", "s-ooo"))
+            self.assertEqual(wstore.get_minutes("hub-1", "pub", "grp-1", "s-ooo")["epoch"], 2)
+
+            # Scoped export_outbox filters by hub_id, circle_id, and enabled_providers + forwards Idempotency-Key header.
+            exp_match = wstore.enqueue_export("hub-1", "pub", "grp-1", "s-exp-scope", "WEBHOOK", "# Match")
+            exp_other_hub = wstore.enqueue_export("hub-other", "pub", "grp-1", "s-exp-scope", "WEBHOOK", "# OtherHub")
+            exp_other_circle = wstore.enqueue_export("hub-1", "priv", "grp-1", "s-exp-scope", "WEBHOOK", "# OtherCircle")
+            exp_disabled = wstore.enqueue_export("hub-1", "pub", "grp-1", "s-exp-scope", "GITHUB", "# Disabled")
+            captured_reqs = []
+            def fake_urlopen(req, timeout=15):
+                captured_reqs.append(req)
+                resp_m = mock.MagicMock()
+                resp_m.status = 200
+                resp_m.read.return_value = b'{"id": "wh-1"}'
+                resp_m.__enter__.return_value = resp_m
+                return resp_m
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), mock.patch.dict(os.environ, {"A2A_EXPORT_WEBHOOK_URL": "https://hooks.example.test/a2a"}, clear=False):
+                scoped_res = wstore.process_export_outbox(
+                    hub_id="hub-1", circle_id="pub", enabled_providers={"WEBHOOK"},
+                )
+            self.assertEqual([r["job_id"] for r in scoped_res], [exp_match["job_id"]])
+            self.assertEqual(captured_reqs[0].get_header("Idempotency-key"), exp_match["idempotency_key"])
+            with wstore._get_conn() as conn:
+                s_oh = conn.execute("SELECT state FROM export_outbox WHERE job_id=?", (exp_other_hub["job_id"],)).fetchone()["state"]
+                s_oc = conn.execute("SELECT state FROM export_outbox WHERE job_id=?", (exp_other_circle["job_id"],)).fetchone()["state"]
+                s_dis = conn.execute("SELECT state FROM export_outbox WHERE job_id=?", (exp_disabled["job_id"],)).fetchone()["state"]
+            self.assertEqual((s_oh, s_oc, s_dis), ("PENDING", "PENDING", "PENDING"))
+
+            # Non-secretary workers (secretary_mode=False) must NOT touch shared export_outbox, whereas secretary_mode=True sweeps matching Hub/Circle.
+            exp_worker_job = wstore.enqueue_export("hub-nonsec", "pub", "grp-1", "s-nonsec", "MARKDOWN", "# Wait")
+            q_nonsec = bridge.DurableWorkQueue(os.path.join(directory, "nonsec_q.db"))
+            hub_nonsec = mock.Mock()
+            hub_nonsec.hub_id = "hub-nonsec"
+            hub_nonsec.circle_id = "pub"
+            stop_ns = threading.Event()
+            idle_ns = threading.Event()
+            ns_sleeps = []
+            def fake_ns_sleep(_s):
+                ns_sleeps.append(1)
+                if len(ns_sleeps) >= 2:
+                    stop_ns.set()
+            t_ns = threading.Thread(
+                target=bridge.run_work_worker,
+                args=(hub_nonsec, backend_never, q_nonsec, "WorkerBot"),
+                kwargs={"stop_event": stop_ns, "idle_event": idle_ns, "work_db_path": wstore.db_path, "secretary_mode": False},
+                daemon=True,
+            )
+            with mock.patch("time.sleep", fake_ns_sleep):
+                t_ns.start()
+                t_ns.join(timeout=5)
+            with wstore._get_conn() as conn:
+                ns_state = conn.execute("SELECT state FROM export_outbox WHERE job_id=?", (exp_worker_job["job_id"],)).fetchone()["state"]
+            self.assertEqual(ns_state, "PENDING")
+
+            stop_s = threading.Event()
+            idle_s = threading.Event()
+            s_sleeps = []
+            def fake_s_sleep(_s):
+                s_sleeps.append(1)
+                if len(s_sleeps) >= 2:
+                    stop_s.set()
+            t_s = threading.Thread(
+                target=bridge.run_work_worker,
+                args=(hub_nonsec, backend_never, q_nonsec, "SecBot"),
+                kwargs={"stop_event": stop_s, "idle_event": idle_s, "work_db_path": wstore.db_path, "secretary_mode": True},
+                daemon=True,
+            )
+            with mock.patch("time.sleep", fake_s_sleep):
+                t_s.start()
+                t_s.join(timeout=5)
+            with wstore._get_conn() as conn:
+                sec_state = conn.execute("SELECT state FROM export_outbox WHERE job_id=?", (exp_worker_job["job_id"],)).fetchone()["state"]
+            self.assertEqual(sec_state, "COMPLETED")
 
 
 def json_item(row):

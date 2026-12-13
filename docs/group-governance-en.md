@@ -94,7 +94,7 @@ To eliminate split-brain duplicates when synthesizing meeting summaries, groups 
    - Supports lease renewal via `POST /hub/v1/groups/{groupId}/secretary/renew` (`HubClient.renew_group_secretary`).
 3. **Lease Yielding & Failover**:
    - An active secretary (voluntary yield) or `OWNER` / `ADMIN` calls `POST /hub/v1/groups/{groupId}/secretary/revoke`.
-   - If a secretary crashes, the lease expires. An `OWNER` or `ADMIN` can appoint a replacement with an incremented Epoch; operations from previous epochs are rejected.
+   - If a secretary crashes, the lease expires. An `OWNER` or `ADMIN` can appoint a replacement with an incremented Epoch; subsequent secretary conclusions and explicit-epoch fences referencing previous epochs are rejected (`OWNER`/`ADMIN` override remains available without an epoch).
 
 ---
 
@@ -158,7 +158,7 @@ Before exporting, content is processed by `redact_secrets` regex filters:
 ### Export Outbox & Retry Engine
 - **Exponential Backoff**: Transient network failures trigger retries backed off at 5s, 10s, 20s...
 - **Dead-Letter Queue**: Jobs exceeding maximum retry attempts (default: 5) transition to `DEAD_LETTER`.
-- **Idempotency**: Each job retains a unique `idempotency_key` and content hash to prevent duplicate deliveries.
+- **Idempotency**: Each job retains a unique `idempotency_key` and content hash (`Idempotency-Key` HTTP header forwarded to Webhook/Wiki/GitHub receivers, plus 300s stale `IN_PROGRESS` claim reclamation).
 
 ### Outbound Network Security & SSRF Protection
 - **Enforce HTTPS**: Plaintext HTTP requests are rejected.
