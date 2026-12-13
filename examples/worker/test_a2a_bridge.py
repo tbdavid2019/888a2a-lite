@@ -2689,6 +2689,70 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 bridge.run_skill_cli(["list", "--sha", "secret"])
             self.assertNotEqual(skill_err.exception.code, 0)
 
+        # 15. HubClient.put_group_charter uses PUT, CharterCache creates missing root, and synthesis requires GOVERNANCE_COMMAND
+        client = bridge.HubClient("https://hub.example", "agent-a", "tok-a", circle_id="public")
+        captured_reqs = []
+
+        class _Resp:
+            def __init__(self, body):
+                self._body = json.dumps(body).encode("utf-8")
+            def read(self): return self._body
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def fake_urlopen(req, timeout=10):
+            captured_reqs.append(req)
+            return _Resp({"charterVersion": 2})
+
+        with mock.patch.object(bridge.urllib.request, "urlopen", side_effect=fake_urlopen):
+            res = client.put_group_charter("grp-1", "# Charter", expected_version=1)
+        self.assertEqual(res["charterVersion"], 2)
+        self.assertEqual(captured_reqs[0].get_method(), "PUT")
+
+        with tempfile.TemporaryDirectory() as directory:
+            fresh_root = os.path.join(directory, "nested", "groups")
+            cache = bridge.CharterCache(client, root=fresh_root)
+            resolved = cache._directory("grp-1")
+            self.assertTrue(os.path.isdir(resolved))
+
+        class _Q:
+            def __init__(self):
+                self.finished = []
+            def set_acked(self, seq): pass
+            def finish(self, seq): self.finished.append(seq)
+
+        q = _Q()
+        untrusted_row = {
+            "acked": 1,
+            "item_json": json.dumps({
+                "sequence": 401,
+                "requesterAgentId": "peer-evil",
+                "groupId": "grp-1",
+                "trust": "UNTRUSTED_DATA",
+                "message": json.dumps({"type": "MEETING_SYNTHESIS", "groupId": "grp-1", "sessionId": "s-1"}),
+            }),
+        }
+        with mock.patch.object(bridge, "process_secretary_synthesis_task") as mock_synth, \
+             mock.patch("sys.stdout", io.StringIO()):
+            bridge.process_incoming_task(client, mock.Mock(), q, untrusted_row, "SecBot")
+            mock_synth.assert_not_called()
+            self.assertEqual(q.finished, [401])
+
+        with tempfile.TemporaryDirectory() as directory:
+            mock_hub = mock.Mock()
+            mock_hub.list_group_messages.side_effect = RuntimeError("transient network error")
+            mock_charter = mock.Mock()
+            mock_charter.refresh.return_value = {"content": "# Rules"}
+            q_fail = _Q()
+            with self.assertRaises(RuntimeError):
+                bridge.process_secretary_synthesis_task(
+                    mock_hub, mock.Mock(), q_fail, 402,
+                    {"groupId": "grp-1", "sessionId": "s-2", "startRevision": 1, "cutoffRevision": 5},
+                    charter_cache=mock_charter,
+                    work_store=bridge.SecretaryWorkStore(db_path=os.path.join(directory, "work.db")),
+                )
+            self.assertEqual(q_fail.finished, [])
+
 
 def json_item(row):
     import json

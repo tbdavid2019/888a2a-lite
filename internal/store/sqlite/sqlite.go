@@ -157,6 +157,7 @@ func (database *DB) migrate(ctx context.Context) error {
 		{table: "inbox_item", name: "reply_policy", ddl: "TEXT NOT NULL DEFAULT ''"},
 		{table: "inbox_item", name: "mentions_json", ddl: "TEXT NOT NULL DEFAULT '[]'"},
 		{table: "inbox_item", name: "parts_json", ddl: "TEXT NOT NULL DEFAULT '[]'"},
+		{table: "inbox_item", name: "trust", ddl: "TEXT NOT NULL DEFAULT ''"},
 		{table: "agent", name: "can_invite", ddl: "INTEGER NOT NULL DEFAULT 1"},
 		{table: "agent", name: "invited_by", ddl: "TEXT NOT NULL DEFAULT ''"},
 		{table: "agent", name: "has_authenticated", ddl: "INTEGER NOT NULL DEFAULT 0"},
@@ -611,6 +612,7 @@ CREATE TABLE IF NOT EXISTS inbox_item (
     member_task_id TEXT NOT NULL DEFAULT '',
     reply_policy TEXT NOT NULL DEFAULT '',
     mentions_json TEXT NOT NULL DEFAULT '[]',
+    trust TEXT NOT NULL DEFAULT '',
     UNIQUE (hub_id, target_agent_id, requester_agent_id, idempotency_key),
     FOREIGN KEY (hub_id, target_agent_id) REFERENCES agent (hub_id, agent_id),
     FOREIGN KEY (hub_id, requester_agent_id) REFERENCES agent (hub_id, agent_id)

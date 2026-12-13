@@ -43,6 +43,11 @@ type circleSkillDeleteRequest struct {
 	IdempotencyKey  string `json:"idempotencyKey"`
 }
 
+// canHumanManageCircleSkills reports whether the caller may directly manage shared
+// Circle skills/resources under the configured CircleSkillWritePolicy.
+// In the default zero-IAM "human_or_admin" mode, Web UI browser declarations
+// (ProviderFamily=="browser") are permitted; deployers requiring strict server-enforced
+// governance set A2A888_CIRCLE_SKILL_WRITE_POLICY=admin_only.
 func (service *Service) canHumanManageCircleSkills(agent hub.RegisteredAgent) bool {
 	if service.config.CircleSkillWritePolicy == "admin_only" {
 		return false

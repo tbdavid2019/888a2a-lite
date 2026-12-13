@@ -2072,6 +2072,7 @@
   let activeAuthAbort = null;
   let passkeyExplicitInFlight = false;
   let passkeyExplicitSeq = 0;
+  let passkeyVerifySeq = 0;
   let pendingSendsByThread = new Map(); // threadKey -> { threadKey, text, idempotencyKey, taskId }
   let draftsByThread = new Map(); // threadKey -> draft text
   let threadStatusByThread = new Map(); // threadKey -> { text, kind }
@@ -2096,6 +2097,7 @@
   let circleResEditExpiresAt = null;
   let resEditorEpoch = 0;
   let resFetchAbort = null;
+  let resUploadAbort = null;
   let lastResToastKind = "skill";
   let lastModalOpener = null;
   let notifiedProposalKeys = new Set();
@@ -2347,14 +2349,12 @@
       const pid = profileIdFor(prof.circleId, prof.agentId);
       const { _persisted, _durablyShared, _allowLS, _keptNewer, ...cleanProf } = prof;
       const existing = all[pid];
-      const incomingExpMs = cleanProf.expiresAt ? (Date.parse(cleanProf.expiresAt) || 0) : 0;
-      const existingExpMs = existing?.expiresAt ? (Date.parse(existing.expiresAt) || 0) : 0;
-      if (existing && existing.token && existingExpMs > 0 && incomingExpMs > 0 && incomingExpMs < existingExpMs) {
+      if (existing && existing.token && typeof existing._tabAttemptSeq === "number" && typeof cleanProf._tabAttemptSeq === "number" && cleanProf._tabAttemptSeq < existing._tabAttemptSeq) {
         return { ...existing, _persisted: true, _durablyShared: existing._durablyShared ?? allowLS, _allowLS: allowLS, _keptNewer: true };
       }
       const stored = { ...cleanProf, profileId: pid };
       all[pid] = stored;
-      const nextActive = state && state.activePid ? state.activePid : pid;
+      const nextActive = state ? (state.activePid || "") : pid;
       const wr = writeProfileStateUnlocked(all, nextActive, allowLS);
       renderSavedProfilesPicker();
       return { ...stored, _persisted: wr.persisted, _durablyShared: wr.okLs, _allowLS: allowLS };
@@ -2400,19 +2400,21 @@
   }
 
   function compareHistoryEntries(a, b) {
-    const tA = Date.parse(a?.createdAt || "") || 0;
-    const tB = Date.parse(b?.createdAt || "") || 0;
-    if (tA !== tB) return tA - tB;
     const dkA = String(a?.dedupKey || "");
     const dkB = String(b?.dedupKey || "");
     const matchA = /^gm:(\d+)$/.exec(dkA);
     const matchB = /^gm:(\d+)$/.exec(dkB);
     const idA = matchA ? Number(matchA[1]) : NaN;
     const idB = matchB ? Number(matchB[1]) : NaN;
-    const bucketA = Number.isFinite(idA) ? 0 : 1;
-    const bucketB = Number.isFinite(idB) ? 0 : 1;
+    const hasGmA = Number.isFinite(idA);
+    const hasGmB = Number.isFinite(idB);
+    if (hasGmA && hasGmB && idA !== idB) return idA - idB;
+    const tA = Date.parse(a?.createdAt || "") || 0;
+    const tB = Date.parse(b?.createdAt || "") || 0;
+    if (tA !== tB) return tA - tB;
+    const bucketA = hasGmA ? 0 : 1;
+    const bucketB = hasGmB ? 0 : 1;
     if (bucketA !== bucketB) return bucketA - bucketB;
-    if (bucketA === 0 && idA !== idB) return idA - idB;
     if (dkA < dkB) return -1;
     if (dkA > dkB) return 1;
     return 0;
@@ -2542,7 +2544,10 @@
         ? retained.some((m) => m && m.dedupKey === entry.dedupKey)
         : retained.includes(entry);
       if (!entryKept) {
-        return { persisted: false, inserted: false, durable: false, droppedByCap: true };
+        // Persist existing 200-entry window to check whether durable storage itself is healthy.
+        store[threadKey] = retained;
+        const capWrite = saveHistoryUnlocked(store, targetSession, usedLock);
+        return { persisted: false, inserted: false, durable: capWrite.durable, droppedByCap: true };
       }
       store[threadKey] = retained;
       const sr = saveHistoryUnlocked(store, targetSession, usedLock);
@@ -2664,6 +2669,7 @@
 
   function clearSessionCircleState() {
     if (resFetchAbort) { resFetchAbort.abort(); resFetchAbort = null; }
+    if (resUploadAbort) { resUploadAbort.abort(); resUploadAbort = null; }
     resEditorEpoch += 1;
     if (skillFetchAbort) { skillFetchAbort.abort(); skillFetchAbort = null; }
     skillEditorEpoch += 1;
@@ -3160,6 +3166,7 @@
               const prof = await saveProfile({
                 agentId: ident.agentId,
                 token: ident.agentToken,
+                expiresAt: ident.expiresAt || "",
                 displayName: ident.displayName || displayName,
                 circleId: ident.circleId || "public",
                 canInvite: Boolean(ident.canInvite),
@@ -3240,6 +3247,7 @@
           const prof = await saveProfile({
             agentId: ident.agentId,
             token: ident.agentToken,
+            expiresAt: ident.expiresAt || "",
             displayName: ident.displayName || displayName,
             circleId: ident.circleId || "public",
             canInvite: Boolean(ident.canInvite),
@@ -3269,6 +3277,7 @@
         const prof = await saveProfile({
           agentId,
           token,
+          expiresAt: agentObj.expiresAt || "",
           displayName: displayName || agentObj.displayName || agentId,
           circleId: agentObj.circleId || "public",
           note,
@@ -3800,11 +3809,6 @@
     if (!session || expectedEpoch !== sessionEpoch || abortSignal?.aborted || !item || typeof item.sequence !== "number") return;
     const current = session;
     const seq = item.sequence;
-    const sseGap = fromSSE && seq > maxDeliveredSeq + 1;
-    if (sseGap) {
-      catchupGeneration += 1;
-      inboxSyncDegraded = true;
-    }
 
     // 1. Persist locally FIRST before acknowledging on Hub
     let persisted = false;
@@ -3813,10 +3817,11 @@
     let droppedByCap = false;
     let targetThread = "";
 
+    const isServerHistoryGroupMsg = Boolean(item.groupId && item.groupMessageId != null && Number(item.groupMessageId) > 0);
     if (item.groupId) {
       targetThread = `group:${item.groupId}`;
       const gmId = item.groupMessageId;
-      const dk = gmId != null ? `gm:${gmId}` : `seq:${seq}`;
+      const dk = isServerHistoryGroupMsg ? `gm:${gmId}` : `seq:${seq}`;
       const appRes = await appendLocalMessage(targetThread, {
         dedupKey: dk,
         fromSelf: item.requesterAgentId === current.agentId,
@@ -3826,9 +3831,15 @@
         createdAt: item.createdAt,
         state: `SEQ #${seq}`,
       }, current);
-      // Hub /groups/{id}/history durably stores group messages even if local 200-item window drops an older entry
-      persisted = appRes.persisted || Boolean(appRes.droppedByCap);
-      durable = persisted;
+      if (isServerHistoryGroupMsg) {
+        // Hub /groups/{id}/history durably stores group messages even if local 200-item window drops an older entry
+        persisted = appRes.persisted || Boolean(appRes.droppedByCap);
+        durable = persisted;
+      } else {
+        persisted = appRes.persisted;
+        durable = appRes.durable;
+        droppedByCap = Boolean(appRes.droppedByCap);
+      }
       shouldNotify = appRes.inserted;
     } else {
       const peerId = item.requesterAgentId;
@@ -3851,23 +3862,30 @@
 
     if (expectedEpoch !== sessionEpoch || session !== current || abortSignal?.aborted) return;
 
-    if (!persisted && droppedByCap) {
+    const droppedButDurableWindow = !persisted && droppedByCap && durable;
+    if (!persisted && droppedByCap && !durable) {
       const firstDropped = !volatileUnackedSeqs.has(seq);
       volatileUnackedSeqs.add(seq);
       if (firstDropped && ((activeChat && targetThread === `${activeChat.type}:${activeChat.id}`) || !activeChat)) {
-        setStatus("composer-status", "對話已達本機 200 筆上限，較舊訊息暫保留於 Hub 待收狀態以免遺失。", "warn");
+        setStatus("composer-status", "對話已達本機 200 筆上限且目前無持久儲存空間，較舊訊息暫保留於 Hub 待收狀態以免遺失。", "warn");
       }
-      if (sseGap) void catchupInbox(expectedEpoch).catch(() => {});
       return;
     }
 
-    if (!persisted) {
+    if (!persisted && !droppedButDurableWindow) {
       failedSeqs.add(seq);
       setStatus("composer-status", "瀏覽器儲存空間寫入失敗，保留 Hub 待處理狀態以免遺失訊息。", "error");
       return;
     }
 
-    if (shouldNotify && expectedEpoch === sessionEpoch && session === current) {
+    if (droppedButDurableWindow && expectedEpoch === sessionEpoch && session === current) {
+      if ((activeChat && targetThread === `${activeChat.type}:${activeChat.id}`) || !activeChat) {
+        setStatus("composer-status", "收到較早訊息（超出本機 200 筆歷史視窗），已於 Hub 簽收略過以免重複推送或阻斷新訊息。", "warn");
+      } else if (!ackedSeqs.has(seq)) {
+        unreadCounts[targetThread] = (unreadCounts[targetThread] || 0) + 1;
+        renderSidebar();
+      }
+    } else if (shouldNotify && expectedEpoch === sessionEpoch && session === current) {
       if (activeChat && targetThread === `${activeChat.type}:${activeChat.id}`) {
         renderChatArea();
       } else {
@@ -3876,7 +3894,7 @@
       }
     }
 
-    if (!sseGap && seq > maxDeliveredSeq) {
+    if (seq > maxDeliveredSeq) {
       maxDeliveredSeq = seq;
     }
 
@@ -3886,7 +3904,6 @@
       if (firstVolatile && ((activeChat && targetThread === `${activeChat.type}:${activeChat.id}`) || !activeChat)) {
         setStatus("composer-status", "目前僅於分頁暫存（localStorage 停用或無 Web Locks），私訊暫不對 Hub 簽收以免關閉分頁後遺失。", "warn");
       }
-      if (sseGap) void catchupInbox(expectedEpoch).catch(() => {});
       return;
     }
 
@@ -3933,10 +3950,6 @@
       }
     } else {
       advanceContiguousSeq(seq);
-    }
-
-    if (sseGap && expectedEpoch === sessionEpoch && session === current && !abortSignal?.aborted) {
-      void catchupInbox(expectedEpoch).catch(() => {});
     }
   }
 
@@ -4851,13 +4864,14 @@
   function attachDialogLightDismiss(dlg) {
     if (!dlg) return;
     dlg.addEventListener("close", () => {
-      if (dlg.id === "resources-modal-backdrop" && resFetchAbort) {
-        resFetchAbort.abort();
-        resFetchAbort = null;
+      if (dlg.id === "resources-modal-backdrop") {
+        if (resFetchAbort) { resFetchAbort.abort(); resFetchAbort = null; }
+        if (resUploadAbort) { resUploadAbort.abort(); resUploadAbort = null; }
+        resEditorEpoch += 1;
       }
-      if (dlg.id === "skills-modal-backdrop" && skillFetchAbort) {
-        skillFetchAbort.abort();
-        skillFetchAbort = null;
+      if (dlg.id === "skills-modal-backdrop") {
+        if (skillFetchAbort) { skillFetchAbort.abort(); skillFetchAbort = null; }
+        skillEditorEpoch += 1;
       }
       if (lastModalOpener && document.contains(lastModalOpener) && typeof lastModalOpener.focus === "function") {
         try { lastModalOpener.focus(); } catch {}
@@ -5033,7 +5047,9 @@
   $("btn-chat-skill-submit").addEventListener("click", async () => {
     if (!session) return;
     const myEpoch = sessionEpoch;
+    const mySkillEp = skillEditorEpoch;
     const current = session;
+    const submitBtn = $("btn-chat-skill-submit");
     let content = $("chat-skill-content").value;
     const autoNpx = skillEditorMode === "npx" || looksLikeCliCommands(content);
     if (autoNpx) {
@@ -5047,17 +5063,22 @@
     const ttlRaw = $("chat-skill-ttl").value;
     const body = { content, expectedVersion: circleSkillExpectedVer, idempotencyKey: skillIdemKey("ui-put") };
     if (ttlRaw !== "") body.ttlSeconds = Number(ttlRaw);
+    if (submitBtn) submitBtn.disabled = true;
     try {
       await hubFetch(`/hub/v1/circle/skills/${encodeURIComponent(slug)}`, { method: "PUT", body: JSON.stringify(body) }, current);
       if (myEpoch !== sessionEpoch || session !== current) return;
-      $("skill-editor-card").classList.add("hidden");
-      $("chat-skill-status").textContent = "";
+      if (mySkillEp === skillEditorEpoch) {
+        $("skill-editor-card").classList.add("hidden");
+        $("chat-skill-status").textContent = "";
+      }
       await refreshCircleSkills(myEpoch);
       if (myEpoch === sessionEpoch && session === current) renderSkillsModal();
     } catch (err) {
-      if (myEpoch === sessionEpoch && session === current) {
+      if (myEpoch === sessionEpoch && session === current && mySkillEp === skillEditorEpoch) {
         $("chat-skill-status").textContent = err.message || t("skillMsgPublishFailed");
       }
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
@@ -5494,6 +5515,8 @@
   $("res-mode-asset").addEventListener("click", () => setResourceEditorMode("asset"));
 
   $("btn-resources-new-toggle").addEventListener("click", () => {
+    if (resFetchAbort) { resFetchAbort.abort(); resFetchAbort = null; }
+    if (resUploadAbort) { resUploadAbort.abort(); resUploadAbort = null; }
     clearResourceEditorForm();
     resEditorEpoch += 1;
     setResourceEditorMode("doc");
@@ -5501,6 +5524,7 @@
   });
   $("btn-res-editor-cancel").addEventListener("click", () => {
     if (resFetchAbort) { resFetchAbort.abort(); resFetchAbort = null; }
+    if (resUploadAbort) { resUploadAbort.abort(); resUploadAbort = null; }
     resEditorEpoch += 1;
     clearResourceEditorForm();
     $("resource-editor-card").classList.add("hidden");
@@ -5524,21 +5548,25 @@
     }
     const myEpoch = sessionEpoch;
     const myResEp = resEditorEpoch;
+    const titleVal = $("chat-res-asset-title").value.trim();
+    if (resUploadAbort) resUploadAbort.abort();
+    const myUploadCtrl = new AbortController();
+    resUploadAbort = myUploadCtrl;
     $("btn-res-upload").disabled = true;
     $("chat-res-upload-status").textContent = t("resUploading");
     try {
       const digest = await sha256HexFile(file);
+      if (myEpoch !== sessionEpoch || myResEp !== resEditorEpoch || myUploadCtrl.signal.aborted) return;
       const fd = new FormData();
       fd.append("file", file, file.name);
-      const titleVal = $("chat-res-asset-title").value.trim();
       if (titleVal) fd.append("title", titleVal);
-      const resp = await fetch(hubUploadEndpoint, { method: "POST", body: fd });
+      const resp = await fetch(hubUploadEndpoint, { method: "POST", body: fd, signal: myUploadCtrl.signal });
       const payload = await resp.json().catch(() => ({}));
       const uploadedUrl = safeHttpsUrl(payload?.data?.url || payload?.data?.file_url || payload?.url || "");
       if (!resp.ok || payload?.result === "error" || !uploadedUrl) {
         throw new Error(payload?.message || payload?.error || `HTTP ${resp.status}`);
       }
-      if (myEpoch !== sessionEpoch || myResEp !== resEditorEpoch) return;
+      if (myEpoch !== sessionEpoch || myResEp !== resEditorEpoch || myUploadCtrl.signal.aborted) return;
       circleResContentHash = digest;
       circleResSizeBytes = Number(file.size || 0);
       circleResUploadedUrl = uploadedUrl;
@@ -5550,10 +5578,11 @@
       }
       $("chat-res-upload-status").textContent = digest ? t("resUploadSuccess") : t("resUploadSuccessNoHash");
     } catch (err) {
-      if (myEpoch === sessionEpoch && myResEp === resEditorEpoch) {
+      if (err?.name !== "AbortError" && myEpoch === sessionEpoch && myResEp === resEditorEpoch) {
         $("chat-res-upload-status").textContent = `${t("resUploadFailed")}: ${err?.message || "error"}`;
       }
     } finally {
+      if (resUploadAbort === myUploadCtrl) resUploadAbort = null;
       $("btn-res-upload").disabled = false;
     }
   });
@@ -5561,7 +5590,9 @@
   $("btn-chat-res-submit").addEventListener("click", async () => {
     if (!session) return;
     const myEpoch = sessionEpoch;
+    const myResEp = resEditorEpoch;
     const current = session;
+    const submitBtn = $("btn-chat-res-submit");
     const isAsset = resEditorMode === "asset";
     const ttlRaw = $("chat-res-ttl").value;
     let slug = $("chat-res-slug").value.trim().toLowerCase();
@@ -5603,17 +5634,22 @@
         $("chat-res-slug").value = slug;
       }
     }
+    if (submitBtn) submitBtn.disabled = true;
     try {
       await hubFetch(`/hub/v1/circle/resources/${encodeURIComponent(slug)}`, { method: "PUT", body: JSON.stringify(body) }, current);
       if (myEpoch !== sessionEpoch || session !== current) return;
-      clearResourceEditorForm();
-      $("resource-editor-card").classList.add("hidden");
+      if (myResEp === resEditorEpoch) {
+        clearResourceEditorForm();
+        $("resource-editor-card").classList.add("hidden");
+      }
       await refreshCircleResources(myEpoch);
       if (myEpoch === sessionEpoch && session === current) renderResourcesModal();
     } catch (err) {
-      if (myEpoch === sessionEpoch && session === current) {
+      if (myEpoch === sessionEpoch && session === current && myResEp === resEditorEpoch) {
         $("chat-res-status").textContent = err.message || t("skillMsgPublishFailed");
       }
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
@@ -5723,7 +5759,8 @@
   async function completePasskeyLoginVerify(challengeId, publicKey, encoded, verifyEpoch = sessionEpoch, abortCtrl = null) {
     const isCurrentAttempt = () => sessionEpoch === verifyEpoch && !session && (!abortCtrl || (passkeyAutofillController === abortCtrl && !abortCtrl.signal.aborted));
     if (!isCurrentAttempt()) return;
-    // Do not abort /login/verify after WebAuthn submission so rotated agentToken returned by Hub is always saved
+    const verifySeq = ++passkeyVerifySeq;
+    // Do not abort /login/verify after WebAuthn submission so newly issued device session tokens are always saved
     const res = await fetch("/hub/v1/passkeys/login/verify", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -5752,6 +5789,7 @@
       agentId: ident.agentId,
       token: ident.agentToken,
       expiresAt: ident.expiresAt || "",
+      _tabAttemptSeq: verifySeq,
       displayName: data.displayName || ident.agentId,
       circleId: ident.circleId || "public",
       canInvite: Boolean(data.canInvite || ident.canInvite),
@@ -5759,7 +5797,7 @@
     }, {
       preserveActiveIf: () => !isCurrentAttempt(),
     });
-    if (!prof || !isCurrentAttempt()) return;
+    if (!prof || prof._keptNewer || !isCurrentAttempt()) return;
     if (!(await connectInteractiveSession(prof))) return;
     if (prof._durablyShared) {
       setStatus("connect-status", "Passkey 登入成功！", "ok");
@@ -5853,7 +5891,7 @@
       if (myExplicitId === passkeyExplicitSeq) {
         passkeyExplicitInFlight = false;
         if (btn) btn.disabled = false;
-        if (!session && !connectingPid && startEpoch === sessionEpoch) initializePasskeyConditionalUI();
+        if (!session && !connectingPid) initializePasskeyConditionalUI();
       }
     }
   }

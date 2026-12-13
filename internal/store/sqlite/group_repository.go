@@ -408,11 +408,16 @@ func (repository *Repository) AcceptInvitation(ctx context.Context, id uint64, a
 		if !expiresAt.After(acceptedAt) {
 			return store.ErrForbidden
 		}
+		maxMembers := 32
+		var policyMax int
+		if err := tx.executor().QueryRowContext(ctx, `SELECT max_group_members FROM hub_policy WHERE hub_id = ?`, invitation.HubID).Scan(&policyMax); err == nil && policyMax > 0 && policyMax < maxMembers {
+			maxMembers = policyMax
+		}
 		var activeCount int
 		if err := tx.executor().QueryRowContext(ctx, `SELECT count(*) FROM group_member WHERE group_id = ? AND state = 'ACTIVE'`, invitation.GroupID).Scan(&activeCount); err != nil {
 			return err
 		}
-		if activeCount >= 32 {
+		if activeCount >= maxMembers {
 			return store.ErrInvalidState
 		}
 		_, err = tx.executor().ExecContext(ctx, `
@@ -590,10 +595,10 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, message.HubID, message.GroupID, message.Circle
 			result, err := tx.executor().ExecContext(ctx, `
 INSERT INTO inbox_item (
     hub_id, circle_id, target_agent_id, requester_agent_id, task_id, context_id, idempotency_key,
-    message, state, created_at, acknowledged_at, canceled_at, cancel_reason, group_id, group_message_id
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, NULL, NULL, '', ?, ?)`, message.HubID, message.CircleID, recipient.AgentID,
+    message, state, created_at, acknowledged_at, canceled_at, cancel_reason, group_id, group_message_id, trust
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, NULL, NULL, '', ?, ?, ?)`, message.HubID, message.CircleID, recipient.AgentID,
 				message.SenderAgentID, fmt.Sprintf("group-message-%d", message.ID), message.ContextID, internalKey,
-				message.Message, formatTime(message.CreatedAt), message.GroupID, message.ID)
+				message.Message, formatTime(message.CreatedAt), message.GroupID, message.ID, message.Trust)
 			if err != nil {
 				return err
 			}

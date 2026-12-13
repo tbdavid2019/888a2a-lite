@@ -129,6 +129,14 @@ WHERE hub_id = ? AND agent_id = ? AND credential_id = ?
 			return err
 		}
 		if affected, _ := res.RowsAffected(); affected != 1 {
+			var exists int
+			if checkErr := tx.executor().QueryRowContext(ctx, `
+SELECT COUNT(*) FROM agent_passkey WHERE hub_id = ? AND agent_id = ? AND credential_id = ?`,
+				hubID, agentID, credentialID).Scan(&exists); checkErr == nil && exists > 0 {
+				// Credential still exists, meaning a concurrent assertion advanced sign_count first;
+				// return store.ErrInvalidState rather than ErrNotFound so HTTP does not treat it as 404 unknown credential.
+				return store.ErrInvalidState
+			}
 			return ErrNotFound
 		}
 		// Renew agent expiry if needed so passkey login never returns a token for an expired agent.
@@ -161,6 +169,14 @@ WHERE hub_id = ? AND agent_id = ? AND credential_id = ?`, hubID, agentID, creden
 			return err
 		}
 		if affected, _ := res.RowsAffected(); affected != 1 {
+			var exists int
+			if checkErr := tx.executor().QueryRowContext(ctx, `
+SELECT COUNT(*) FROM agent_passkey WHERE hub_id = ? AND agent_id = ? AND credential_id = ?`,
+				hubID, agentID, credentialID).Scan(&exists); checkErr == nil && exists > 0 {
+				// Credential still exists, meaning a concurrent assertion advanced sign_count first;
+				// return store.ErrInvalidState rather than ErrNotFound so HTTP does not treat it as 404 unknown credential.
+				return store.ErrInvalidState
+			}
 			return ErrNotFound
 		}
 		return tx.RevokeSessionTokensByPasskey(ctx, hubID, credentialID, revokedAt)

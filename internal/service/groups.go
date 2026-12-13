@@ -583,10 +583,8 @@ func isAuthorizedMeetingTrigger(member hub.GroupMember, agent hub.RegisteredAgen
 	if member.Role == hub.GroupRoleOwner || member.Role == hub.GroupRoleAdmin {
 		return true
 	}
-	if strings.HasPrefix(strings.ToLower(agent.AgentID), "human-") || strings.Contains(strings.ToLower(agent.DisplayName), "human") || strings.Contains(strings.ToLower(agent.DisplayName), "user") {
-		return true
-	}
-	return false
+	return strings.HasPrefix(strings.ToLower(agent.AgentID), "human-") ||
+		strings.EqualFold(strings.TrimSpace(agent.ProviderFamily), "browser")
 }
 
 func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, token, groupID string, input hub.TriggerMeetingSessionInput) (hub.MeetingSession, error) {
@@ -610,9 +608,18 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 		return hub.MeetingSession{}, ErrGroupArchived
 	}
 
+	now := service.now().UTC()
 	sec, err := service.store.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, actor.CircleID, groupID)
-	if err != nil || sec.State != hub.SecretaryActive || sec.LeaseExpiresAt.Before(service.now().UTC()) {
+	if err != nil || sec.State != hub.SecretaryActive || sec.LeaseExpiresAt.Before(now) {
 		return hub.MeetingSession{}, fmt.Errorf("%w: group has no active secretary with valid lease", ErrValidation)
+	}
+	secMember, secMemberErr := service.store.Groups().FindMember(ctx, groupID, sec.AgentID)
+	if secMemberErr != nil || !secMember.IsActive() {
+		return hub.MeetingSession{}, fmt.Errorf("%w: group secretary is no longer an active group member", ErrValidation)
+	}
+	secAgent, secAgentErr := service.store.Agents().FindAgent(ctx, sec.AgentID)
+	if secAgentErr != nil || secAgent.RevokedAt != nil || !secAgent.ExpiresAt.After(now) {
+		return hub.MeetingSession{}, fmt.Errorf("%w: group secretary agent is unavailable or revoked", ErrValidation)
 	}
 
 	adminMsgs, errAdmin := service.store.Groups().ListGroupMessagesAdmin(ctx, 0, 1, groupID, "")
@@ -627,7 +634,6 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 		startRev = lastSession.CutoffRevision + 1
 	}
 
-	now := service.now().UTC()
 	sessionID, err := generateSessionID()
 	if err != nil {
 		return hub.MeetingSession{}, err
@@ -677,6 +683,7 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 		RequesterAgentID: agentID,
 		TaskID:           fmt.Sprintf("synthesis-%s", createdSession.SessionID),
 		ContextID:        fmt.Sprintf("group-%s", groupID),
+		IdempotencyKey:   fmt.Sprintf("synthesis-%s", createdSession.SessionID),
 		Message:          string(payloadBytes),
 		GroupID:          groupID,
 		Trust:            "GOVERNANCE_COMMAND",
@@ -684,7 +691,10 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 		CreatedAt:        now,
 	}
 	enqueuedItem, _, enqueueErr := service.store.Inbox().Enqueue(ctx, inboxItem)
-	if enqueueErr == nil && service.broker != nil {
+	if enqueueErr != nil {
+		return hub.MeetingSession{}, enqueueErr
+	}
+	if service.broker != nil {
 		service.broker.Publish(enqueuedItem)
 	}
 

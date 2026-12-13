@@ -145,12 +145,56 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 	var foundTask bool
 	for _, item := range inboxBody.Items {
 		if strings.Contains(item.Message, "MEETING_SYNTHESIS") && strings.Contains(item.Message, session.SessionID) {
+			if item.Trust != "GOVERNANCE_COMMAND" {
+				t.Fatalf("expected inbox Trust GOVERNANCE_COMMAND, got %q", item.Trust)
+			}
 			foundTask = true
 			break
 		}
 	}
 	if !foundTask {
 		t.Fatalf("secretary inbox did not receive MEETING_SYNTHESIS task for session %s", session.SessionID)
+	}
+
+	// 6b. Trigger a second distinct session and ensure a second synthesis task is enqueued cleanly (non-empty idempotencyKey)
+	triggerRes2 := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions", owner.ID, owner.Token, map[string]string{
+		"command":          "/wrapup",
+		"triggerMessageId": "msg-456",
+	})
+	if triggerRes2.Code != http.StatusAccepted {
+		t.Fatalf("second trigger session by owner: %d/%s", triggerRes2.Code, triggerRes2.Body.String())
+	}
+	var session2 hub.MeetingSession
+	decodeResponse(t, triggerRes2, &session2)
+	if session2.SessionID == session.SessionID {
+		t.Fatalf("expected distinct second session ID, got duplicate %s", session2.SessionID)
+	}
+	inboxRes2 := doJSON(t, handler, http.MethodGet, "/hub/v1/agents/"+secAgent.ID+"/inbox", secAgent.ID, secAgent.Token, nil)
+	var inboxBody2 struct {
+		Items []hub.InboxItem `json:"items"`
+	}
+	decodeResponse(t, inboxRes2, &inboxBody2)
+	var foundTask2 bool
+	for _, item := range inboxBody2.Items {
+		if strings.Contains(item.Message, session2.SessionID) && item.Trust == "GOVERNANCE_COMMAND" {
+			foundTask2 = true
+			break
+		}
+	}
+	if !foundTask2 {
+		t.Fatalf("secretary inbox did not receive second synthesis task for session %s", session2.SessionID)
+	}
+
+	// 6c. Member whose DisplayName contains "user" cannot spoof trigger authority
+	spoofMember := register("testuser", "sess-spoof-user")
+	_ = doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/invitations", owner.ID, owner.Token, map[string]string{"agentId": spoofMember.ID})
+	_ = doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/accept", spoofMember.ID, spoofMember.Token, nil)
+	spoofTrigger := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions", spoofMember.ID, spoofMember.Token, map[string]string{
+		"command":          "/summary",
+		"triggerMessageId": "msg-spoof",
+	})
+	if spoofTrigger.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for non-owner 'testuser' displayName, got %d/%s", spoofTrigger.Code, spoofTrigger.Body.String())
 	}
 
 	// 7. Member tries to conclude session -> Forbidden

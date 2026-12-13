@@ -638,13 +638,13 @@ func (repository *Repository) Enqueue(ctx context.Context, item hub.InboxItem) (
 INSERT INTO inbox_item (
     hub_id, circle_id, target_agent_id, requester_agent_id, task_id, context_id,
     idempotency_key, message, parts_json, state, created_at, acknowledged_at, canceled_at, cancel_reason,
-	group_id, group_message_id, protocol, message_id, turn_id, task_revision,
+	group_id, group_message_id, trust, protocol, message_id, turn_id, task_revision,
 	parent_task_id, member_task_id, reply_policy, mentions_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			item.HubID, item.CircleID, item.TargetAgentID, item.RequesterAgentID, item.TaskID, item.ContextID,
 			item.IdempotencyKey, item.Message, mustMarshalParts(item.Parts), string(item.State), formatTime(item.CreatedAt),
 			nullTimePtr(item.AcknowledgedAt), nullTimePtr(item.CanceledAt), "", item.GroupID, item.GroupMessageID,
-			item.Protocol, item.MessageID, item.TurnID, item.TaskRevision, item.ParentTaskID, item.MemberTaskID, item.ReplyPolicy, mustMarshalStrings(item.Mentions))
+			item.Trust, item.Protocol, item.MessageID, item.TurnID, item.TaskRevision, item.ParentTaskID, item.MemberTaskID, item.ReplyPolicy, mustMarshalStrings(item.Mentions))
 		if insertErr != nil {
 			return insertErr
 		}
@@ -663,7 +663,7 @@ func (repository *Repository) FindByIdempotencyKey(ctx context.Context, key hub.
 	item, err := repository.findInbox(ctx, `
 	SELECT sequence, hub_id, circle_id, target_agent_id, requester_agent_id, task_id, context_id,
        idempotency_key, message, parts_json, state, created_at, acknowledged_at, canceled_at,
-       group_id, group_message_id, protocol, message_id, turn_id, task_revision,
+       group_id, group_message_id, trust, protocol, message_id, turn_id, task_revision,
        parent_task_id, member_task_id, reply_policy, mentions_json
 FROM inbox_item
 WHERE hub_id = ? AND target_agent_id = ? AND requester_agent_id = ? AND idempotency_key = ?`,
@@ -678,7 +678,7 @@ func (repository *Repository) Poll(ctx context.Context, targetAgentID string, af
 	rows, err := repository.executor().QueryContext(ctx, `
 	SELECT sequence, hub_id, circle_id, target_agent_id, requester_agent_id, task_id, context_id,
        idempotency_key, message, parts_json, state, created_at, acknowledged_at, canceled_at,
-       group_id, group_message_id, protocol, message_id, turn_id, task_revision,
+       group_id, group_message_id, trust, protocol, message_id, turn_id, task_revision,
        parent_task_id, member_task_id, reply_policy, mentions_json
 FROM inbox_item
 WHERE target_agent_id = ? AND sequence > ? AND state = 'PENDING'
@@ -799,7 +799,7 @@ func (repository *Repository) ListDirectMessagesAdminInCircle(ctx context.Contex
 	query := `
 SELECT sequence, hub_id, circle_id, target_agent_id, requester_agent_id, task_id, context_id,
        idempotency_key, message, parts_json, state, created_at, acknowledged_at, canceled_at,
-       group_id, group_message_id, protocol, message_id, turn_id, task_revision,
+       group_id, group_message_id, trust, protocol, message_id, turn_id, task_revision,
        parent_task_id, member_task_id, reply_policy, mentions_json
 FROM inbox_item
 WHERE group_id = ''
@@ -1066,7 +1066,7 @@ func scanInbox(row scanner) (hub.InboxItem, error) {
 		&item.Sequence, &item.HubID, &item.CircleID, &item.TargetAgentID, &item.RequesterAgentID,
 		&item.TaskID, &item.ContextID, &item.IdempotencyKey, &item.Message, &partsJSON, &state,
 		&created, &acknowledged, &canceled, &item.GroupID, &item.GroupMessageID,
-		&item.Protocol, &item.MessageID, &item.TurnID, &item.TaskRevision,
+		&item.Trust, &item.Protocol, &item.MessageID, &item.TurnID, &item.TaskRevision,
 		&item.ParentTaskID, &item.MemberTaskID, &item.ReplyPolicy, &mentionsJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return hub.InboxItem{}, ErrNotFound

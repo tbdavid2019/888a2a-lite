@@ -200,11 +200,15 @@ func (service *Service) BeginPasskeyLogin(rpID, origin string) (string, map[stri
 	return challenge.ID, options, nil
 }
 
-func (service *Service) FinishPasskeyLogin(ctx context.Context, challengeID string, cred webauthn.AssertionCredential) (hub.AgentIdentity, string, error) {
+func (service *Service) FinishPasskeyLogin(ctx context.Context, challengeID, expectedRPID, expectedOrigin string, cred webauthn.AssertionCredential) (hub.AgentIdentity, string, error) {
 	now := service.now().UTC()
 	challenge, err := service.webauthnChallenges.Consume(strings.TrimSpace(challengeID), "login", now)
 	if err != nil {
 		return hub.AgentIdentity{}, "", fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+	if (strings.TrimSpace(expectedRPID) != "" && challenge.RPID != expectedRPID) ||
+		(strings.TrimSpace(expectedOrigin) != "" && challenge.Origin != expectedOrigin) {
+		return hub.AgentIdentity{}, "", ErrUnauthenticated
 	}
 	credID := strings.TrimSpace(cred.ID)
 	if credID == "" {
@@ -252,7 +256,7 @@ func (service *Service) FinishPasskeyLogin(ctx context.Context, challengeID stri
 	}
 	newExpiresAt := now.Add(policy.RegistrationTTL)
 	if err := service.store.Passkeys().CompletePasskeyLogin(ctx, agent.HubID, agent.AgentID, stored.CredentialID, verified.SignCount, verified.BackedUp, hub.HashToken(newToken), now, newExpiresAt); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidState) {
 			return hub.AgentIdentity{}, "", ErrUnauthenticated
 		}
 		return hub.AgentIdentity{}, "", err
@@ -380,7 +384,8 @@ func (server *HTTPServer) passkeyLoginVerify(w http.ResponseWriter, r *http.Requ
 	if !decodeWebAuthnJSON(w, r, server.maxBodyBytes, &req) {
 		return
 	}
-	identity, displayName, err := server.service.FinishPasskeyLogin(r.Context(), req.ChallengeID, req.Credential)
+	rpID, origin := server.webauthnRPAndOrigin(r)
+	identity, displayName, err := server.service.FinishPasskeyLogin(r.Context(), req.ChallengeID, rpID, origin, req.Credential)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "CREDENTIAL_NOT_FOUND", "passkey credential not found")

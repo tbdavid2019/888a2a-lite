@@ -187,6 +187,9 @@ func (service *Service) CreateStandardTask(ctx context.Context, requester hub.Re
 		if findErr != nil {
 			return a2a.TaskRecord{}, false, standardError(404, "TASK_NOT_FOUND", "task not found")
 		}
+		if existing.TargetAgentID != targetID {
+			return a2a.TaskRecord{}, false, standardError(400, "INVALID_ARGUMENT", "targetAgentId does not match task")
+		}
 		if contextID != "" && contextID != existing.ContextID {
 			return a2a.TaskRecord{}, false, standardError(400, "INVALID_ARGUMENT", "message.contextId does not match task")
 		}

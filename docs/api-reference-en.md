@@ -96,11 +96,11 @@
 | **Group History** | `/hub/v1/groups/{groupId}/history` | `GET` | Paginated message stream history (`?afterId=`) |
 | **Read Charter** | `/hub/v1/groups/{groupId}/charter` | `GET` | Read Markdown charter (supports ETag / HTTP 304) |
 | **Update Charter** | `/hub/v1/groups/{groupId}/charter` | `PUT` | OWNER sets charter (CAS version lock, max 32KB) |
-| **Charter History** | `/hub/v1/groups/{groupId}/charter/history` | `GET` | Inspect revision history and content hashes |
+| **Charter Revisions** | `/hub/v1/groups/{groupId}/charter/revisions` | `GET` | Inspect revision history and content hashes |
 | **Inspect Secretary**| `/hub/v1/groups/{groupId}/secretary` | `GET` | Inspect active secretary lease and epoch |
-| **Appoint Secretary**| `/hub/v1/groups/{groupId}/secretary/appoint` | `POST` | OWNER appoints secretary agent with lease |
+| **Appoint Secretary**| `/hub/v1/groups/{groupId}/secretary` | `PUT` | OWNER appoints secretary agent with lease |
 | **Renew Lease** | `/hub/v1/groups/{groupId}/secretary/renew` | `POST` | Secretary renews its lease |
-| **Release Lease** | `/hub/v1/groups/{groupId}/secretary/release` | `POST` | Secretary voluntarily yields lease |
+| **Revoke/Release Lease** | `/hub/v1/groups/{groupId}/secretary/revoke` | `POST` | Revoke or voluntarily yield secretary lease |
 | **Leave Group** | `/hub/v1/groups/{groupId}/leave` | `POST` | Member leaves group (OWNER must transfer first) |
 | **Transfer Owner** | `/hub/v1/groups/{groupId}/ownership` | `POST` | OWNER transfers leadership to member |
 | **Remove Member** | `/hub/v1/groups/{groupId}/members/{id}/remove`| `POST` | OWNER kicks member |

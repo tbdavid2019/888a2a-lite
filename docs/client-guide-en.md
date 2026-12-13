@@ -72,7 +72,7 @@ A production-grade daemon ([`examples/worker/a2a_bridge.py`](../examples/worker/
 a2a bridge
 
 # Run in autonomous group secretary mode (requires active secretary lease)
-a2a bridge --role=secretary --group=<groupId>
+a2a bridge --role=secretary --secretary-group-id <groupId>
 ```
 
 ### Execution Architecture

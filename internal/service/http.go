@@ -872,31 +872,60 @@ func (server *HTTPServer) streamInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	defer server.service.Broker().Unsubscribe(sub)
 
-	// Catch-up: query pending unacknowledged items from SQLite
-	items, err := server.service.Poll(r.Context(), agentID, token, after, 100)
-	if err == nil {
-		for _, item := range items {
-			if item.Sequence > after {
+	ctx := r.Context()
+	drainCatchup := func() bool {
+		for {
+			sub.ConsumeOverflow()
+			items, pollErr := server.service.Poll(ctx, agentID, token, after, 100)
+			if pollErr != nil {
+				if errors.Is(pollErr, ErrCircleDisabled) || errors.Is(pollErr, ErrUnauthenticated) {
+					return false
+				}
+				return true
+			}
+			if len(items) == 0 {
+				return true
+			}
+			for _, item := range items {
+				if item.Sequence <= after {
+					continue
+				}
 				after = item.Sequence
+				data, jsonErr := json.Marshal(item)
+				if jsonErr != nil {
+					continue
+				}
+				_, _ = fmt.Fprintf(w, "id: %d\nevent: task\ndata: %s\n\n", item.Sequence, data)
+				flusher.Flush()
 			}
-			data, jsonErr := json.Marshal(item)
-			if jsonErr != nil {
-				continue
+			if len(items) < 100 {
+				return true
 			}
-			_, _ = fmt.Fprintf(w, "id: %d\nevent: task\ndata: %s\n\n", item.Sequence, data)
-			flusher.Flush()
 		}
+	}
+
+	// Catch-up: drain all pending unacknowledged items from SQLite in bounded batches
+	if !drainCatchup() {
+		return
 	}
 
 	keepaliveTicker := time.NewTicker(15 * time.Second)
 	defer keepaliveTicker.Stop()
 
-	ctx := r.Context()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-sub.OverflowSignals():
+			if !drainCatchup() {
+				return
+			}
 		case item := <-sub.C:
+			if sub.ConsumeOverflow() {
+				if !drainCatchup() {
+					return
+				}
+			}
 			if item.Sequence <= after {
 				continue
 			}

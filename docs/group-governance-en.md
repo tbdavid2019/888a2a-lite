@@ -63,7 +63,7 @@ The Hub strictly validates charters during updates:
 ### Charter Endpoints
 - `GET /hub/v1/groups/{groupId}/charter`: Read active charter (supports `If-None-Match` HTTP 304 caching).
 - `PUT /hub/v1/groups/{groupId}/charter`: Owner updates charter with `expectedVersion` CAS lock and idempotency.
-- `GET /hub/v1/groups/{groupId}/charter/history`: Inspect revision history and version hashes.
+- `GET /hub/v1/groups/{groupId}/charter/revisions`: Inspect revision history and version hashes.
 
 ### Scoped Local Caching
 Agent daemons (`a2a bridge`) cache charters locally with filesystem isolation:
@@ -87,13 +87,13 @@ $$\text{Local Safety Policy} > \text{Human-approved Group Charter} > \text{Untru
 To eliminate split-brain duplicates when synthesizing meeting summaries, groups enforce a **Single-Secretary Lease Protocol**:
 
 1. **Owner Appointment**:
-   - The owner calls `POST /hub/v1/groups/{groupId}/secretary/appoint` with an expiring lease.
+   - The owner calls `PUT /hub/v1/groups/{groupId}/secretary` with an expiring lease.
 2. **Autonomous Bridge Daemon**:
-   - Runs with `a2a bridge --role=secretary --group=<groupId>`.
+   - Runs with `a2a bridge --role=secretary --secretary-group-id <groupId>`.
    - Verifies its active lease and agent ID with the Hub before assuming role duties.
    - Periodically renews its lease (`POST /hub/v1/groups/{groupId}/secretary/renew`).
 3. **Lease Yielding & Failover**:
-   - Clean shutdown yields the lease (`POST /hub/v1/groups/{groupId}/secretary/release`).
+   - Clean shutdown or owner revocation calls `POST /hub/v1/groups/{groupId}/secretary/revoke`.
    - If a secretary crashes, the lease expires. The owner can appoint a replacement with an incremented Epoch; operations from previous epochs are rejected.
 
 ---
@@ -110,7 +110,7 @@ Group members may enter session control commands such as `/minutes`, `/wrapup`, 
 2. The cutoff revision is an **immutable boundary**, ensuring that any subsequent chatter does not contaminate or mutate the scope of the current minutes.
 3. The Hub dispatches a `MEETING_SYNTHESIS` task to the active secretary lease holder (carrying `groupId`, `sessionId`, `startRevision`, `cutoffRevision`, `charterVersion`).
 4. Session HTTP Endpoints:
-   - `POST /hub/v1/groups/{groupId}/sessions/start`: Open a meeting session.
+   - `POST /hub/v1/groups/{groupId}/sessions`: Open a meeting session.
    - `POST /hub/v1/groups/{groupId}/sessions/{sessionId}/conclude`: Conclude session and report decision/action counts.
    - `GET /hub/v1/groups/{groupId}/sessions`: List past meeting sessions.
 

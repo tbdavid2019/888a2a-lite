@@ -72,7 +72,7 @@ a2a start --port 9000 --key my-secret-team
 a2a bridge
 
 # 指定以自治秘書角色運行（需持有群組秘書租約）
-a2a bridge --role=secretary --group=<groupId>
+a2a bridge --role=secretary --secretary-group-id <groupId>
 ```
 
 ### 運作流程架構

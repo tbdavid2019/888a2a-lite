@@ -2,6 +2,7 @@ package hub
 
 import (
 	"sync"
+	"sync/atomic"
 )
 
 // InboxSubscription represents an active streaming subscriber.
@@ -11,8 +12,31 @@ type InboxSubscription struct {
 	C              chan InboxItem
 	CircleEvents   chan CircleSkillEvent
 	ResourceEvents chan CircleResourceEvent
+	overflow       atomic.Bool
+	overflowCh     chan struct{}
 	done           chan struct{}
 	closeOnce      sync.Once
+}
+
+func (s *InboxSubscription) notifyOverflow() {
+	s.overflow.Store(true)
+	if s.overflowCh == nil {
+		return
+	}
+	select {
+	case s.overflowCh <- struct{}{}:
+	default:
+	}
+}
+
+// OverflowSignals returns a coalesced signal channel triggered when buffered inbox items were dropped.
+func (s *InboxSubscription) OverflowSignals() <-chan struct{} {
+	return s.overflowCh
+}
+
+// ConsumeOverflow atomically clears and reports whether buffered inbox items were dropped since the last sweep.
+func (s *InboxSubscription) ConsumeOverflow() bool {
+	return s.overflow.Swap(false)
 }
 
 // Close closes the subscription channel safely.
@@ -57,10 +81,11 @@ func (b *InboxEventBroker) subscribe(agentID, circleID string, withSkillEvents, 
 		bufferSize = 64
 	}
 	sub := &InboxSubscription{
-		AgentID:  agentID,
-		CircleID: circleID,
-		C:        make(chan InboxItem, bufferSize),
-		done:     make(chan struct{}),
+		AgentID:    agentID,
+		CircleID:   circleID,
+		C:          make(chan InboxItem, bufferSize),
+		overflowCh: make(chan struct{}, 1),
+		done:       make(chan struct{}),
 	}
 	if circleID != "" {
 		if withSkillEvents {
@@ -126,7 +151,8 @@ func (b *InboxEventBroker) Publish(item InboxItem) {
 		case <-sub.done:
 		case sub.C <- item:
 		default:
-			// Buffer full, drop without blocking publisher
+			// Buffer full: mark coalesced overflow so SSE catch-up drains missed sequences from SQLite.
+			sub.notifyOverflow()
 		}
 	}
 }

@@ -63,7 +63,7 @@ Hub 在接受章程更新時，會嚴格執行安全性驗證：
 ### 章程端點
 - `GET /hub/v1/groups/{groupId}/charter`：讀取章程（支援 `If-None-Match` HTTP 304 快取機制）。
 - `PUT /hub/v1/groups/{groupId}/charter`：隊長更新章程（支援 `expectedVersion` CAS 版本鎖與冪等鍵）。
-- `GET /hub/v1/groups/{groupId}/charter/history`：查閱章程修訂歷史與版本雜湊。
+- `GET /hub/v1/groups/{groupId}/charter/revisions`：查閱章程修訂歷史與版本雜湊。
 
 ### 本機 Scoped 快取與離線回退
 客戶端橋接（`a2a bridge`）會將章程原子性快取於本機：
@@ -87,13 +87,13 @@ $$\text{Local Safety Policy} > \text{Human-approved Group Charter} > \text{Untru
 為避免多個 Agent 重複整理會議紀要引發衝突（Split-Brain），群組採用「**單一秘書租約（Single-Secretary Lease）**」制度：
 
 1. **隊長任命秘書**：
-   - 隊長呼叫 `POST /hub/v1/groups/{groupId}/secretary/appoint` 指定特定 Agent 為秘書並授予時效性租約（Lease）。
+   - 隊長呼叫 `PUT /hub/v1/groups/{groupId}/secretary` 指定特定 Agent 為秘書並授予時效性租約（Lease）。
 2. **秘書常駐守護行程**：
-   - 秘書節點以 `a2a bridge --role=secretary --group=<groupId>` 啟動。
+   - 秘書節點以 `a2a bridge --role=secretary --secretary-group-id <groupId>` 啟動。
    - 啟動時必須向 Hub 驗證自身 ID、活躍狀態與未逾期租約。
    - 秘書定期續租（`POST /hub/v1/groups/{groupId}/secretary/renew`），維持服務有效性。
 3. **租約自願釋放或逾期替換**：
-   - 秘書停機前可呼叫 `POST /hub/v1/groups/{groupId}/secretary/release` 釋放租約。
+   - 秘書停機前或隊長替換前可呼叫 `POST /hub/v1/groups/{groupId}/secretary/revoke` 釋放或撤銷租約。
    - 若秘書異常離線，租約逾期後隊長可指定新秘書並遞增 Epoch，舊秘書的所有操作將被拒絕。
 
 ---
@@ -107,7 +107,7 @@ $$\text{Local Safety Policy} > \text{Human-approved Group Charter} > \text{Untru
 2. 該截斷序號為**不可變邊界（Immutable Boundary）**，確保後續產生的發言不會影響本次紀要範疇。
 3. Hub 自動向當前持有有效租約的自治秘書派發 `MEETING_SYNTHESIS` 任務（包含 `groupId`, `sessionId`, `startRevision`, `cutoffRevision`, `charterVersion`）。
 4. 會話相關 HTTP 端點：
-- `POST /hub/v1/groups/{groupId}/sessions/start`：手動或指令開啟會議會話。
+- `POST /hub/v1/groups/{groupId}/sessions`：手動或指令開啟會議會話。
 - `POST /hub/v1/groups/{groupId}/sessions/{sessionId}/conclude`：秘書或隊長結案會話並登錄決議與行動數。
 - `GET /hub/v1/groups/{groupId}/sessions`：列出群組的所有會議會話歷史。
 ---

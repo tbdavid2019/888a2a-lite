@@ -726,7 +726,7 @@ class HubClient:
         }
         if expected_version is not None:
             payload["expectedVersion"] = int(expected_version)
-        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=self._headers())
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=self._headers(), method="PUT")
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
@@ -988,6 +988,8 @@ class SecretaryWorkStore:
                 "sessionId": session_id,
             }
             res = hub_client.send_task(assignee, json.dumps(task_payload))
+            if not res:
+                raise RuntimeError("Failed to dispatch action item to Hub")
             conn.execute("""
                 UPDATE group_action_items SET status = 'DISPATCHED'
                 WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND action_id = ?
@@ -1415,20 +1417,28 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
     print(f"[*] [Secretary] Processing meeting synthesis task for group '{group_id}' (Session: {session_id}, Rev: #{start_rev}~#{cutoff_rev})...")
 
     messages = []
-    try:
-        all_msgs = hub_client.list_group_messages(group_id, after_id=max(0, start_rev - 1), limit=100)
-        for m in all_msgs:
+    cursor = max(0, start_rev - 1)
+    while True:
+        batch = hub_client.list_group_messages(group_id, after_id=cursor, limit=100)
+        if not batch:
+            break
+        advanced = False
+        for m in batch:
             mid = m.get("id", 0)
+            if mid > cursor:
+                cursor = mid
+                advanced = True
             if mid <= cutoff_rev or cutoff_rev == 0:
                 messages.append(m)
-    except Exception as e:
-        print(f"[!] Failed to fetch group messages: {e}", file=sys.stderr)
+        if len(batch) < 100 or (cutoff_rev > 0 and cursor >= cutoff_rev) or not advanced:
+            break
 
     snapshot = None
     if charter_cache:
         snapshot = charter_cache.refresh(group_id)
 
-    charter_text = snapshot.content if snapshot else "（無群組章程）"
+    charter_content = snapshot.get("content") if isinstance(snapshot, dict) else getattr(snapshot, "content", None)
+    charter_text = charter_content if charter_content else "（無群組章程）"
     msg_history_text = "\n".join(
         f"- [Msg #{m.get('id')}] {m.get('senderAgentId', 'unknown')}: {m.get('message', '')}"
         for m in messages
@@ -1498,17 +1508,11 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
     except Exception as e:
         print(f"[!] Warning: failed to process export outbox: {e}", file=sys.stderr)
 
-    try:
-        hub_client.conclude_meeting_session(group_id, session_id, summary=parsed["summary"], decisions=len(parsed["decisions"]), actions=len(parsed["actionItems"]))
-        print(f"[✓] [Secretary] Concluded meeting session '{session_id}' on Hub.")
-    except Exception as e:
-        print(f"[!] Warning: failed to conclude session on Hub: {e}", file=sys.stderr)
+    hub_client.conclude_meeting_session(group_id, session_id, summary=parsed["summary"], decisions=len(parsed["decisions"]), actions=len(parsed["actionItems"]))
+    print(f"[✓] [Secretary] Concluded meeting session '{session_id}' on Hub.")
 
-    try:
-        hub_client.send_group_message(group_id, rendered_md)
-        print(f"[✓] [Secretary] Dispatched draft minutes to group '{group_id}'.")
-    except Exception as e:
-        print(f"[!] Warning: failed to broadcast draft minutes to group: {e}", file=sys.stderr)
+    hub_client.send_group_message(group_id, rendered_md, idempotency_key=f"minutes-{group_id}-{session_id}")
+    print(f"[✓] [Secretary] Dispatched draft minutes to group '{group_id}'.")
 
     queue.finish(seq)
 
@@ -2228,6 +2232,12 @@ class CharterCache:
         return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
 
     def _directory(self, group_id):
+        if os.path.lexists(self.root):
+            if os.path.islink(self.root) or not os.path.isdir(self.root):
+                raise OSError("charter cache root is not a safe directory")
+        else:
+            os.makedirs(self.root, mode=0o700, exist_ok=True)
+            os.chmod(self.root, 0o700)
         circle_id = self.hub_client.circle_id or "public"
         path = os.path.join(self.root, self._component(self.hub_scope), self._component(circle_id), self._component(group_id))
         current = self.root
@@ -2238,6 +2248,7 @@ class CharterCache:
                     raise OSError("charter cache path is not a directory")
             else:
                 os.mkdir(current, 0o700)
+            os.chmod(current, 0o700)
         return path
 
     def _paths(self, group_id):
@@ -3484,7 +3495,7 @@ def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cac
         queue.finish(seq)
         return
 
-    # 2.5 Secretary Meeting Synthesis task handling
+    # 2.5 Secretary Meeting Synthesis task handling (only accept Hub-issued GOVERNANCE_COMMAND)
     synth_req = None
     if isinstance(msg, str) and "MEETING_SYNTHESIS" in msg:
         try:
@@ -3494,6 +3505,10 @@ def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cac
         except Exception:
             pass
     if synth_req:
+        if item.get("trust") != "GOVERNANCE_COMMAND":
+            print(f"[!] [Security Guard] Ignoring untrusted MEETING_SYNTHESIS payload on seq {seq} (trust={item.get('trust')!r}).")
+            queue.finish(seq)
+            return
         process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req, charter_cache=charter_cache)
         return
 
