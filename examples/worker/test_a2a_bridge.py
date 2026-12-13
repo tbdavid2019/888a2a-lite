@@ -2348,7 +2348,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 f.write(b"# old Universal Agent Bridge\ndef main():\n    pass\n")
             new_bridge_code = b"#!/usr/bin/env python3\n# Universal Agent Bridge v2\ndef main():\n    return 0\n"
 
-            def fake_fetch(url, max_bytes):
+            def fake_fetch(url, max_bytes, require_https=False):
                 if url.endswith("/llms.txt"):
                     return b"# llms v1"
                 if url.endswith("/system-card.json"):
