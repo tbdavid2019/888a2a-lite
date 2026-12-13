@@ -2743,6 +2743,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
             mock_hub.hub_id = "hub-1"
             mock_hub.agent_id = "agent-sec"
             mock_hub.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            mock_hub.conclude_meeting_session.return_value = {"sessionId": "s-3", "state": "CONCLUDED", "concludedByAgentId": "agent-sec", "concludedEpoch": 1}
             mock_hub.list_group_messages.side_effect = RuntimeError("transient network error")
             mock_charter = mock.Mock()
             mock_charter.refresh.return_value = {"content": "# Rules"}
@@ -2781,6 +2782,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
             mock_hub.hub_id = "hub-1"
             mock_hub.agent_id = "agent-sec"
             mock_hub.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            mock_hub.conclude_meeting_session.return_value = {"sessionId": "s-3", "state": "CONCLUDED", "concludedByAgentId": "agent-sec", "concludedEpoch": 1}
             mock_hub.list_group_messages.side_effect = [
                 [{"groupMessageId": 1, "senderAgentId": "a", "message": "hello"}, {"groupMessageId": 2, "senderAgentId": "b", "message": "world"}],
                 [],
@@ -3171,6 +3173,8 @@ class CircleSharedSkillsTests(unittest.TestCase):
             q_worker.enqueue({"sequence": 801, "trust": "GOVERNANCE_COMMAND", "groupId": "grp-1", "message": json.dumps({"type": "MEETING_SYNTHESIS", "hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-wretry", "epoch": 1})})
             q_worker.set_acked(801)
             hub_wretry = mock.Mock()
+            hub_wretry.hub_id = "hub-1"
+            hub_wretry.circle_id = "pub"
             hub_wretry.agent_id = "agent-sec"
             hub_wretry.get_group_secretary.side_effect = bridge.urllib.error.URLError("transient")
             stop_w = threading.Event()
@@ -3206,6 +3210,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
             hub_retry_deliv.hub_id = "hub-1"
             hub_retry_deliv.agent_id = "agent-sec"
             hub_retry_deliv.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 3, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_retry_deliv.conclude_meeting_session.return_value = {"sessionId": "s-deliv", "state": "CONCLUDED", "concludedByAgentId": "agent-sec", "concludedEpoch": 3}
             hub_retry_deliv.send_group_message.side_effect = [
                 bridge.urllib.error.URLError("broadcast glitch"),
                 {"groupMessageId": 99},
@@ -3346,6 +3351,68 @@ class CircleSharedSkillsTests(unittest.TestCase):
             with wstore._get_conn() as conn:
                 sec_state = conn.execute("SELECT state FROM export_outbox WHERE job_id=?", (exp_worker_job["job_id"],)).fetchone()["state"]
             self.assertEqual(sec_state, "COMPLETED")
+
+            # Mismatched-epoch recovery: Hub concluded epoch=2 by self MUST NOT publish stale epoch=1 local draft!
+            self.assertTrue(wstore.save_minutes(
+                "hub-1", "pub", "grp-1", "s-mis-pub", 1, 1, 1, "Stale Epoch 1 Text", "# E1", "mock",
+                [], [], synth_locked=1, epoch=1,
+            ))
+            hub_mis = mock.Mock()
+            hub_mis.hub_id = "hub-1"
+            hub_mis.agent_id = "agent-sec"
+            hub_mis.get_meeting_session.return_value = {
+                "sessionId": "s-mis-pub", "state": "CONCLUDED", "concludedByAgentId": "agent-sec", "concludedEpoch": 2,
+            }
+            q_mis = _Q()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_mis, backend_never, q_mis, 411,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-mis-pub", "epoch": 2, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(q_mis.finished, [411])
+            hub_mis.send_group_message.assert_not_called()
+            self.assertIsNone(wstore.get_minutes("hub-1", "pub", "grp-1", "s-mis-pub"))
+
+            # Fail-closed empty {} conclude_res triggers reconciliation and retries if session is still UNCONCLUDED.
+            hub_empty_concl = mock.Mock()
+            hub_empty_concl.hub_id = "hub-1"
+            hub_empty_concl.agent_id = "agent-sec"
+            hub_empty_concl.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_empty_concl.conclude_meeting_session.return_value = {}
+            hub_empty_concl.get_meeting_session.return_value = {"sessionId": "s-empty-200", "state": "SYNTHESIZING"}
+            q_e200 = _Q()
+            with self.assertRaises(bridge.SecretaryDeliveryRetryError):
+                bridge.process_secretary_synthesis_task(
+                    hub_empty_concl, backend_rec, q_e200, 412,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-empty-200", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            hub_empty_concl.send_group_message.assert_not_called()
+
+            # Immediate export sweep inside process_secretary_synthesis_task stays scoped to (hubId, circleId).
+            other_hub_job = wstore.enqueue_export("hub-isolated-other", "pub", "grp-1", "s-iso", "MARKDOWN", "# Isolated")
+            hub_scoped_sync = mock.Mock()
+            hub_scoped_sync.hub_id = "hub-1"
+            hub_scoped_sync.agent_id = "agent-sec"
+            hub_scoped_sync.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_scoped_sync.conclude_meeting_session.return_value = {"sessionId": "s-sync-scope", "state": "CONCLUDED", "concludedByAgentId": "agent-sec", "concludedEpoch": 1}
+            q_ss = _Q()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_scoped_sync, backend_rec, q_ss, 413,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-sync-scope", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            with wstore._get_conn() as conn:
+                iso_state = conn.execute("SELECT state FROM export_outbox WHERE job_id=?", (other_hub_job["job_id"],)).fetchone()["state"]
+            self.assertEqual(iso_state, "PENDING")
+
+            # DNS resolution returning private IP is blocked by SSRF guard.
+            with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("10.0.0.8", 443))]):
+                with self.assertRaises(ValueError) as dns_ctx:
+                    bridge.validate_outbound_url("https://rebind.example.test/hook")
+                self.assertIn("SSRF protection", str(dns_ctx.exception))
 
 
 def json_item(row):

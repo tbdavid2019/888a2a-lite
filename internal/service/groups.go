@@ -92,8 +92,25 @@ func (service *Service) PutGroupCharter(ctx context.Context, agentID, token, gro
 	if err := hub.ValidateGroupCharterInput(input); err != nil {
 		return hub.GroupCharter{}, false, fmt.Errorf("%w: %s", ErrValidation, err.Error())
 	}
-	charter := hub.GroupCharter{HubID: service.config.HubID, CircleID: member.CircleID, GroupID: groupID, Content: input.Content, ContentHash: hub.GroupCharterContentHash(input.Content), UpdatedBy: agentID}
-	result, duplicate, err := service.store.GroupCharters().PutGroupCharter(ctx, charter, input.ExpectedVersion, strings.TrimSpace(input.IdempotencyKey))
+	var result hub.GroupCharter
+	var duplicate bool
+	err = service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		freshGroup, gErr := tx.Groups().FindGroup(ctx, groupID)
+		if gErr != nil {
+			return gErr
+		}
+		if !freshGroup.IsActive() || freshGroup.CircleID != member.CircleID {
+			return ErrGroupUnavailable
+		}
+		freshMember, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
+		if mErr != nil || !freshMember.IsActive() || !freshMember.CanManageMembers() {
+			return ErrForbidden
+		}
+		charter := hub.GroupCharter{HubID: service.config.HubID, CircleID: freshGroup.CircleID, GroupID: groupID, Content: input.Content, ContentHash: hub.GroupCharterContentHash(input.Content), UpdatedBy: agentID}
+		var pErr error
+		result, duplicate, pErr = tx.GroupCharters().PutGroupCharter(ctx, charter, input.ExpectedVersion, strings.TrimSpace(input.IdempotencyKey))
+		return pErr
+	})
 	if err != nil {
 		return hub.GroupCharter{}, duplicate, err
 	}
@@ -578,7 +595,20 @@ func (service *Service) RemoveMember(ctx context.Context, agentID, token, groupI
 	if !actor.CanManageMembers() || actor.AgentID == targetAgentID {
 		return ErrForbidden
 	}
-	err = service.store.Groups().RemoveMember(ctx, groupID, targetAgentID, service.now().UTC())
+	err = service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		freshGroup, gErr := tx.Groups().FindGroup(ctx, groupID)
+		if gErr != nil {
+			return gErr
+		}
+		if !freshGroup.IsActive() || freshGroup.CircleID != actor.CircleID {
+			return ErrGroupUnavailable
+		}
+		freshActor, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
+		if mErr != nil || !freshActor.IsActive() || !freshActor.CanManageMembers() || freshActor.AgentID == targetAgentID {
+			return ErrForbidden
+		}
+		return tx.Groups().RemoveMember(ctx, groupID, targetAgentID, service.now().UTC())
+	})
 	if err == nil {
 		service.audit(ctx, hub.Event{Type: hub.EventGroupMemberRemoved, ActorAgentID: agentID, TargetAgentID: targetAgentID, Details: map[string]any{"groupId": groupID}})
 	}
@@ -608,7 +638,20 @@ func (service *Service) ArchiveGroup(ctx context.Context, agentID, token, groupI
 	if actor.Role != hub.GroupRoleOwner {
 		return ErrForbidden
 	}
-	err = service.store.Groups().ArchiveGroup(ctx, groupID, service.now().UTC())
+	err = service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		freshGroup, gErr := tx.Groups().FindGroup(ctx, groupID)
+		if gErr != nil {
+			return gErr
+		}
+		if !freshGroup.IsActive() || freshGroup.CircleID != actor.CircleID {
+			return ErrGroupUnavailable
+		}
+		freshActor, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
+		if mErr != nil || !freshActor.IsActive() || freshActor.Role != hub.GroupRoleOwner {
+			return ErrForbidden
+		}
+		return tx.Groups().ArchiveGroup(ctx, groupID, service.now().UTC())
+	})
 	if err == nil {
 		service.audit(ctx, hub.Event{Type: hub.EventGroupArchived, ActorAgentID: agentID, Details: map[string]any{"groupId": groupID}})
 	}
@@ -643,11 +686,24 @@ func (service *Service) GroupHistory(ctx context.Context, agentID, token, groupI
 	if limit < 1 || limit > service.maxGroupHistoryPage() {
 		return nil, afterID, fmt.Errorf("group history limit must be between 1 and %d", service.maxGroupHistoryPage())
 	}
-	messages, err := service.store.Groups().ListGroupMessages(ctx, groupID, agentID, afterID, limit)
-	if err != nil {
-		return nil, afterID, err
-	}
-	messages, err = service.mergeSecretaryWindowMessages(ctx, groupID, agentID, afterID, limit, messages)
+	var messages []hub.GroupMessage
+	err := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		freshGroup, gErr := tx.Groups().FindGroup(ctx, groupID)
+		if gErr != nil {
+			return gErr
+		}
+		freshMember, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
+		if mErr != nil || !freshMember.IsActive() || freshMember.CircleID != freshGroup.CircleID {
+			return ErrForbidden
+		}
+		base, lErr := tx.Groups().ListGroupMessages(ctx, groupID, agentID, afterID, limit)
+		if lErr != nil {
+			return lErr
+		}
+		var wErr error
+		messages, wErr = service.mergeSecretaryWindowMessages(ctx, tx, freshGroup, agentID, afterID, limit, base)
+		return wErr
+	})
 	if err != nil {
 		return nil, afterID, err
 	}
@@ -669,13 +725,9 @@ func (service *Service) GroupHistory(ctx context.Context, agentID, token, groupI
 	return items, next, nil
 }
 
-func (service *Service) mergeSecretaryWindowMessages(ctx context.Context, groupID, agentID string, afterID uint64, limit int, base []hub.GroupMessage) ([]hub.GroupMessage, error) {
-	group, err := service.store.Groups().FindGroup(ctx, groupID)
-	if err != nil {
-		return base, err
-	}
+func (service *Service) mergeSecretaryWindowMessages(ctx context.Context, tx store.TxStore, group hub.AgentGroup, agentID string, afterID uint64, limit int, base []hub.GroupMessage) ([]hub.GroupMessage, error) {
 	now := service.now().UTC()
-	sec, secErr := service.store.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, group.CircleID, groupID)
+	sec, secErr := tx.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, group.CircleID, group.GroupID)
 	if secErr != nil {
 		if errors.Is(secErr, store.ErrNotFound) {
 			return base, nil
@@ -685,14 +737,12 @@ func (service *Service) mergeSecretaryWindowMessages(ctx context.Context, groupI
 	if sec.State != hub.SecretaryActive || !sec.LeaseExpiresAt.After(now) || sec.AgentID != agentID {
 		return base, nil
 	}
-	openSessions, err := service.store.MeetingSessions().ListSynthesizingMeetingSessions(ctx, service.config.HubID, group.CircleID, groupID)
+	openSessions, err := tx.MeetingSessions().ListSynthesizingMeetingSessions(ctx, service.config.HubID, group.CircleID, group.GroupID)
 	if err != nil {
 		return base, err
 	}
-	type revWindow struct { start, cutoff uint64 }
-	var windows []revWindow
-	var minStart uint64
-	var maxCutoff uint64
+	type revWindow struct{ start, cutoff uint64 }
+	var rawWindows []revWindow
 	for _, s := range openSessions {
 		if s.CutoffRevision <= 0 || int64(afterID) >= s.CutoffRevision {
 			continue
@@ -705,48 +755,48 @@ func (service *Service) mergeSecretaryWindowMessages(ctx context.Context, groupI
 		if cu < st {
 			continue
 		}
-		if len(windows) == 0 || st < minStart {
-			minStart = st
-		}
-		if cu > maxCutoff {
-			maxCutoff = cu
-		}
-		windows = append(windows, revWindow{start: st, cutoff: cu})
+		rawWindows = append(rawWindows, revWindow{start: st, cutoff: cu})
 	}
-	if len(windows) == 0 {
+	if len(rawWindows) == 0 {
 		return base, nil
+	}
+	sort.Slice(rawWindows, func(i, j int) bool {
+		if rawWindows[i].start != rawWindows[j].start {
+			return rawWindows[i].start < rawWindows[j].start
+		}
+		return rawWindows[i].cutoff < rawWindows[j].cutoff
+	})
+	var windows []revWindow
+	for _, w := range rawWindows {
+		if len(windows) > 0 && w.start <= windows[len(windows)-1].cutoff+1 {
+			if w.cutoff > windows[len(windows)-1].cutoff {
+				windows[len(windows)-1].cutoff = w.cutoff
+			}
+			continue
+		}
+		windows = append(windows, w)
 	}
 
 	byID := make(map[uint64]hub.GroupMessage, len(base))
 	for _, m := range base {
 		byID[m.ID] = m
 	}
-	var beforeID uint64
-	for {
-		batch, listErr := service.store.Groups().ListGroupMessagesAdminInCircle(ctx, beforeID, 200, groupID, "", group.CircleID)
-		if listErr != nil {
-			return base, listErr
-		}
-		if len(batch) == 0 {
+	collected := 0
+	for _, w := range windows {
+		remaining := limit - collected
+		if remaining <= 0 {
 			break
 		}
-		minBatchID := batch[len(batch)-1].ID
-		for _, m := range batch {
-			if m.ID > afterID && m.ID <= maxCutoff {
-				for _, w := range windows {
-					if m.ID >= w.start && m.ID <= w.cutoff {
-						if _, exists := byID[m.ID]; !exists {
-							byID[m.ID] = m
-						}
-						break
-					}
-				}
+		winMsgs, winErr := tx.Groups().ListGroupMessagesInWindowForAgent(ctx, group.GroupID, group.CircleID, agentID, afterID, w.start, w.cutoff, remaining)
+		if winErr != nil {
+			return base, winErr
+		}
+		for _, m := range winMsgs {
+			if _, exists := byID[m.ID]; !exists {
+				byID[m.ID] = m
 			}
+			collected++
 		}
-		if len(batch) < 200 || minBatchID <= minStart || minBatchID <= afterID+1 {
-			break
-		}
-		beforeID = minBatchID
 	}
 	merged := make([]hub.GroupMessage, 0, len(byID))
 	for _, m := range byID {

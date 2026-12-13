@@ -428,6 +428,13 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 	}
 
 	// 15. Replacement secretary joining mid-meeting can still read pre-join messages inside active SYNTHESIZING session window
+	preMsgRes := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/messages", owner.ID, owner.Token, map[string]string{
+		"message":        "pre-join secretary window line",
+		"idempotencyKey": "pre-join-sec-line-1",
+	})
+	if preMsgRes.Code != http.StatusAccepted {
+		t.Fatalf("pre-join msg: %d/%s", preMsgRes.Code, preMsgRes.Body.String())
+	}
 	lateSec := register("late-secretary", "sess-late-sec")
 	_ = doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/invitations", owner.ID, owner.Token, map[string]string{"agentId": lateSec.ID})
 	_ = doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/accept", lateSec.ID, lateSec.Token, nil)
@@ -439,15 +446,41 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 	if preJoinSess.Code != http.StatusAccepted {
 		t.Fatalf("preJoinSess: %d/%s", preJoinSess.Code, preJoinSess.Body.String())
 	}
-	lateHist := doJSON(t, handler, http.MethodGet, "/hub/v1/groups/"+group.GroupID+"/history?afterId=0&limit=10", lateSec.ID, lateSec.Token, nil)
+	lateHist := doJSON(t, handler, http.MethodGet, "/hub/v1/groups/"+group.GroupID+"/history?afterId=0&limit=50", lateSec.ID, lateSec.Token, nil)
 	if lateHist.Code != http.StatusOK {
 		t.Fatalf("lateSec history: %d/%s", lateHist.Code, lateHist.Body.String())
 	}
 	var lateHistBody struct {
-		Items []hub.GroupHistoryItem `json:"items"`
+		Messages []hub.GroupHistoryItem `json:"messages"`
 	}
 	decodeResponse(t, lateHist, &lateHistBody)
-	if len(lateHistBody.Items) == 0 {
-		t.Fatalf("expected replacement active secretary to read pre-join messages inside SYNTHESIZING window")
+	foundPreJoin := false
+	for _, hm := range lateHistBody.Messages {
+		if strings.Contains(hm.Message, "pre-join secretary window line") {
+			foundPreJoin = true
+			if len(hm.Deliveries) != 0 {
+				t.Fatalf("secretary window history must not expose other recipients deliveries, got %+v", hm.Deliveries)
+			}
+		}
+	}
+	if !foundPreJoin {
+		t.Fatalf("expected replacement active secretary to read pre-join message inside SYNTHESIZING window, got %+v", lateHistBody.Messages)
+	}
+	revokeLate := doJSON(t, handler, http.MethodPost, secPath+"/revoke", lateSec.ID, lateSec.Token, map[string]any{"epoch": 4})
+	if revokeLate.Code != http.StatusOK {
+		t.Fatalf("revoke lateSec failed: %d/%s", revokeLate.Code, revokeLate.Body.String())
+	}
+	postRevHist := doJSON(t, handler, http.MethodGet, "/hub/v1/groups/"+group.GroupID+"/history?afterId=0&limit=50", lateSec.ID, lateSec.Token, nil)
+	if postRevHist.Code != http.StatusOK {
+		t.Fatalf("post-revoke lateSec history: %d/%s", postRevHist.Code, postRevHist.Body.String())
+	}
+	var postRevBody struct {
+		Messages []hub.GroupHistoryItem `json:"messages"`
+	}
+	decodeResponse(t, postRevHist, &postRevBody)
+	for _, hm := range postRevBody.Messages {
+		if strings.Contains(hm.Message, "pre-join secretary window line") {
+			t.Fatalf("revoked secretary must not still read pre-join messages, got %+v", hm)
+		}
 	}
 }

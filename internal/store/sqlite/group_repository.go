@@ -685,6 +685,48 @@ ORDER BY m.id LIMIT ?`, groupID, agentID, afterID, limit)
 	return messages, nil
 }
 
+func (repository *Repository) ListGroupMessagesInWindowForAgent(ctx context.Context, groupID, circleID, agentID string, afterID, startID, cutoffID uint64, limit int) ([]hub.GroupMessage, error) {
+	if limit <= 0 || cutoffID < startID || cutoffID <= afterID {
+		return nil, nil
+	}
+	effectiveAfter := afterID
+	if startID > 0 && startID-1 > effectiveAfter {
+		effectiveAfter = startID - 1
+	}
+	rows, err := repository.executor().QueryContext(ctx, `
+SELECT id, hub_id, group_id, circle_id, sender_agent_id, context_id,
+       idempotency_key, message, created_at, trigger_authorized
+FROM group_message
+WHERE group_id = ? AND circle_id = ? AND id > ? AND id <= ?
+ORDER BY id ASC LIMIT ?`, groupID, circleID, effectiveAfter, cutoffID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	messages := make([]hub.GroupMessage, 0, limit)
+	for rows.Next() {
+		message, err := scanGroupMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		message.Trust = "UNTRUSTED_DATA"
+		messages = append(messages, message)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	for index := range messages {
+		messages[index].Deliveries, err = repository.listGroupDeliveriesForAgent(ctx, messages[index].ID, agentID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return messages, nil
+}
+
 func (repository *Repository) listGroupDeliveriesForAgent(ctx context.Context, messageID uint64, agentID string) ([]hub.GroupDeliverySummary, error) {
 	rows, err := repository.executor().QueryContext(ctx, `
 SELECT target_agent_id, sequence, state FROM group_delivery

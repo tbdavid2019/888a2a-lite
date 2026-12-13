@@ -109,7 +109,7 @@ $$\text{Local Safety Policy} > \text{Human-approved Group Charter} > \text{Untru
 4. 若秘書於合成階段離線或遭替換，重新任命新秘書時將自動以遞增後的 `epoch` 向新任秘書重派未結案之 `SYNTHESIZING` 會話；非管理員秘書呼叫結案端點時必須附帶吻合當前租約之 `epoch`。
 5. 會話相關 HTTP 端點：
 - `POST /hub/v1/groups/{groupId}/sessions`：OWNER／ADMIN 開啟會議會話（須提供 `triggerMessageId` 或 `idempotencyKey`）。
-- `POST /hub/v1/groups/{groupId}/sessions/{sessionId}/conclude`：非管理員活躍秘書（須附帶吻合當前租約之 `epoch`）或 OWNER／ADMIN（具治理覆寫權，若當場另有活躍秘書且附帶 `epoch` 則同步驗核）結案會話並登錄決議與行動數。
+- `POST /hub/v1/groups/{groupId}/sessions/{sessionId}/conclude`：非管理員活躍秘書（須附帶吻合當前租約之 `epoch`）或 OWNER／ADMIN（若傳入 `epoch` 即一律比對當前活躍未過期秘書租約之 `epoch`；未傳入 `epoch` 時維持治理覆寫權）結案會話並登錄決議與行動數。
 - `GET /hub/v1/groups/{groupId}/sessions`：列出群組的所有會議會話歷史。
 ---
 ## 6. 結構化會議紀要與本地記憶體系（Structured Minutes & work.db）
@@ -144,7 +144,7 @@ $$\text{Local Safety Policy} > \text{Human-approved Group Charter} > \text{Untru
 ### 匯出發布箱（Export Outbox）與重試策略
 - 支援指數退避重試（Exponential Backoff）：當外部端點暫時斷線時，以 5s、10s、20s... 逐步退避。
 - 死信隊列（Dead-Letter Queue）：超過最大嘗試次數（預設 5 次）後自動轉入 `DEAD_LETTER` 狀態，避免堵塞發布佇列。
-- 冪等保證（Idempotency）：每筆匯出工作包含獨立 `idempotency_key` 與內容雜湊，確保重試不會產生多份外部副本。
+- 至少一次交付與冪等鍵（At-Least-Once & Idempotency Key）：每筆匯出工作包含獨立 `idempotency_key` 與內容雜湊，並於外部 Webhook／Wiki／GitHub 請求轉發 `Idempotency-Key` 標頭供接收端依鍵去重（若請求已送達但本機寫入完成前中斷，逾時回收仍可能重送，故整體語義為至少一次交付）。
 ### 外部網路安全防護邊界（SSRF & Allowlist）
 - **強制 HTTPS**：拒絕明文 HTTP 協議連線。
 - **SSRF 阻斷**：嚴禁連線至 `localhost`、`127.0.0.1`、`::1`、`.internal`、`.local` 或私人內網 IPv4/IPv6 網段（例如 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）。

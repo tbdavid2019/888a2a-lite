@@ -130,6 +130,7 @@ type GroupStore interface {
 	ArchiveGroup(context.Context, string, time.Time) error
 	SendGroupMessage(context.Context, hub.GroupMessage, int) (hub.GroupMessage, bool, error)
 	ListGroupMessages(context.Context, string, string, uint64, int) ([]hub.GroupMessage, error)
+	ListGroupMessagesInWindowForAgent(context.Context, string, string, string, uint64, uint64, uint64, int) ([]hub.GroupMessage, error)
 	CancelPendingGroupDeliveries(context.Context, string, string, time.Time) error
 	ListGroupMessagesAdmin(context.Context, uint64, int, string, string) ([]hub.GroupMessage, error)
 	ListGroupMessagesAdminInCircle(context.Context, uint64, int, string, string, string) ([]hub.GroupMessage, error)

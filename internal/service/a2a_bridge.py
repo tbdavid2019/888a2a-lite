@@ -216,7 +216,7 @@ def systemd_unit_quote(value, exec_arg=True):
 # ---------------------------------------------------------------------------
 
 class HubClient:
-    def __init__(self, hub_url, agent_id=None, token=None, shared_key=None, circle_id=None, invite_token=None):
+    def __init__(self, hub_url, agent_id=None, token=None, shared_key=None, circle_id=None, invite_token=None, hub_id=None):
         self.hub_url = hub_url.rstrip("/")
         self.agent_id = agent_id
         self.token = token
@@ -226,6 +226,7 @@ class HubClient:
             self.invite_token = self.shared_key
             self.shared_key = None
         self.circle_id = circle_id
+        self.hub_id = (hub_id or "").strip() or None
 
     def _headers(self, auth=True):
         h = {"Content-Type": "application/json"}
@@ -260,7 +261,8 @@ class HubClient:
                 ident = data.get("identity", {})
                 self.agent_id = ident.get("agentId")
                 self.token = ident.get("agentToken")
-                self.circle_id = ident.get("circleId")
+                self.circle_id = ident.get("circleId") or self.circle_id
+                self.hub_id = ident.get("hubId") or data.get("hubId") or self.hub_id
                 self.invite_token = None
                 if not self.agent_id or not self.token:
                     raise RuntimeError(
@@ -276,7 +278,26 @@ class HubClient:
         url = f"{self.hub_url}/hub/v1/agents/me"
         req = urllib.request.Request(url, headers=self._headers())
         with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict):
+                if isinstance(data.get("hubId"), str) and data["hubId"].strip():
+                    self.hub_id = data["hubId"].strip()
+                if isinstance(data.get("circleId"), str) and data["circleId"].strip():
+                    self.circle_id = data["circleId"].strip()
+            return data
+
+    def resolve_scope(self):
+        if isinstance(self.hub_id, str) and self.hub_id.strip() and isinstance(self.circle_id, str) and self.circle_id.strip():
+            return self.hub_id.strip(), self.circle_id.strip()
+        if self.agent_id and self.token:
+            try:
+                self.get_me()
+            except Exception:
+                pass
+        return (
+            self.hub_id.strip() if isinstance(self.hub_id, str) and self.hub_id.strip() else None,
+            self.circle_id.strip() if isinstance(self.circle_id, str) and self.circle_id.strip() else None,
+        )
 
     def create_circle_invite(self, label="", ttl_seconds=900):
         url = f"{self.hub_url}/hub/v1/circle/invites"
@@ -1229,7 +1250,10 @@ class SecretaryWorkStore:
             """, (hub_id, circle_id, group_id, session_id, job_id)).fetchone()
             return dict(row)
 
-    def process_export_outbox(self, export_handler=None, max_jobs=10, hub_id=None, circle_id=None, enabled_providers=None):
+    def process_export_outbox(self, export_handler=None, max_jobs=10, hub_id=None, circle_id=None, enabled_providers=None, require_scope=False):
+        if require_scope:
+            if not isinstance(hub_id, str) or not hub_id.strip() or not isinstance(circle_id, str) or not circle_id.strip() or enabled_providers is None:
+                return []
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat(timespec="microseconds")
         stale_in_progress = (now_dt - timedelta(seconds=300)).isoformat(timespec="microseconds")
@@ -1383,6 +1407,20 @@ def redact_secrets(text):
     return redacted
 
 
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _is_forbidden_ip_obj(ip):
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
 def validate_outbound_url(url, host_allowlist=None, allow_insecure_for_test=False):
     """Enforce HTTPS, block private IP/SSRF, and verify against host allowlist."""
     if not isinstance(url, str) or not url.strip():
@@ -1405,8 +1443,24 @@ def validate_outbound_url(url, host_allowlist=None, allow_insecure_for_test=Fals
         except ValueError:
             pass
 
-        if is_ip and (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved):
+        if is_ip and _is_forbidden_ip_obj(ip):
             raise ValueError(f"SSRF protection: IP destination '{hostname}' is private/forbidden")
+        if not is_ip:
+            import socket as _socket
+            try:
+                addr_infos = _socket.getaddrinfo(hostname, None, type=_socket.SOCK_STREAM)
+            except OSError:
+                addr_infos = []
+            for _fam, _stype, _proto, _canon, sockaddr in addr_infos:
+                raw_addr = sockaddr[0].split("%")[0] if sockaddr else ""
+                if not raw_addr:
+                    continue
+                try:
+                    resolved_ip = ipaddress.ip_address(raw_addr)
+                except ValueError:
+                    continue
+                if _is_forbidden_ip_obj(resolved_ip):
+                    raise ValueError(f"SSRF protection: resolved IP '{raw_addr}' for '{hostname}' is private/forbidden")
 
     allowlist_env = os.getenv("A2A_EXPORT_ALLOWLIST", "").strip()
     effective_allowlist = set()
@@ -1419,6 +1473,19 @@ def validate_outbound_url(url, host_allowlist=None, allow_insecure_for_test=Fals
         raise ValueError(f"Host '{hostname}' is not permitted by export allowlist")
 
     return True
+
+
+def _safe_outbound_urlopen(req, host_allowlist=None, allow_insecure=False, timeout=10):
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req_inner, fp, code, msg, headers, newurl):
+            validate_outbound_url(newurl, host_allowlist=host_allowlist, allow_insecure_for_test=allow_insecure)
+            return super().redirect_request(req_inner, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    return opener.open(req, timeout=timeout)
 
 
 def export_minutes_markdown(hub_id, circle_id, group_id, session_id, rendered_markdown, base_dir=None):
@@ -1486,7 +1553,7 @@ def export_to_webhook(url, payload_dict, secret=None, host_allowlist=None, allow
         headers["X-Hub-Signature-256"] = f"sha256={sig}"
 
     req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with _safe_outbound_urlopen(req, host_allowlist=host_allowlist, allow_insecure=allow_insecure, timeout=10) as resp:
         resp_data = resp.read(65536)
         return {"status": resp.status, "response": resp_data.decode("utf-8", errors="replace")}
 
@@ -1509,7 +1576,7 @@ def export_to_wiki(api_url, title, content_md, token=None, host_allowlist=None, 
         headers["Authorization"] = f"Bearer {token}"
 
     req = urllib.request.Request(api_url, data=body_bytes, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with _safe_outbound_urlopen(req, host_allowlist=host_allowlist, allow_insecure=allow_insecure, timeout=10) as resp:
         resp_data = resp.read(65536)
         return {"status": resp.status, "response": resp_data.decode("utf-8", errors="replace")}
 
@@ -1533,7 +1600,7 @@ def export_to_github(api_url, title, body_md, token=None, host_allowlist=None, a
         headers["Authorization"] = f"Bearer {token}"
 
     req = urllib.request.Request(api_url, data=body_bytes, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with _safe_outbound_urlopen(req, host_allowlist=host_allowlist, allow_insecure=allow_insecure, timeout=10) as resp:
         resp_data = resp.read(65536)
         return {"status": resp.status, "response": resp_data.decode("utf-8", errors="replace")}
 
@@ -1823,10 +1890,10 @@ def _session_won_by_self(sess_dict, hub_client, expected_epoch):
     if not isinstance(sess_dict, dict) or sess_dict.get("state") != "CONCLUDED":
         return False
     self_agent = getattr(hub_client, "agent_id", None)
-    live_by = sess_dict.get("concludedByAgentId")
-    if not isinstance(live_by, str) or not live_by.strip():
+    if not isinstance(self_agent, str) or not self_agent.strip():
         return False
-    if self_agent and live_by != self_agent:
+    live_by = sess_dict.get("concludedByAgentId")
+    if not isinstance(live_by, str) or live_by.strip() != self_agent.strip():
         return False
     live_ep = sess_dict.get("concludedEpoch")
     if expected_epoch is not None:
@@ -1840,24 +1907,32 @@ def _session_won_by_self(sess_dict, hub_client, expected_epoch):
     return True
 
 
-def _reconcile_hub_session_state(hub_client, group_id, session_id, expected_epoch):
-    """Returns ('SELF_CONCLUDED' | 'OTHER_CONCLUDED' | 'UNCONCLUDED' | 'INDETERMINATE')."""
+def _fetch_hub_session_state(hub_client, group_id, session_id):
+    """Returns ('CONCLUDED' | 'UNCONCLUDED' | 'INDETERMINATE', live_sess_or_none)."""
     getter = getattr(hub_client, "get_meeting_session", None)
     if not callable(getter):
-        return "UNCONCLUDED"
+        return "UNCONCLUDED", None
     try:
         live_sess = getter(group_id, session_id)
     except urllib.error.HTTPError as ghe:
         if ghe.code == 403:
-            return "INDETERMINATE"
+            return "INDETERMINATE", None
         if ghe.code in (404, 409, 410):
-            return "UNCONCLUDED"
+            return "UNCONCLUDED", None
         raise SecretaryDeliveryRetryError(f"Transient HTTP {ghe.code} reconciling session '{session_id}': {ghe}") from ghe
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as gexc:
         raise SecretaryDeliveryRetryError(f"Transient error reconciling session '{session_id}': {gexc}") from gexc
     if isinstance(live_sess, dict) and live_sess.get("state") == "CONCLUDED":
+        return "CONCLUDED", live_sess
+    return "UNCONCLUDED", live_sess if isinstance(live_sess, dict) else None
+
+
+def _reconcile_hub_session_state(hub_client, group_id, session_id, expected_epoch):
+    """Returns ('SELF_CONCLUDED' | 'OTHER_CONCLUDED' | 'UNCONCLUDED' | 'INDETERMINATE')."""
+    status_tag, live_sess = _fetch_hub_session_state(hub_client, group_id, session_id)
+    if status_tag == "CONCLUDED":
         return "SELF_CONCLUDED" if _session_won_by_self(live_sess, hub_client, expected_epoch) else "OTHER_CONCLUDED"
-    return "UNCONCLUDED"
+    return status_tag
 
 
 def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req, charter_cache=None, work_store=None):
@@ -1867,13 +1942,24 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
     cutoff_rev = synth_req.get("cutoffRevision", 0)
     charter_version = synth_req.get("charterVersion", 0)
     raw_hub_id = synth_req.get("hubId")
+    raw_circle_id = synth_req.get("circleId")
+    if (not isinstance(raw_hub_id, str) or not raw_hub_id.strip() or not isinstance(raw_circle_id, str) or not raw_circle_id.strip()):
+        resolver = getattr(hub_client, "resolve_scope", None)
+        if callable(resolver):
+            try:
+                resolver()
+            except Exception:
+                pass
     if isinstance(raw_hub_id, str) and raw_hub_id.strip():
         hub_id = raw_hub_id.strip()
     else:
         client_hub_id = getattr(hub_client, "hub_id", None)
         hub_id = client_hub_id.strip() if isinstance(client_hub_id, str) and client_hub_id.strip() else "public"
-    raw_circle_id = synth_req.get("circleId")
-    circle_id = raw_circle_id.strip() if isinstance(raw_circle_id, str) and raw_circle_id.strip() else "public"
+    if isinstance(raw_circle_id, str) and raw_circle_id.strip():
+        circle_id = raw_circle_id.strip()
+    else:
+        client_circle_id = getattr(hub_client, "circle_id", None)
+        circle_id = client_circle_id.strip() if isinstance(client_circle_id, str) and client_circle_id.strip() else "public"
     expected_epoch = synth_req.get("epoch")
 
     if work_store is None:
@@ -1887,17 +1973,25 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
         and expected_epoch is not None
         and int(existing_minutes.get("epoch") or 0) != int(expected_epoch)
     ):
-        rec_mismatch = _reconcile_hub_session_state(hub_client, group_id, session_id, expected_epoch)
-        if rec_mismatch == "SELF_CONCLUDED":
-            existing_minutes["hub_concluded"] = 1
-        elif rec_mismatch in ("OTHER_CONCLUDED", "INDETERMINATE"):
+        old_epoch = int(existing_minutes.get("epoch") or 0)
+        st_tag, live_sess = _fetch_hub_session_state(hub_client, group_id, session_id)
+        if st_tag == "INDETERMINATE":
             queue.finish(seq)
             return
+        if st_tag == "CONCLUDED":
+            if old_epoch > 0 and _session_won_by_self(live_sess, hub_client, old_epoch):
+                existing_minutes["hub_concluded"] = 1
+            else:
+                work_store.delete_minutes(hub_id, circle_id, group_id, session_id, expected_epoch=existing_minutes.get("epoch"))
+                queue.finish(seq)
+                return
         elif not _verify_active_secretary_lease(hub_client, group_id, expected_epoch):
             queue.finish(seq)
             return
         else:
-            work_store.delete_minutes(hub_id, circle_id, group_id, session_id, expected_epoch=existing_minutes.get("epoch"))
+            deleted = work_store.delete_minutes(hub_id, circle_id, group_id, session_id, expected_epoch=existing_minutes.get("epoch"))
+            if not deleted:
+                raise SecretaryDeliveryRetryError(f"Concurrent draft update for session '{session_id}' during epoch transition; retrying")
             existing_minutes = None
 
     if existing_minutes and existing_minutes.get("synth_locked"):
@@ -1912,6 +2006,7 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
             queue.finish(seq)
             return
 
+    draft_epoch = synth_state.get("epoch") if synth_state.get("epoch") is not None else expected_epoch
     summary_text = synth_state["summary"]
     rendered_md = synth_state["rendered_markdown"]
     decisions_cnt = int(synth_state.get("decisions_count", 0))
@@ -1922,19 +2017,19 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
         concluded_on_hub = False
         reconcile_indeterminate = False
         if existing_minutes and existing_minutes.get("synth_locked"):
-            rec = _reconcile_hub_session_state(hub_client, group_id, session_id, expected_epoch)
+            rec = _reconcile_hub_session_state(hub_client, group_id, session_id, draft_epoch)
             if rec == "SELF_CONCLUDED":
                 concluded_on_hub = True
                 print(f"[*] [Secretary] Crash-recovery reconciled session '{session_id}' as concluded by self on Hub; preserving minutes.")
             elif rec == "OTHER_CONCLUDED":
-                work_store.delete_minutes(hub_id, circle_id, group_id, session_id)
+                work_store.delete_minutes(hub_id, circle_id, group_id, session_id, expected_epoch=draft_epoch)
                 queue.finish(seq)
                 return
             elif rec == "INDETERMINATE":
                 queue.finish(seq)
                 return
-            elif not _verify_active_secretary_lease(hub_client, group_id, expected_epoch):
-                work_store.delete_minutes(hub_id, circle_id, group_id, session_id)
+            elif not _verify_active_secretary_lease(hub_client, group_id, draft_epoch):
+                work_store.delete_minutes(hub_id, circle_id, group_id, session_id, expected_epoch=draft_epoch)
                 queue.finish(seq)
                 return
 
@@ -1944,15 +2039,29 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
                 conclude_kwargs["epoch"] = int(expected_epoch)
             try:
                 conclude_res = hub_client.conclude_meeting_session(group_id, session_id, **conclude_kwargs)
-                if isinstance(conclude_res, dict) and conclude_res.get("state") == "CONCLUDED" and not _session_won_by_self(conclude_res, hub_client, expected_epoch):
+                if isinstance(conclude_res, dict) and _session_won_by_self(conclude_res, hub_client, expected_epoch):
+                    concluded_on_hub = True
+                elif isinstance(conclude_res, dict) and conclude_res.get("state") == "CONCLUDED":
                     print(f"[!] [Secretary] Session '{session_id}' already concluded by another actor/epoch on Hub ({conclude_res}); discarding non-winning draft.")
-                    work_store.delete_minutes(hub_id, circle_id, group_id, session_id)
+                    work_store.delete_minutes(hub_id, circle_id, group_id, session_id, expected_epoch=draft_epoch)
                     queue.finish(seq)
                     return
-                concluded_on_hub = True
+                else:
+                    rec_post = _reconcile_hub_session_state(hub_client, group_id, session_id, expected_epoch)
+                    if rec_post == "SELF_CONCLUDED":
+                        concluded_on_hub = True
+                    elif rec_post == "OTHER_CONCLUDED":
+                        work_store.delete_minutes(hub_id, circle_id, group_id, session_id, expected_epoch=draft_epoch)
+                        queue.finish(seq)
+                        return
+                    elif rec_post == "INDETERMINATE":
+                        queue.finish(seq)
+                        return
+                    else:
+                        raise SecretaryDeliveryRetryError(f"Unconfirmed conclude response for '{session_id}': {conclude_res}")
             except urllib.error.HTTPError as he:
                 if he.code in (403, 409):
-                    rec = _reconcile_hub_session_state(hub_client, group_id, session_id, expected_epoch)
+                    rec = _reconcile_hub_session_state(hub_client, group_id, session_id, draft_epoch)
                     if rec == "SELF_CONCLUDED":
                         concluded_on_hub = True
                         print(f"[*] [Secretary] Reconciled own session '{session_id}' conclusion on Hub after HTTP {he.code}; preserving local minutes.")
@@ -1964,7 +2073,7 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
                 if not concluded_on_hub:
                     if not reconcile_indeterminate:
                         print(f"[!] [Secretary] Hub rejected session conclude for '{session_id}' (HTTP {he.code}); rolling back local draft minutes cleanly.")
-                        work_store.delete_minutes(hub_id, circle_id, group_id, session_id)
+                        work_store.delete_minutes(hub_id, circle_id, group_id, session_id, expected_epoch=draft_epoch)
                     queue.finish(seq)
                     return
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -1975,7 +2084,12 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
         print(f"[✓] [Secretary] Concluded meeting session '{session_id}' on Hub and committed export outbox.")
 
     try:
-        export_results = work_store.process_export_outbox()
+        export_results = work_store.process_export_outbox(
+            hub_id=hub_id,
+            circle_id=circle_id,
+            enabled_providers=_secretary_enabled_providers(),
+            require_scope=True,
+        )
         if export_results:
             print(f"[✓] [Secretary] Processed {len(export_results)} export outbox jobs: {export_results}")
     except Exception as e:
@@ -4209,11 +4323,19 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
                             export_work_store = SecretaryWorkStore(db_path=resolved_work_db)
                         client_hub = getattr(hub_client, "hub_id", None)
                         client_circle = getattr(hub_client, "circle_id", None)
-                        export_work_store.process_export_outbox(
-                            hub_id=client_hub if isinstance(client_hub, str) and client_hub.strip() else None,
-                            circle_id=client_circle if isinstance(client_circle, str) and client_circle.strip() else None,
-                            enabled_providers=_secretary_enabled_providers(),
-                        )
+                        if (not isinstance(client_hub, str) or not client_hub.strip() or not isinstance(client_circle, str) or not client_circle.strip()):
+                            resolver = getattr(hub_client, "resolve_scope", None)
+                            if callable(resolver):
+                                resolver()
+                                client_hub = getattr(hub_client, "hub_id", None)
+                                client_circle = getattr(hub_client, "circle_id", None)
+                        if isinstance(client_hub, str) and client_hub.strip() and isinstance(client_circle, str) and client_circle.strip():
+                            export_work_store.process_export_outbox(
+                                hub_id=client_hub.strip(),
+                                circle_id=client_circle.strip(),
+                                enabled_providers=_secretary_enabled_providers(),
+                                require_scope=True,
+                            )
                     except Exception as exp_exc:
                         print(f"[!] [WorkWorker] Background export_outbox sweep failed: {exp_exc}", file=sys.stderr)
             time.sleep(0.25)
@@ -8284,6 +8406,7 @@ def main():
             parser.error("secretary appointment could not be verified")
         if not valid_secretary_lease(appointment, hub_client.agent_id):
             parser.error("secretary appointment is inactive, expired, or belongs to another Agent")
+        hub_client.resolve_scope()
 
     # If MCP mode requested, run the MCP stdio server and exit
     if args.mcp:

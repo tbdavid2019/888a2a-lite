@@ -158,7 +158,7 @@ Before exporting, content is processed by `redact_secrets` regex filters:
 ### Export Outbox & Retry Engine
 - **Exponential Backoff**: Transient network failures trigger retries backed off at 5s, 10s, 20s...
 - **Dead-Letter Queue**: Jobs exceeding maximum retry attempts (default: 5) transition to `DEAD_LETTER`.
-- **Idempotency**: Each job retains a unique `idempotency_key` and content hash (`Idempotency-Key` HTTP header forwarded to Webhook/Wiki/GitHub receivers, plus 300s stale `IN_PROGRESS` claim reclamation).
+- **At-least-once delivery & Idempotency Key**: Each job retains a unique `idempotency_key` and content hash (`Idempotency-Key` HTTP header forwarded to Webhook/Wiki/GitHub receivers, plus 300s stale `IN_PROGRESS` claim reclamation so remote targets without header deduplication see at-least-once delivery on mid-request crashes).
 
 ### Outbound Network Security & SSRF Protection
 - **Enforce HTTPS**: Plaintext HTTP requests are rejected.
