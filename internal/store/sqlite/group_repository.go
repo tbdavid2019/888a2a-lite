@@ -379,7 +379,13 @@ func (repository *Repository) AcceptInvitation(ctx context.Context, id uint64, a
 		}
 		if invitation.State == hub.InvitationAccepted {
 			member, err = tx.FindMember(ctx, invitation.GroupID, agentID)
-			return err
+			if err != nil {
+				return err
+			}
+			if !member.IsActive() {
+				return store.ErrInvalidState
+			}
+			return nil
 		}
 		if invitation.State != hub.InvitationPending || !invitation.ExpiresAt.After(acceptedAt) {
 			return store.ErrInvalidState
@@ -440,7 +446,8 @@ INSERT INTO group_member (hub_id, group_id, agent_id, circle_id, role, state, jo
 VALUES (?, ?, ?, ?, 'MEMBER', 'ACTIVE', ?, NULL, NULL)
 ON CONFLICT (hub_id, group_id, agent_id) DO UPDATE SET
     role = CASE WHEN group_member.state = 'ACTIVE' THEN group_member.role ELSE 'MEMBER' END,
-    state = 'ACTIVE', joined_at = excluded.joined_at,
+    joined_at = CASE WHEN group_member.state = 'ACTIVE' THEN group_member.joined_at ELSE excluded.joined_at END,
+    state = 'ACTIVE',
     left_at = NULL, removed_at = NULL`, invitation.HubID, invitation.GroupID, agentID, invitation.CircleID, formatTime(acceptedAt))
 		if err != nil {
 			return err

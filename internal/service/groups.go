@@ -307,13 +307,15 @@ func (service *Service) AcceptInvitation(ctx context.Context, agentID, token str
 		return hub.GroupMember{}, err
 	}
 	var (
-		member hub.GroupMember
-		now    time.Time
+		member     hub.GroupMember
+		now        time.Time
+		wasPending bool
 	)
 	err := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
 		now = service.now().UTC()
 		inv, invFindErr := tx.Groups().FindInvitation(ctx, invitationID)
 		if invFindErr == nil && inv.InviteeAgentID == agentID && inv.State == hub.InvitationPending {
+			wasPending = true
 			if pol, polErr := tx.Policy().GetPolicy(ctx); errors.Is(polErr, store.ErrNotFound) {
 				if saveErr := tx.Policy().SavePolicy(ctx, service.policyFromConfig()); saveErr != nil {
 					return saveErr
@@ -355,7 +357,7 @@ func (service *Service) AcceptInvitation(ctx context.Context, agentID, token str
 		}
 		return acceptErr
 	})
-	if err == nil {
+	if err == nil && wasPending {
 		service.audit(ctx, hub.Event{Type: hub.EventGroupInvitationAccepted, ActorAgentID: agentID, Details: map[string]any{"groupId": member.GroupID, "invitationId": invitationID}})
 
 		now := service.now().UTC()
@@ -546,16 +548,27 @@ func (service *Service) SendGroupMessage(ctx context.Context, agentID, token, gr
 				})
 			}
 		}
-		if !duplicate {
-			text := strings.TrimSpace(input.Message)
-			cmd := strings.ToLower(text)
-			if cmd == "/minutes" || cmd == "/wrapup" || cmd == "/summary" || strings.HasPrefix(cmd, "/minutes ") || strings.HasPrefix(cmd, "/wrapup ") || strings.HasPrefix(cmd, "/summary ") {
-				agent, agentErr := service.store.Agents().FindAgent(ctx, agentID)
-				if agentErr == nil && isAuthorizedMeetingTrigger(member, agent) {
-					_, _ = service.TriggerMeetingSession(ctx, agentID, token, groupID, hub.TriggerMeetingSessionInput{
-						GroupID:          groupID,
-						Command:          text,
-						TriggerMessageID: fmt.Sprintf("%d", message.ID),
+		text := strings.TrimSpace(input.Message)
+		cmd := strings.ToLower(text)
+		if cmd == "/minutes" || cmd == "/wrapup" || cmd == "/summary" || strings.HasPrefix(cmd, "/minutes ") || strings.HasPrefix(cmd, "/wrapup ") || strings.HasPrefix(cmd, "/summary ") {
+			agent, agentErr := service.store.Agents().FindAgent(ctx, agentID)
+			if agentErr == nil && isAuthorizedMeetingTrigger(member, agent) {
+				if _, trigErr := service.TriggerMeetingSession(ctx, agentID, token, groupID, hub.TriggerMeetingSessionInput{
+					GroupID:          groupID,
+					Command:          text,
+					TriggerMessageID: fmt.Sprintf("%d", message.ID),
+				}); trigErr != nil {
+					service.audit(ctx, hub.Event{
+						Type:          hub.EventMeetingSessionTriggerFailed,
+						CircleID:      message.CircleID,
+						ActorAgentID:  agentID,
+						TargetAgentID: groupID,
+						Details: map[string]any{
+							"groupId":   groupID,
+							"messageId": message.ID,
+							"command":   cmd,
+							"error":     trigErr.Error(),
+						},
 					})
 				}
 			}
@@ -719,15 +732,33 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 		}
 
 		sec, err := tx.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, actor.CircleID, groupID)
-		if err != nil || sec.State != hub.SecretaryActive || !sec.LeaseExpiresAt.After(now) {
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return fmt.Errorf("%w: group has no active secretary with valid lease", ErrValidation)
+			}
+			return err
+		}
+		if sec.State != hub.SecretaryActive || !sec.LeaseExpiresAt.After(now) {
 			return fmt.Errorf("%w: group has no active secretary with valid lease", ErrValidation)
 		}
 		secMember, secMemberErr := tx.Groups().FindMember(ctx, groupID, sec.AgentID)
-		if secMemberErr != nil || !secMember.IsActive() {
+		if secMemberErr != nil {
+			if errors.Is(secMemberErr, store.ErrNotFound) {
+				return fmt.Errorf("%w: group secretary is no longer an active group member", ErrValidation)
+			}
+			return secMemberErr
+		}
+		if !secMember.IsActive() {
 			return fmt.Errorf("%w: group secretary is no longer an active group member", ErrValidation)
 		}
 		secAgent, secAgentErr := tx.Agents().FindAgent(ctx, sec.AgentID)
-		if secAgentErr != nil || secAgent.RevokedAt != nil || !secAgent.ExpiresAt.After(now) {
+		if secAgentErr != nil {
+			if errors.Is(secAgentErr, store.ErrNotFound) {
+				return fmt.Errorf("%w: group secretary agent is unavailable or revoked", ErrValidation)
+			}
+			return secAgentErr
+		}
+		if secAgent.RevokedAt != nil || !secAgent.ExpiresAt.After(now) {
 			return fmt.Errorf("%w: group secretary agent is unavailable or revoked", ErrValidation)
 		}
 		secAgentID = sec.AgentID
@@ -862,6 +893,13 @@ func (service *Service) ConcludeMeetingSession(ctx context.Context, agentID, tok
 			return ErrForbidden
 		}
 		member = curMember
+		grp, grpErr := tx.Groups().FindGroup(ctx, groupID)
+		if grpErr != nil {
+			return grpErr
+		}
+		if !grp.IsActive() {
+			return ErrGroupArchived
+		}
 		var getErr error
 		session, getErr = tx.MeetingSessions().GetMeetingSession(ctx, service.config.HubID, member.CircleID, sessionID)
 		if getErr != nil {
@@ -872,7 +910,13 @@ func (service *Service) ConcludeMeetingSession(ctx context.Context, agentID, tok
 		}
 		if !member.CanManageMembers() {
 			sec, secErr := tx.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, member.CircleID, groupID)
-			if secErr != nil || sec.State != hub.SecretaryActive || !sec.LeaseExpiresAt.After(now) || agentID != sec.AgentID {
+			if secErr != nil {
+				if errors.Is(secErr, store.ErrNotFound) {
+					return ErrForbidden
+				}
+				return secErr
+			}
+			if sec.State != hub.SecretaryActive || !sec.LeaseExpiresAt.After(now) || agentID != sec.AgentID {
 				return ErrForbidden
 			}
 		}

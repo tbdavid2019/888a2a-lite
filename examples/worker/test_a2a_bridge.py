@@ -2740,6 +2740,8 @@ class CircleSharedSkillsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             mock_hub = mock.Mock()
+            mock_hub.agent_id = "agent-sec"
+            mock_hub.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
             mock_hub.list_group_messages.side_effect = RuntimeError("transient network error")
             mock_charter = mock.Mock()
             mock_charter.refresh.return_value = {"content": "# Rules"}
@@ -2776,6 +2778,8 @@ class CircleSharedSkillsTests(unittest.TestCase):
 
             mock_hub = mock.Mock()
             mock_hub.hub_id = "hub-1"
+            mock_hub.agent_id = "agent-sec"
+            mock_hub.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
             mock_hub.list_group_messages.side_effect = [
                 [{"groupMessageId": 1, "senderAgentId": "a", "message": "hello"}, {"groupMessageId": 2, "senderAgentId": "b", "message": "world"}],
                 [],
@@ -2851,10 +2855,10 @@ class CircleSharedSkillsTests(unittest.TestCase):
             # Epoch verification fails closed on transient errors and aborts post-LLM if revoked mid-synthesis.
             hub_epoch_err = mock.Mock()
             hub_epoch_err.agent_id = "agent-sec"
-            hub_epoch_err.get_group_secretary.side_effect = RuntimeError("network blip")
+            hub_epoch_err.get_group_secretary.side_effect = bridge.urllib.error.URLError("network blip")
             q_err = _Q()
             backend_never = mock.Mock()
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(bridge.SecretaryDeliveryRetryError):
                 bridge.process_secretary_synthesis_task(
                     hub_epoch_err, backend_never, q_err, 405,
                     {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-err", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
@@ -2862,6 +2866,43 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 )
             backend_never.execute.assert_not_called()
             self.assertEqual(q_err.finished, [])
+
+            # Omitting epoch STILL verifies active secretary lease on Hub (does not bypass).
+            hub_no_epoch = mock.Mock()
+            hub_no_epoch.agent_id = "agent-sec"
+            hub_no_epoch.get_group_secretary.return_value = {"state": "REVOKED", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            q_no_ep = _Q()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_no_epoch, backend_never, q_no_ep, 4051,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-no-ep", "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            backend_never.execute.assert_not_called()
+            self.assertEqual(q_no_ep.finished, [4051])
+
+            # Revoked at conclude_meeting_session (HTTP 409) aborts BEFORE save_minutes or exports.
+            hub_conclude_409 = mock.Mock()
+            hub_conclude_409.hub_id = "hub-1"
+            hub_conclude_409.agent_id = "agent-sec"
+            hub_conclude_409.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_conclude_409.conclude_meeting_session.side_effect = bridge.urllib.error.HTTPError(
+                "https://hub.example/conclude", 409, "Conflict", {}, io.BytesIO(b'{"error":"archived"}')
+            )
+            backend_409 = mock.Mock()
+            backend_409.execute.return_value = json.dumps({"summary": "Should not persist", "decisions": [], "actionItems": []})
+            q_409 = _Q()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_conclude_409, backend_409, q_409, 4052,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-409", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(q_409.finished, [4052])
+            hub_conclude_409.send_group_message.assert_not_called()
+            with wstore._get_conn() as conn:
+                row_409 = conn.execute("SELECT 1 FROM group_minutes WHERE session_id='s-409'").fetchone()
+            self.assertIsNone(row_409)
 
             # Revoked between pre-LLM check and post-LLM commit -> drops task cleanly without saving minutes or concluding.
             hub_revoked_mid = mock.Mock()
@@ -2886,7 +2927,8 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 mid_row = conn.execute("SELECT 1 FROM group_minutes WHERE session_id='s-mid'").fetchone()
             self.assertIsNone(mid_row)
 
-            # Stale dispatch claim (claim_expires_at in the past) can be recovered, while fresh claim rejects concurrent dispatch.
+            # Stale dispatch claim (claim_expires_at in the past) can be recovered, while fresh claim rejects concurrent dispatch,
+            # and external CANCELED during send_task fails loudly instead of returning success.
             wstore.save_minutes(
                 "hub-1", "pub", "grp-1", "s-claim", 1, 1, 1, "Summary", "# MD", "mock",
                 [], [{"id": "act-stale", "title": "Recoverable task", "assignee": "agent-worker", "deadline": "2026-12-20", "sourceMessageIds": [1], "revisionRange": [1, 1]}],
@@ -2901,6 +2943,20 @@ class CircleSharedSkillsTests(unittest.TestCase):
             mock_hub.send_task.return_value = {"taskId": "task-recovered"}
             drec = wstore.dispatch_action_item("hub-1", "pub", "grp-1", "s-claim", "act-stale", mock_hub)
             self.assertEqual(drec["taskId"], "task-recovered")
+
+            wstore.save_minutes(
+                "hub-1", "pub", "grp-1", "s-cancel-race", 1, 1, 1, "Summary", "# MD", "mock",
+                [], [{"id": "act-race", "title": "Canceled mid-send", "assignee": "agent-worker", "deadline": "2026-12-20", "sourceMessageIds": [1], "revisionRange": [1, 1]}],
+            )
+            self.assertTrue(wstore.approve_action_item("hub-1", "pub", "grp-1", "s-cancel-race", "act-race", "owner", approve=True))
+            def cancel_during_send(*args, **kwargs):
+                with wstore._get_conn() as conn:
+                    conn.execute("UPDATE group_action_items SET status='CANCELED', needs_review=0, claim_expires_at=NULL WHERE session_id='s-cancel-race' AND action_id='act-race'")
+                return {"taskId": "task-raced"}
+            hub_race = mock.Mock()
+            hub_race.send_task.side_effect = cancel_during_send
+            with self.assertRaises(RuntimeError):
+                wstore.dispatch_action_item("hub-1", "pub", "grp-1", "s-cancel-race", "act-race", hub_race)
 
 
 def json_item(row):

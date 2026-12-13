@@ -50,6 +50,7 @@ const (
 	EventGroupSecretaryRenewed       = "group.secretary_renewed"
 	EventGroupSecretaryRevoked       = "group.secretary_revoked"
 	EventMeetingSessionTriggered     = "meeting.session_triggered"
+	EventMeetingSessionTriggerFailed = "meeting.session_trigger_failed"
 	EventMeetingSessionConcluded     = "meeting.session_concluded"
 	EventAgentDeleted                = "agent.deleted"
 	EventAgentsPruned                = "agents.pruned"

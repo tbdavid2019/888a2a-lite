@@ -278,7 +278,7 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 	// 12. Concluding a CANCELLED session is rejected with 409 Conflict
 	_, isNewCancelled, err := repo.CreateMeetingSession(ctx, hub.MeetingSession{
 		HubID:          cfg.HubID,
-		CircleID:       owner.CircleID,
+		CircleID:       group.CircleID,
 		GroupID:        group.GroupID,
 		SessionID:      "sess-cancelled-1",
 		StartRevision:  1,

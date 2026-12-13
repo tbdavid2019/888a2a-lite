@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-14
+
+### Fixed
+
+- 依據 **第 31–32 輪三方審查（OpenCode CLI + Codex CLI + OMP CLI）** 修正併發競態、Fail-Closed 租約與測試回歸：
+  - **Go 後端與 SQLite (`groups.go`、`group_repository.go`、`event.go`、`meeting_session_test.go`)**：`TriggerMeetingSession` 與 `ConcludeMeetingSession` 於 `WithTransaction` 交易內重驗最新成員資格、群組啟用狀態、角色／撤銷／租約與 `store.ErrNotFound` 區分；`ConcludeMeetingSession` 對已 `CONCLUDED` 採冪等返回並拒絕 `CANCELLED` 非法轉換；`AcceptInvitation` 保留政策缺失時 32 人預設上限、移除對較高 `hub_policy.max_group_members` 的硬性截斷、傳播查詢錯誤、為已入群活躍成員跳過上限拒收並保留原始 `joined_at`、`ACCEPTED` 重試要求成員仍屬活躍且僅於 `PENDING` 初次加入時稽核與通知隊長；`SendGroupMessage` 即使遇冪等重試亦補救並稽核議事指令觸發失敗。
+  - **Bridge (`a2a_bridge.py`、`test_a2a_bridge.py`)**：`_verify_active_secretary_lease` 無論任務是否攜帶 `epoch` 一律向 Hub 核對活躍且未逾期租約（僅明確 `403/404/410` 丟棄過期任務，暫時性 `401`/網路/`5xx`/格式異常改拋出 `SecretaryDeliveryRetryError` 並套用 `MAX_DELIVERY_ATTEMPTS = 50` 避免誤進死信）；`process_secretary_synthesis_task` 改為先呼叫具交易保護之 `conclude_meeting_session` 確認未遭撤銷或封存後才寫入本機 `work.db`、執行外部匯出與發送草稿廣播；`group_action_items` 新增 `claim_expires_at` 租約欄位並於完成派送時檢查受影響列數；`chat.html` 于 `prof._keptNewer` 正確設定 `_persisted: false` 與 `_durablyShared: false` 且修正 `appendLocalMessage` `gm:` 雙向夾擠計算。
+
 ## 2026-12-13
 
 ### Added
@@ -37,10 +45,6 @@
     - **SQLite 與會議生命週期 (`group_repository.go`、`meeting_session_repository.go`、`groups.go`、`store.go`)**：`AcceptInvitation` 於讀取成員數前先透過 `UPDATE group_invitation` 升級取得 SQLite 寫鎖，杜絕 `DEFERRED` 交易併發超收並同步強制 `ErrForbidden` 先於上限錯誤且不忽略查詢錯誤；匯出 `FindMeetingSessionByJob` 使 `TriggerMeetingSession` 於驗證秘書租約前先完成 `idempotencyKey` 與 `triggerMessageId` 去重、並將 `now` 移入 `WithTransaction` 確保時序一致與嚴格 `.After(now)` 期限比對；`ConcludeMeetingSession` 改為單一交易內原子檢驗秘書狀態／有效租約並更新結案狀態，消除 `TOCTOU` 撤銷競態。
     - **Bridge 動作項目認領與紀元防線 (`a2a_bridge.py`)**：`approve_action_item` 僅允許調整 `DRAFT`／`APPROVED` 且未認領狀態（保護 `COMPLETED`／`CANCELED`）；`dispatch_action_item` 先於 SQLite 原子認領 `needs_review=2` 後始派送並於失敗時回滾；`process_secretary_synthesis_task` 依 payload `epoch` 比對線上租約避免過期秘書繼續執行合成。
     - **網頁控制台與文件 (`chat.html`、`llms.txt`、`docs/`)**：透過鎖保護 `allocatePasskeyAttemptTs()` 於點擊當下配置跨分頁單調不平手之 `_passkeyStartedAt` 並在 `_keptNewer` 時仍以本分頁新憑證連線不致卡死；`appendLocalMessage` 雙向夾擠亂序 `gm:` 訊息 `_sortTs` 確保 `gm:1 < gm:2`；`skillSnap` 納入 `skillEditorMode` 且僅於 slug 未變更時鎖定版號與唯讀；全面補齊 `llms.txt` 與中英文 `docs/` 對群組 `ADMIN` 與議事權限之說明。
-  - **依據第 31 輪三方審查（OpenCode CLI + Codex CLI + OMP CLI）收斂最後 P1／P2 併發與狀態機細節**：
-    - **Go 後端與 SQLite (`groups.go`、`group_repository.go`、`meeting_session_test.go`)**：`TriggerMeetingSession` 與 `ConcludeMeetingSession` 於 `WithTransaction` 交易內重驗最新成員資格與角色／撤銷／租約狀態徹底封堵降級與移除 `TOCTOU`、`ConcludeMeetingSession` 對已 `CONCLUDED` 採冪等返回並拒絕 `CANCELLED` 非法轉換；`AcceptInvitation` 移除 32 人寫死上限、傳播 `hub_policy` 查詢錯誤、跳過已入群成員誤拒、並將 `now` 與非限額狀態判定準確鎖入交易內。
-    - **Bridge (`a2a_bridge.py`、`test_a2a_bridge.py`)**：`process_secretary_synthesis_task` 於推論前與落盤結案前均嚴格失敗關閉（Fail-Closed）核對線上 `epoch`／租約（僅於明確 401/403/404/410 或租約不符時丟棄過期任務，暫時性網路／5xx 錯誤則保留佇列重試）；`group_action_items` 新增 `claim_expires_at` 租約欄位修復當機後認領卡死。
-    - **控制台與文件 (`chat.html`、`llms.txt`、`docs/group-governance*.md`)**：修正 `appendLocalMessage` `gm:` 夾擠區間（將 `maxLowerGmTs` 初值設為 `0` 而非 `ownTs`）、於 `prof._keptNewer` 正確標記 `_durablyShared: false`，並精確對齊 `OWNER / ADMIN` 與秘書權限文件及補充 Go／Python 單元測試。
 
 ### Changed
 

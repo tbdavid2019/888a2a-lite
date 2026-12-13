@@ -5901,7 +5901,7 @@
           canInvite: Boolean(data.canInvite || ident.canInvite),
           profileId: prof.profileId,
           note: ident.circleId && ident.circleId !== "public" ? "Passkey 私密圈" : "Passkey",
-          _persisted: prof._persisted,
+          _persisted: false,
           _durablyShared: false,
           _allowLS: false,
         }

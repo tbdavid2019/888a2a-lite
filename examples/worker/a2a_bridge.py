@@ -1045,12 +1045,14 @@ class SecretaryWorkStore:
             raise
 
         with self._get_conn() as conn:
-            conn.execute("""
+            upd = conn.execute("""
                 UPDATE group_action_items
                 SET status = 'DISPATCHED', needs_review = 0, claim_expires_at = NULL
                 WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND action_id = ?
-                  AND needs_review = 2 AND claim_expires_at = ?
+                  AND status = 'APPROVED' AND needs_review = 2 AND claim_expires_at = ?
             """, (hub_id, circle_id, group_id, session_id, action_id, claim_expires_iso))
+            if upd.rowcount != 1:
+                raise RuntimeError("Action item dispatch claim was preempted or canceled before completion")
         return res
 
     def propose_charter_amendment(self, hub_id, circle_id, group_id, amendment_id, base_version, proposed_content, diff, proposer):
@@ -1485,31 +1487,29 @@ def render_minutes_markdown(session_id, charter_version, start_rev, cutoff_rev, 
     return "\n".join(lines)
 
 
+class SecretaryDeliveryRetryError(RuntimeError):
+    """Transient secretary Hub/lease error that retries under delivery attempt limits."""
+
+
 def _verify_active_secretary_lease(hub_client, group_id, expected_epoch):
-    if expected_epoch is None:
-        return True
     getter = getattr(hub_client, "get_group_secretary", None)
     if not callable(getter):
-        raise RuntimeError(f"HubClient cannot verify secretary epoch for group '{group_id}'")
+        raise SecretaryDeliveryRetryError(f"HubClient cannot verify secretary lease for group '{group_id}'")
     try:
         appt = getter(group_id)
     except urllib.error.HTTPError as he:
-        if he.code in (401, 403, 404, 410):
+        if he.code in (403, 404, 410):
             print(f"[!] [Secretary] Lease check rejected by Hub (HTTP {he.code}) for group '{group_id}'; ignoring stale synthesis.")
             return False
-        raise
-    if not isinstance(appt, dict) or appt.get("epoch") is None:
-        print(f"[!] [Secretary] Invalid secretary lease payload for group '{group_id}' (hub={appt}); ignoring stale synthesis.")
-        return False
-    try:
-        live_epoch = int(appt["epoch"])
-        target_epoch = int(expected_epoch)
-    except (TypeError, ValueError):
-        return False
+        raise SecretaryDeliveryRetryError(f"Transient HTTP {he.code} verifying secretary lease for group '{group_id}': {he}") from he
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+        raise SecretaryDeliveryRetryError(f"Transient error verifying secretary lease for group '{group_id}': {exc}") from exc
+    if not isinstance(appt, dict):
+        raise SecretaryDeliveryRetryError(f"Unexpected secretary lease payload for group '{group_id}': {appt}")
     agent_id = getattr(hub_client, "agent_id", None)
     if agent_id:
         if not valid_secretary_lease(appt, agent_id):
-            print(f"[!] [Secretary] Stale/inactive secretary lease for group '{group_id}' (expected epoch={target_epoch}, hub={appt}); ignoring synthesis.")
+            print(f"[!] [Secretary] Stale/inactive secretary lease for group '{group_id}' (expected epoch={expected_epoch}, hub={appt}); ignoring synthesis.")
             return False
     elif appt.get("state") != "ACTIVE":
         return False
@@ -1524,9 +1524,18 @@ def _verify_active_secretary_lease(hub_client, group_id, expected_epoch):
                     return False
             except (TypeError, ValueError, OverflowError):
                 return False
-    if live_epoch != target_epoch:
-        print(f"[!] [Secretary] Stale epoch for group '{group_id}' (expected epoch={target_epoch}, hub={live_epoch}); ignoring synthesis.")
-        return False
+    if expected_epoch is not None:
+        if appt.get("epoch") is None:
+            print(f"[!] [Secretary] Missing epoch in Hub lease response for group '{group_id}' (expected epoch={expected_epoch}); ignoring stale synthesis.")
+            return False
+        try:
+            live_epoch = int(appt["epoch"])
+            target_epoch = int(expected_epoch)
+        except (TypeError, ValueError):
+            return False
+        if live_epoch != target_epoch:
+            print(f"[!] [Secretary] Stale epoch for group '{group_id}' (expected epoch={target_epoch}, hub={live_epoch}); ignoring synthesis.")
+            return False
     return True
 
 
@@ -1625,35 +1634,61 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
     parsed = parse_synthesis_result(raw_output)
     rendered_md = render_minutes_markdown(session_id, charter_version, start_rev, cutoff_rev, parsed["summary"], parsed["decisions"], parsed["actionItems"])
 
+    # Fence side effects with the Hub's transactional ConcludeMeetingSession first:
+    # Hub rejects revoked/expired secretaries (403) and cancelled/archived groups (409) atomically,
+    # while CONCLUDED retries remain idempotent (200 OK).
+    try:
+        hub_client.conclude_meeting_session(group_id, session_id, summary=parsed["summary"], decisions=len(parsed["decisions"]), actions=len(parsed["actionItems"]))
+    except urllib.error.HTTPError as he:
+        if he.code in (403, 404, 409, 410):
+            print(f"[!] [Secretary] Hub rejected session conclude for '{session_id}' (HTTP {he.code}); aborting local minutes/exports cleanly.")
+            queue.finish(seq)
+            return
+        raise SecretaryDeliveryRetryError(f"Transient HTTP {he.code} concluding session '{session_id}': {he}") from he
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise SecretaryDeliveryRetryError(f"Transient error concluding session '{session_id}': {exc}") from exc
+    print(f"[✓] [Secretary] Concluded meeting session '{session_id}' on Hub.")
+
+    if not _verify_active_secretary_lease(hub_client, group_id, expected_epoch):
+        queue.finish(seq)
+        return
+
     if work_store is None:
         work_store = SecretaryWorkStore()
     model_version = getattr(backend, "agent_name", backend.__class__.__name__)
     work_store.save_minutes(hub_id, circle_id, group_id, session_id, charter_version, start_rev, cutoff_rev, parsed["summary"], rendered_md, model_version, parsed["decisions"], parsed["actionItems"])
     print(f"[✓] [Secretary] Saved minutes to work.db (Decisions: {len(parsed['decisions'])}, Actions: {len(parsed['actionItems'])}).")
 
-    try:
-        work_store.enqueue_export(hub_id, circle_id, group_id, session_id, "MARKDOWN", rendered_md)
-        webhook_url = os.getenv("A2A_EXPORT_WEBHOOK_URL", "").strip()
-        if webhook_url:
-            work_store.enqueue_export(hub_id, circle_id, group_id, session_id, "WEBHOOK", json.dumps({"sessionId": session_id, "summary": parsed["summary"], "markdown": rendered_md}))
-        wiki_url = os.getenv("A2A_EXPORT_WIKI_URL", "").strip()
-        if wiki_url:
-            work_store.enqueue_export(hub_id, circle_id, group_id, session_id, "WIKI", rendered_md)
-        github_url = os.getenv("A2A_EXPORT_GITHUB_URL", "").strip()
-        if github_url:
-            work_store.enqueue_export(hub_id, circle_id, group_id, session_id, "GITHUB", rendered_md)
+    if _verify_active_secretary_lease(hub_client, group_id, expected_epoch):
+        try:
+            work_store.enqueue_export(hub_id, circle_id, group_id, session_id, "MARKDOWN", rendered_md)
+            webhook_url = os.getenv("A2A_EXPORT_WEBHOOK_URL", "").strip()
+            if webhook_url:
+                work_store.enqueue_export(hub_id, circle_id, group_id, session_id, "WEBHOOK", json.dumps({"sessionId": session_id, "summary": parsed["summary"], "markdown": rendered_md}))
+            wiki_url = os.getenv("A2A_EXPORT_WIKI_URL", "").strip()
+            if wiki_url:
+                work_store.enqueue_export(hub_id, circle_id, group_id, session_id, "WIKI", rendered_md)
+            github_url = os.getenv("A2A_EXPORT_GITHUB_URL", "").strip()
+            if github_url:
+                work_store.enqueue_export(hub_id, circle_id, group_id, session_id, "GITHUB", rendered_md)
 
-        export_results = work_store.process_export_outbox()
-        if export_results:
-            print(f"[✓] [Secretary] Processed {len(export_results)} export outbox jobs: {export_results}")
-    except Exception as e:
-        print(f"[!] Warning: failed to process export outbox: {e}", file=sys.stderr)
+            export_results = work_store.process_export_outbox()
+            if export_results:
+                print(f"[✓] [Secretary] Processed {len(export_results)} export outbox jobs: {export_results}")
+        except Exception as e:
+            print(f"[!] Warning: failed to process export outbox: {e}", file=sys.stderr)
 
-    hub_client.conclude_meeting_session(group_id, session_id, summary=parsed["summary"], decisions=len(parsed["decisions"]), actions=len(parsed["actionItems"]))
-    print(f"[✓] [Secretary] Concluded meeting session '{session_id}' on Hub.")
-
-    hub_client.send_group_message(group_id, rendered_md, idempotency_key=f"minutes-{group_id}-{session_id}")
-    print(f"[✓] [Secretary] Dispatched draft minutes to group '{group_id}'.")
+        try:
+            hub_client.send_group_message(group_id, rendered_md, idempotency_key=f"minutes-{group_id}-{session_id}")
+            print(f"[✓] [Secretary] Dispatched draft minutes to group '{group_id}'.")
+        except urllib.error.HTTPError as he:
+            if he.code in (403, 404, 409, 410):
+                print(f"[!] [Secretary] Hub rejected draft minutes broadcast for '{group_id}' (HTTP {he.code}); finishing task.")
+                queue.finish(seq)
+                return
+            raise SecretaryDeliveryRetryError(f"Transient HTTP {he.code} sending draft minutes to '{group_id}': {he}") from he
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise SecretaryDeliveryRetryError(f"Transient error sending draft minutes to '{group_id}': {exc}") from exc
 
     queue.finish(seq)
 
@@ -3859,7 +3894,7 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
             print(f"[!] Work seq {row['sequence']} failed; retrying: {exc}", file=sys.stderr)
             backoff_n = 1
             try:
-                if queue.has_reply(row["sequence"]):
+                if queue.has_reply(row["sequence"]) or isinstance(exc, SecretaryDeliveryRetryError):
                     d_attempt = queue.increment_delivery_attempt(row["sequence"])
                     _retry_or_dead_letter(queue, row["sequence"], d_attempt, f"delivery exception: {exc}", max_attempts=MAX_DELIVERY_ATTEMPTS)
                     backoff_n = d_attempt
