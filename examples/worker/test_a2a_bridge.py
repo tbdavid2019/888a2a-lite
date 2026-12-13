@@ -2734,7 +2734,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
         }
         with mock.patch.object(bridge, "process_secretary_synthesis_task") as mock_synth, \
              mock.patch("sys.stdout", io.StringIO()):
-            bridge.process_incoming_task(client, mock.Mock(), q, untrusted_row, "SecBot")
+            bridge.process_queued_task(client, mock.Mock(), q, untrusted_row, "SecBot")
             mock_synth.assert_not_called()
             self.assertEqual(q.finished, [401])
 
