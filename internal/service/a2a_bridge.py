@@ -280,20 +280,24 @@ class HubClient:
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             if isinstance(data, dict):
-                if isinstance(data.get("hubId"), str) and data["hubId"].strip():
-                    self.hub_id = data["hubId"].strip()
-                if isinstance(data.get("circleId"), str) and data["circleId"].strip():
-                    self.circle_id = data["circleId"].strip()
+                raw_hub = data.get("hubId")
+                raw_circ = data.get("circleId")
+                if isinstance(raw_hub, str) and raw_hub.strip() and isinstance(raw_circ, str) and raw_circ.strip():
+                    self.hub_id = raw_hub.strip()
+                    self.circle_id = raw_circ.strip()
             return data
 
-    def resolve_scope(self):
-        if isinstance(self.hub_id, str) and self.hub_id.strip() and isinstance(self.circle_id, str) and self.circle_id.strip():
+    def resolve_scope(self, force=False):
+        if not force and isinstance(self.hub_id, str) and self.hub_id.strip() and isinstance(self.circle_id, str) and self.circle_id.strip():
             return self.hub_id.strip(), self.circle_id.strip()
         if self.agent_id and self.token:
-            try:
+            if force:
                 self.get_me()
-            except Exception:
-                pass
+            else:
+                try:
+                    self.get_me()
+                except Exception:
+                    pass
         return (
             self.hub_id.strip() if isinstance(self.hub_id, str) and self.hub_id.strip() else None,
             self.circle_id.strip() if isinstance(self.circle_id, str) and self.circle_id.strip() else None,
@@ -1588,15 +1592,30 @@ def _safe_outbound_urlopen(req, host_allowlist=None, allow_insecure=False, timeo
 
 def _safe_fs_component(raw_value, fallback):
     val = str(raw_value or "")
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_\-]*", val):
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_\-]*", val) and not re.search(r"__h_[0-9a-f]{16}$", val):
         return val
     prefix = re.sub(r"[^A-Za-z0-9_\-]", "_", val).strip("._-") or fallback
-    digest = hashlib.sha256(val.encode("utf-8")).hexdigest()[:12]
-    return f"{prefix}_{digest}"
+    digest = hashlib.sha256(val.encode("utf-8")).hexdigest()[:16]
+    return f"{prefix}__h_{digest}"
+
+
+def _open_no_follow_dir(name, parent_fd=None, create=False):
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if create:
+        try:
+            if parent_fd is None:
+                os.mkdir(name, 0o700)
+            else:
+                os.mkdir(name, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+    if parent_fd is None:
+        return os.open(name, flags)
+    return os.open(name, flags, dir_fd=parent_fd)
 
 
 def export_minutes_markdown(hub_id, circle_id, group_id, session_id, rendered_markdown, base_dir=None):
-    """Write redacted markdown minutes to scoped filesystem path with atomic replacement and 0600."""
+    """Write redacted markdown minutes to scoped filesystem path with atomic dir_fd/O_NOFOLLOW replacement and 0600."""
     if base_dir is None:
         base_dir = os.path.expanduser("~/.a2a/exports")
     safe_hub = _safe_fs_component(hub_id, "default")
@@ -1604,48 +1623,52 @@ def export_minutes_markdown(hub_id, circle_id, group_id, session_id, rendered_ma
     safe_group = _safe_fs_component(group_id, "group")
     safe_session = _safe_fs_component(session_id, "session")
 
-    os.makedirs(base_dir, mode=0o700, exist_ok=True)
-    base_real = os.path.realpath(base_dir)
+    if os.path.lexists(base_dir) and os.path.islink(base_dir):
+        raise ValueError(f"Unsafe symlink markdown export base directory: {base_dir}")
+    if not os.path.lexists(base_dir):
+        os.makedirs(base_dir, mode=0o700, exist_ok=True)
     if os.path.islink(base_dir):
         raise ValueError(f"Unsafe symlink markdown export base directory: {base_dir}")
-    curr = base_dir
-    for seg in (safe_hub, safe_circle, safe_group):
-        curr = os.path.join(curr, seg)
-        if os.path.lexists(curr):
-            if os.path.islink(curr) or not os.path.isdir(curr):
-                raise ValueError(f"Unsafe export path segment: {curr}")
-            if not os.path.realpath(curr).startswith(base_real + os.sep):
-                raise ValueError(f"Unsafe markdown export destination outside base directory: {curr}")
-            os.chmod(curr, 0o700)
-        else:
-            os.mkdir(curr, 0o700)
-            if not os.path.realpath(curr).startswith(base_real + os.sep):
-                raise ValueError(f"Unsafe markdown export destination outside base directory: {curr}")
-    target_dir = curr
-
-    target_file = os.path.join(target_dir, f"{safe_session}.md")
-    if os.path.lexists(target_file) and os.path.islink(target_file):
-        raise ValueError(f"Unsafe symlink export file target: {target_file}")
-    target_real = os.path.realpath(target_file)
-    if not target_real.startswith(base_real + os.sep):
-        raise ValueError(f"Unsafe markdown export destination outside base directory: {target_file}")
-    tmp_file = os.path.join(target_dir, f".{safe_session}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
 
     redacted_content = redact_secrets(rendered_markdown)
+    target_filename = f"{safe_session}.md"
+    target_path = os.path.join(base_dir, safe_hub, safe_circle, safe_group, target_filename)
+    tmp_name = f".{safe_session}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+
+    curr_fd = _open_no_follow_dir(base_dir, create=False)
     try:
-        fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(redacted_content)
-        os.chmod(tmp_file, 0o600)
-        os.replace(tmp_file, target_file)
-    except Exception:
+        for seg in (safe_hub, safe_circle, safe_group):
+            try:
+                next_fd = _open_no_follow_dir(seg, parent_fd=curr_fd, create=True)
+            except OSError as exc:
+                raise ValueError(f"Unsafe markdown export directory segment '{seg}': {exc}") from exc
+            os.close(curr_fd)
+            curr_fd = next_fd
+            if hasattr(os, "fchmod"):
+                os.fchmod(curr_fd, 0o700)
+
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        file_fd = os.open(tmp_name, open_flags, 0o600, dir_fd=curr_fd)
+        tmp_created = True
         try:
-            if os.path.exists(tmp_file):
-                os.unlink(tmp_file)
+            if hasattr(os, "fchmod"):
+                os.fchmod(file_fd, 0o600)
+            with os.fdopen(file_fd, "w", encoding="utf-8") as f:
+                f.write(redacted_content)
+            os.replace(tmp_name, target_filename, src_dir_fd=curr_fd, dst_dir_fd=curr_fd)
+            tmp_created = False
+        finally:
+            if tmp_created:
+                try:
+                    os.unlink(tmp_name, dir_fd=curr_fd)
+                except OSError:
+                    pass
+    finally:
+        try:
+            os.close(curr_fd)
         except OSError:
             pass
-        raise
-    return target_file
+    return target_path
 
 
 _WEBHOOK_SENSITIVE_KEY_RE = re.compile(
@@ -2090,7 +2113,7 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
     client_circle = client_circle.strip() if isinstance(client_circle, str) and client_circle.strip() else None
     if isinstance(hub_client, HubClient):
         try:
-            hub_client.resolve_scope()
+            hub_client.resolve_scope(force=True)
         except Exception as exc:
             raise SecretaryDeliveryRetryError(f"Failed verifying HubClient scope for synthesis task '{session_id}': {exc}") from exc
         c_hub2 = getattr(hub_client, "hub_id", None)
@@ -4493,7 +4516,11 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
                             export_work_store = SecretaryWorkStore(db_path=resolved_work_db)
                         client_hub = getattr(hub_client, "hub_id", None)
                         client_circle = getattr(hub_client, "circle_id", None)
-                        if (not isinstance(client_hub, str) or not client_hub.strip() or not isinstance(client_circle, str) or not client_circle.strip()):
+                        if isinstance(hub_client, HubClient):
+                            hub_client.resolve_scope(force=True)
+                            client_hub = getattr(hub_client, "hub_id", None)
+                            client_circle = getattr(hub_client, "circle_id", None)
+                        elif (not isinstance(client_hub, str) or not client_hub.strip() or not isinstance(client_circle, str) or not client_circle.strip()):
                             resolver = getattr(hub_client, "resolve_scope", None)
                             if callable(resolver):
                                 resolver()

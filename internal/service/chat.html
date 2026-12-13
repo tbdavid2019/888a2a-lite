@@ -4894,18 +4894,24 @@
             let ttlStr = "";
             if (full.expiresAt) {
               const expMs = Date.parse(full.expiresAt);
-              if (!Number.isNaN(expMs) && expMs > Date.now()) {
-                ttlStr = String(Math.min(31536000, Math.max(60, Math.round((expMs - Date.now()) / 1000))));
-              }
-            } else if (full.ttlSeconds) {
-              ttlStr = String(full.ttlSeconds);
-            }
-            if (ttlStr && (full.expiresAt || !Array.from(ttlSel.options).some(opt => opt.value === ttlStr))) {
+              const remSec = Number.isNaN(expMs) ? 0 : Math.floor((expMs - Date.now()) / 1000);
+              ttlSel.dataset.loadedExpiresAt = String(full.expiresAt);
+              ttlStr = `__KEEP_EXPIRY__`;
               const customOpt = document.createElement("option");
               customOpt.value = ttlStr;
-              customOpt.textContent = `${ttlStr}s${full.expiresAt ? " (原到期時間)" : ""}`;
+              customOpt.textContent = remSec > 0 ? `${remSec}s (維持原到期)` : `已到期/無效 (${full.expiresAt})`;
               customOpt.dataset.customTtl = "1";
               ttlSel.appendChild(customOpt);
+            } else {
+              delete ttlSel.dataset.loadedExpiresAt;
+              ttlStr = full.ttlSeconds ? String(full.ttlSeconds) : "";
+              if (ttlStr && !Array.from(ttlSel.options).some(opt => opt.value === ttlStr)) {
+                const customOpt = document.createElement("option");
+                customOpt.value = ttlStr;
+                customOpt.textContent = `${ttlStr}s`;
+                customOpt.dataset.customTtl = "1";
+                ttlSel.appendChild(customOpt);
+              }
             }
             ttlSel.value = ttlStr;
             $("chat-skill-content").value = full.content || "";
@@ -5117,6 +5123,7 @@
     $("chat-skill-slug").readOnly = false;
     const ttlSel = $("chat-skill-ttl");
     Array.from(ttlSel.querySelectorAll('option[data-custom-ttl="1"]')).forEach(opt => opt.remove());
+    delete ttlSel.dataset.loadedExpiresAt;
     ttlSel.value = "";
     $("chat-skill-content").value = "";
     $("chat-skill-status").textContent = "";
@@ -5149,9 +5156,21 @@
       slug = deriveSkillSlug(content, autoNpx);
       $("chat-skill-slug").value = slug;
     }
-    const ttlRaw = $("chat-skill-ttl").value;
+    const ttlEl = $("chat-skill-ttl");
+    const ttlRaw = ttlEl.value;
     const body = { content, expectedVersion: circleSkillExpectedVer, idempotencyKey: skillIdemKey("ui-put") };
-    if (ttlRaw !== "") body.ttlSeconds = Number(ttlRaw);
+    if (ttlRaw === "__KEEP_EXPIRY__") {
+      const expRaw = ttlEl.dataset.loadedExpiresAt || "";
+      const expMs = Date.parse(expRaw);
+      const remSec = Number.isNaN(expMs) ? -1 : Math.floor((expMs - Date.now()) / 1000);
+      if (remSec < 60) {
+        $("chat-skill-status").textContent = "原到期時間已過期、無效或剩餘不足 60 秒，請改選有效期限後再儲存。";
+        return;
+      }
+      body.ttlSeconds = Math.min(31536000, remSec);
+    } else if (ttlRaw !== "") {
+      body.ttlSeconds = Number(ttlRaw);
+    }
     const skillSnap = () => `${skillEditorMode}\0${$("chat-skill-slug")?.value || ""}\0${$("chat-skill-ttl")?.value || ""}\0${$("chat-skill-content")?.value || ""}`;
     const preSubmitSkillSnap = skillSnap();
     if (submitBtn) submitBtn.disabled = true;

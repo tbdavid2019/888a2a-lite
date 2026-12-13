@@ -526,6 +526,9 @@ func (service *Service) AcceptInvitation(ctx context.Context, agentID, token str
 	)
 	err := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
 		now = service.now().UTC()
+		if aErr := service.verifyTxActiveAgent(ctx, tx, agentID); aErr != nil {
+			return aErr
+		}
 		inv, invFindErr := tx.Groups().FindInvitation(ctx, invitationID)
 		if invFindErr == nil && inv.InviteeAgentID == agentID && inv.State == hub.InvitationPending {
 			wasPending = true

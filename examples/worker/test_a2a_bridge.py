@@ -3528,15 +3528,16 @@ class CircleSharedSkillsTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         bridge.export_minutes_markdown("symhub", "pub", "grp-1", "s1", "hello", base_dir=md_tmp)
 
-            # Real HubClient with unresolved get_me fails closed even when task supplies hubId/circleId.
-            real_unres = bridge.HubClient("https://hub.example", "agent-sec", "tok-sec")
-            with mock.patch.object(real_unres, "get_me", side_effect=bridge.urllib.error.URLError("down")):
+            # Real HubClient with stale pre-cached scope MUST refresh live from get_me and fails closed on get_me error.
+            real_cached = bridge.HubClient("https://hub.example", "agent-sec", "tok-sec", hub_id="stale-hub", circle_id="stale-circ")
+            with mock.patch.object(real_cached, "get_me", side_effect=bridge.urllib.error.URLError("down")):
                 with self.assertRaises(bridge.SecretaryDeliveryRetryError):
                     bridge.process_secretary_synthesis_task(
-                        real_unres, backend_never, _Q(), 417,
-                        {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-unres", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                        real_cached, backend_never, _Q(), 417,
+                        {"hubId": "stale-hub", "circleId": "stale-circ", "groupId": "grp-1", "sessionId": "s-cached-fail", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
                         charter_cache=None, work_store=wstore,
                     )
+            self.assertNotEqual(bridge._safe_fs_component("a.b", "d"), bridge._safe_fs_component(bridge._safe_fs_component("a.b", "d"), "d"))
 
             # HTTP 404/410 on session lookup during reconciliation returns INDETERMINATE and retains draft for retry.
             hub_get_404 = mock.Mock()
