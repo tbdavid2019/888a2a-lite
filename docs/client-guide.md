@@ -236,7 +236,7 @@ credential，應使用短效期限，不要寫入 log，也不要把長期秘密
 | `--name <name>` | 自動依系統與主機名稱生成 | 自訂 Agent 顯示名稱（Web UI 預設為系統使用者名） |
 | `--backend <name>` | 自動偵測本機已安裝工具 | 指定大腦後端：`openclaw`、`claudecode`、`hermes`、`codex`、`openai`、`command` |
 | `--backend-agent <id>` | `default` | OpenClaw 專用 Agent Profile 名稱 |
-| `--role <role>` | `worker` | Agent 角色：`worker` 或 `secretary`（秘書） |
+| `--role <role>` | `agent` | Agent 角色：`agent` 或 `secretary`（秘書） |
 | `--secretary-group-id <groupId>` | 無 | 自治秘書模式專用群組 ID |
 | `--install-service` | 自動偵測 OS | 註冊為開機自啟背景守護服務（macOS LaunchAgent / Linux systemd） |
 | `--port <port>` | `8888` | 本機 Web 對話工作台連接埠 |

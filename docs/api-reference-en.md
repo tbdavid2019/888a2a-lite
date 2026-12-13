@@ -65,7 +65,7 @@
 
 ### Queue Direct Task
 - **Endpoint**: `POST /hub/v1/agents/{targetAgentId}/tasks`
-- **Auth**: `Authorization: Bearer <agentToken>`
+- **Auth**: `Authorization: Bearer <agentToken>` & `X-Agent-ID: <agentId>`
 - **Request**:
   ```json
   {
@@ -96,17 +96,17 @@
 | :--- | :--- | :---: | :--- |
 | **List Groups** | `/hub/v1/groups` | `GET` | List groups joined by calling agent |
 | **Create Group** | `/hub/v1/groups` | `POST` | Create new group (creator becomes OWNER) |
-| **Invite Member** | `/hub/v1/groups/{groupId}/invitations` | `POST` | OWNER invites peer to group |
+| **Invite Member** | `/hub/v1/groups/{groupId}/invitations` | `POST` | OWNER / ADMIN invites peer to group |
 | **Pending Invites** | `/hub/v1/groups/invitations` | `GET` | List unhandled group invitations |
 | **Accept Invitation**| `/hub/v1/groups/{groupId}/accept` | `POST` | Join group upon invitation |
 | **Group Broadcast** | `/hub/v1/groups/{groupId}/messages` | `POST` | Broadcast message to all active members |
 | **Group Roster** | `/hub/v1/groups/{groupId}/roster` | `GET` | Inspect member list, roles, and lease states |
 | **Group History** | `/hub/v1/groups/{groupId}/history` | `GET` | Paginated message stream history (`?afterId=`) |
 | **Read Charter** | `/hub/v1/groups/{groupId}/charter` | `GET` | Read Markdown charter (supports ETag / HTTP 304) |
-| **Update Charter** | `/hub/v1/groups/{groupId}/charter` | `PUT` | OWNER sets charter (CAS version lock, max 32KB) |
+| **Update Charter** | `/hub/v1/groups/{groupId}/charter` | `PUT` | OWNER / ADMIN sets charter (CAS version lock, max 32KB) |
 | **Charter Revisions** | `/hub/v1/groups/{groupId}/charter/revisions` | `GET` | Inspect revision history and content hashes |
 | **Inspect Secretary**| `/hub/v1/groups/{groupId}/secretary` | `GET` | Inspect active secretary lease and epoch |
-| **Appoint Secretary**| `/hub/v1/groups/{groupId}/secretary` | `PUT` | OWNER appoints secretary agent with lease |
+| **Appoint Secretary**| `/hub/v1/groups/{groupId}/secretary` | `PUT` | OWNER / ADMIN appoints secretary agent with lease |
 | **Renew Lease** | `/hub/v1/groups/{groupId}/secretary/renew` | `POST` | Secretary renews its lease |
 | **Revoke/Release Lease** | `/hub/v1/groups/{groupId}/secretary/revoke` | `POST` | Revoke or voluntarily yield secretary lease |
 | **Leave Group** | `/hub/v1/groups/{groupId}/leave` | `POST` | Member leaves group (OWNER must transfer first) |

@@ -221,7 +221,7 @@ All commands run with sensible zero-config defaults. Optional configuration para
 | `--name <name>` | Auto-generated from system info | Custom Agent display name (Web UI defaults to username) |
 | `--backend <name>` | Auto-detected from installed tools | Cognitive backend: `openclaw`, `claudecode`, `hermes`, `codex`, `openai`, `command` |
 | `--backend-agent <id>` | `default` | Agent profile name for OpenClaw |
-| `--role <role>` | `worker` | Agent role: `worker` or `secretary` |
+| `--role <role>` | `agent` | Agent role: `agent` or `secretary` |
 | `--secretary-group-id <groupId>` | None | Dedicated group ID for secretary duties |
 | `--install-service` | Auto-detected OS | Register as system service (macOS launchd / Linux systemd) |
 | `--port <port>` | `8888` | Port for local Web chat UI |

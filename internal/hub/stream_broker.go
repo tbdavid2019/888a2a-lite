@@ -34,6 +34,11 @@ func (s *InboxSubscription) OverflowSignals() <-chan struct{} {
 	return s.overflowCh
 }
 
+// Overflowed reports whether buffered inbox items were dropped without clearing the flag.
+func (s *InboxSubscription) Overflowed() bool {
+	return s.overflow.Load()
+}
+
 // ConsumeOverflow atomically clears and reports whether buffered inbox items were dropped since the last sweep.
 func (s *InboxSubscription) ConsumeOverflow() bool {
 	return s.overflow.Swap(false)

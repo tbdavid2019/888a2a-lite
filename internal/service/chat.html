@@ -2072,8 +2072,7 @@
   let activeAuthAbort = null;
   let passkeyExplicitInFlight = false;
   let passkeyExplicitSeq = 0;
-  let passkeyVerifySeq = 0;
-  const tabVerifySeqByPid = new Map();
+  let lastPasskeyAttemptStartMs = 0;
   let pendingSendsByThread = new Map(); // threadKey -> { threadKey, text, idempotencyKey, taskId }
   let draftsByThread = new Map(); // threadKey -> draft text
   let threadStatusByThread = new Map(); // threadKey -> { text, kind }
@@ -2273,7 +2272,7 @@
     const cleanAll = {};
     Object.entries(all || {}).forEach(([k, v]) => {
       if (v && typeof v === "object") {
-        const { _persisted, _durablyShared, _allowLS, _keptNewer, _tabAttemptSeq, ...rest } = v;
+        const { _persisted, _durablyShared, _allowLS, _keptNewer, ...rest } = v;
         cleanAll[k] = rest;
       }
     });
@@ -2350,14 +2349,15 @@
       const pid = profileIdFor(prof.circleId, prof.agentId);
       const { _persisted, _durablyShared, _allowLS, _keptNewer, _tabAttemptSeq, ...cleanProf } = prof;
       const existing = all[pid];
-      const latestTabSeq = tabVerifySeqByPid.get(pid) || 0;
-      if (existing && existing.token && typeof opts.tabAttemptSeq === "number" && opts.tabAttemptSeq < latestTabSeq) {
+      if (existing && existing.token && typeof opts.attemptStartedAtMs === "number" && typeof existing._passkeyStartedAt === "number" && opts.attemptStartedAtMs < existing._passkeyStartedAt) {
         return { ...existing, _persisted: true, _durablyShared: existing._durablyShared ?? allowLS, _allowLS: allowLS, _keptNewer: true };
       }
-      if (typeof opts.tabAttemptSeq === "number" && opts.tabAttemptSeq > latestTabSeq) {
-        tabVerifySeqByPid.set(pid, opts.tabAttemptSeq);
-      }
       const stored = { ...cleanProf, profileId: pid };
+      if (typeof opts.attemptStartedAtMs === "number") {
+        stored._passkeyStartedAt = opts.attemptStartedAtMs;
+      } else {
+        delete stored._passkeyStartedAt;
+      }
       all[pid] = stored;
       const nextActive = state ? (state.activePid || "") : pid;
       const wr = writeProfileStateUnlocked(all, nextActive, allowLS);
@@ -2406,15 +2406,17 @@
 
   function historySortKey(entry) {
     const dk = String(entry?.dedupKey || "");
+    const tMs = Number.isFinite(entry?._sortTs) ? entry._sortTs : (Date.parse(entry?.createdAt || "") || 0);
     const gmMatch = /^gm:(\d+)$/.exec(dk);
     const gmId = gmMatch ? Number(gmMatch[1]) : NaN;
-    const tMs = Date.parse(entry?.createdAt || "") || 0;
-    if (Number.isFinite(gmId)) {
-      return [0, gmId, tMs, dk];
-    }
     const seqMatch = /^seq:(\d+)$/.exec(dk);
-    const seqNum = seqMatch ? Number(seqMatch[1]) : Infinity;
-    return [1, tMs, seqNum, dk];
+    const seqNum = seqMatch ? Number(seqMatch[1]) : NaN;
+    return [
+      tMs,
+      Number.isFinite(gmId) ? 0 : 1,
+      Number.isFinite(gmId) ? gmId : (Number.isFinite(seqNum) ? seqNum : Infinity),
+      dk,
+    ];
   }
 
   function compareHistoryEntries(a, b) {
@@ -2545,15 +2547,36 @@
         const persistedNow = promoted.persisted || hasInList(meta.ssData, entry.dedupKey);
         return { persisted: persistedNow, inserted: false, durable: promoted.durable };
       }
-      const sorted = [...list, entry].sort(compareHistoryEntries);
+      let incomingEntry = entry;
+      const gmSelf = /^gm:(\d+)$/.exec(String(incomingEntry?.dedupKey || ""));
+      if (gmSelf) {
+        const gmNum = Number(gmSelf[1]);
+        const ownTs = Number.isFinite(incomingEntry._sortTs) ? incomingEntry._sortTs : (Date.parse(incomingEntry?.createdAt || "") || 0);
+        let floorTs = ownTs;
+        list.forEach((m) => {
+          const mm = /^gm:(\d+)$/.exec(String(m?.dedupKey || ""));
+          if (mm && Number(mm[1]) < gmNum) {
+            const mTs = Number.isFinite(m._sortTs) ? m._sortTs : (Date.parse(m?.createdAt || "") || 0);
+            if (mTs > floorTs) floorTs = mTs;
+          }
+        });
+        if (floorTs > ownTs) incomingEntry = { ...incomingEntry, _sortTs: floorTs };
+      }
+      const sorted = [...list, incomingEntry].sort(compareHistoryEntries);
       let retained = sorted.length > 200 ? sorted.slice(-200) : sorted;
-      const entryKept = entry.dedupKey
-        ? retained.some((m) => m && m.dedupKey === entry.dedupKey)
-        : retained.includes(entry);
+      const entryKept = incomingEntry.dedupKey
+        ? retained.some((m) => m && m.dedupKey === incomingEntry.dedupKey)
+        : retained.includes(incomingEntry);
       if (!entryKept) {
         if (opts.preserveOnCap) {
-          // Never discard a newly delivered unread inbox DM; displace the oldest retained entry instead.
-          retained = [...sorted.slice(-199), entry];
+          // Stamp _sortTs cleanly past the retained tail so preserved unread messages survive later appends/merges.
+          let maxSortTs = 0;
+          sorted.forEach((m) => {
+            const sTs = Number.isFinite(m?._sortTs) ? m._sortTs : (Date.parse(m?.createdAt || "") || 0);
+            if (sTs > maxSortTs) maxSortTs = sTs;
+          });
+          const pinned = { ...incomingEntry, _sortTs: Math.max(Date.parse(incomingEntry?.createdAt || "") || 0, maxSortTs + 1) };
+          retained = [...sorted.slice(-199), pinned];
         } else {
           return { persisted: false, inserted: false, durable: false, droppedByCap: true };
         }
@@ -3669,7 +3692,18 @@
         const latestStore = loadHistory(current, false);
         const existing = latestStore[tKey] || [];
         const merged = new Map(existing.map((m) => [m.dedupKey, m]));
-        fetchedById.forEach((v, dk) => merged.set(dk, v));
+        let gmFloorTs = 0;
+        Array.from(fetchedById.values())
+          .sort((a, b) => Number(a._gmId || 0) - Number(b._gmId || 0))
+          .forEach((v) => {
+            const rawTs = Date.parse(v.createdAt || "") || 0;
+            if (rawTs < gmFloorTs) {
+              v._sortTs = gmFloorTs;
+            } else {
+              gmFloorTs = rawTs;
+            }
+            merged.set(v.dedupKey, v);
+          });
         const retained = Array.from(merged.values()).sort(compareHistoryEntries).slice(-200);
         const retainedClean = retained.map(({ _gmId, ...entry }) => entry);
         latestStore[tKey] = retainedClean;
@@ -5068,13 +5102,16 @@
     const preSubmitSkillSnap = skillSnap();
     if (submitBtn) submitBtn.disabled = true;
     try {
-      await hubFetch(`/hub/v1/circle/skills/${encodeURIComponent(slug)}`, { method: "PUT", body: JSON.stringify(body) }, current);
+      const savedSkill = await hubFetch(`/hub/v1/circle/skills/${encodeURIComponent(slug)}`, { method: "PUT", body: JSON.stringify(body) }, current);
       if (myEpoch !== sessionEpoch || session !== current) return;
       if (mySkillEp === skillEditorEpoch) {
+        const nextVer = Number(savedSkill?.version || savedSkill?.skill?.version || (circleSkillExpectedVer + 1));
+        circleSkillExpectedVer = nextVer;
         if (skillSnap() === preSubmitSkillSnap) {
           $("skill-editor-card").classList.add("hidden");
           $("chat-skill-status").textContent = "";
         } else {
+          if ($("chat-skill-slug")) $("chat-skill-slug").readOnly = true;
           $("chat-skill-status").textContent = "已發布先前回傳版本，保留您目前編輯中內容。";
         }
       }
@@ -5641,17 +5678,24 @@
         $("chat-res-slug").value = slug;
       }
     }
-    const resSnap = () => `${$("chat-res-slug")?.value || ""}\0${$("chat-res-ttl")?.value || ""}\0${$("chat-res-url")?.value || ""}\0${$("chat-res-filename")?.value || ""}\0${$("chat-res-mediatype")?.value || ""}\0${$("chat-res-asset-title")?.value || ""}\0${$("chat-res-asset-summary")?.value || ""}\0${$("chat-res-doc-title")?.value || ""}\0${$("chat-res-doc-summary")?.value || ""}\0${$("chat-res-doc-content")?.value || ""}`;
+    const resSnap = () => {
+      const f = $("chat-res-file")?.files?.[0];
+      const fKey = f ? `${f.name}:${f.size}:${f.lastModified}` : "";
+      return `${resEditorMode}\0${fKey}\0${$("chat-res-slug")?.value || ""}\0${$("chat-res-ttl")?.value || ""}\0${$("chat-res-url")?.value || ""}\0${$("chat-res-filename")?.value || ""}\0${$("chat-res-mediatype")?.value || ""}\0${$("chat-res-asset-title")?.value || ""}\0${$("chat-res-asset-summary")?.value || ""}\0${$("chat-res-doc-title")?.value || ""}\0${$("chat-res-doc-summary")?.value || ""}\0${$("chat-res-doc-content")?.value || ""}`;
+    };
     const preSubmitResSnap = resSnap();
     if (submitBtn) submitBtn.disabled = true;
     try {
-      await hubFetch(`/hub/v1/circle/resources/${encodeURIComponent(slug)}`, { method: "PUT", body: JSON.stringify(body) }, current);
+      const savedRes = await hubFetch(`/hub/v1/circle/resources/${encodeURIComponent(slug)}`, { method: "PUT", body: JSON.stringify(body) }, current);
       if (myEpoch !== sessionEpoch || session !== current) return;
       if (myResEp === resEditorEpoch) {
+        const nextVer = Number(savedRes?.version || savedRes?.resource?.version || (circleResExpectedVer + 1));
+        circleResExpectedVer = nextVer;
         if (resSnap() === preSubmitResSnap) {
           clearResourceEditorForm();
           $("resource-editor-card").classList.add("hidden");
         } else {
+          if ($("chat-res-slug")) $("chat-res-slug").readOnly = true;
           $("chat-res-status").textContent = "已儲存上一版本，保留您目前編輯中內容。";
         }
       }
@@ -5769,10 +5813,9 @@
     }
   }
 
-  async function completePasskeyLoginVerify(challengeId, publicKey, encoded, verifyEpoch = sessionEpoch, abortCtrl = null) {
+  async function completePasskeyLoginVerify(challengeId, publicKey, encoded, verifyEpoch = sessionEpoch, abortCtrl = null, attemptStartedAtMs = Math.max(Date.now(), ++lastPasskeyAttemptStartMs)) {
     const isCurrentAttempt = () => sessionEpoch === verifyEpoch && !session && (!abortCtrl || (passkeyAutofillController === abortCtrl && !abortCtrl.signal.aborted));
     if (!isCurrentAttempt()) return;
-    const verifySeq = ++passkeyVerifySeq;
     // Do not abort /login/verify after WebAuthn submission so newly issued device session tokens are always saved
     const res = await fetch("/hub/v1/passkeys/login/verify", {
       method: "POST",
@@ -5807,7 +5850,7 @@
       canInvite: Boolean(data.canInvite || ident.canInvite),
       note: ident.circleId && ident.circleId !== "public" ? "Passkey 私密圈" : "Passkey",
     }, {
-      tabAttemptSeq: verifySeq,
+      attemptStartedAtMs,
       preserveActiveIf: () => !isCurrentAttempt(),
     });
     if (!prof || prof._keptNewer || !isCurrentAttempt()) return;

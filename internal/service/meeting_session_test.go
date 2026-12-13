@@ -246,9 +246,18 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 		t.Fatalf("expected same sessionId for repeated idempotencyKey, got %s vs %s", idemSess1.SessionID, idemSess2.SessionID)
 	}
 
-	// 10. Active non-admin secretary can voluntarily yield/revoke its own lease
+	// 10. Active non-admin secretary can voluntarily yield/revoke its own lease,
+	// and once revoked cannot conclude remaining sessions.
 	yieldRes := doJSON(t, handler, http.MethodPost, secPath+"/revoke", secAgent.ID, secAgent.Token, map[string]any{"epoch": 1})
 	if yieldRes.Code != http.StatusOK {
 		t.Fatalf("secretary voluntary yield failed: %d/%s", yieldRes.Code, yieldRes.Body.String())
+	}
+	revokedConclude := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions/"+session2.SessionID+"/conclude", secAgent.ID, secAgent.Token, map[string]any{"decisions": 1, "actions": 1})
+	if revokedConclude.Code != http.StatusForbidden {
+		t.Fatalf("revoked secretary should get 403 on conclude, got %d/%s", revokedConclude.Code, revokedConclude.Body.String())
+	}
+	ownerConclude := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions/"+session2.SessionID+"/conclude", owner.ID, owner.Token, map[string]any{"decisions": 1, "actions": 1})
+	if ownerConclude.Code != http.StatusOK {
+		t.Fatalf("owner conclude session2 failed: %d/%s", ownerConclude.Code, ownerConclude.Body.String())
 	}
 }

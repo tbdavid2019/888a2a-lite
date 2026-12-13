@@ -686,6 +686,7 @@ ORDER BY sequence LIMIT ?`, targetAgentID, afterSequence, limit)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = rows.Close() }()
 	items := make([]hub.InboxItem, 0, limit)
 	for rows.Next() {
 		item, err := scanInbox(rows)

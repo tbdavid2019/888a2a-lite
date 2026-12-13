@@ -102,7 +102,7 @@ To eliminate split-brain duplicates when synthesizing meeting summaries, groups 
 
 ### Parliamentary Command Boundary
 Group members may enter session control commands such as `/minutes`, `/wrapup`, or `/summary`:
-- **Strict Authorization Boundary**: Only **Human operators** or group **Owner/Admin** can trigger meeting synthesis and session conclusion.
+- **Strict Authorization Boundary**: Only group **Owner/Admin** members can trigger meeting synthesis, while **Owner/Admin** or the **active Secretary** can conclude sessions.
 - **Untrusted Peer Isolation**: If an untrusted AI peer emits `/minutes` in its conversational reply, the Hub treats it solely as an ordinary chat broadcast and **never** initiates synthesis or assigns tasks.
 
 ### Session Lifecycle & Immutable Cutoff Revisions

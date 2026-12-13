@@ -2810,11 +2810,43 @@ class CircleSharedSkillsTests(unittest.TestCase):
             with mock.patch.object(bridge.urllib.request, "urlopen", side_effect=fake_wh):
                 bridge.export_to_webhook(
                     "https://hooks.example.com/wh",
-                    {"summary": "Authorization: Bearer super_secret_token_123456", "markdown": "token ghp_abcdefghijklmnopqrstuvwx"},
+                    {"summary": "Authorization: Bearer super_secret_token_123456", "markdown": "token ghp_abcdefghijklmnopqrstuvwx", "password": "plain-password-value", "nested": {"apiKey": "plain-api-key"}},
                     allow_insecure=False,
                 )
             self.assertNotIn("super_secret_token_123456", posted_bodies[0])
             self.assertNotIn("ghp_abcdefghijklmnopqrstuvwx", posted_bodies[0])
+            self.assertNotIn("plain-password-value", posted_bodies[0])
+            self.assertNotIn("plain-api-key", posted_bodies[0])
+
+            # dispatch_action_item works with real HubClient (accepts idempotency_key),
+            # approve_action_item cannot revert DISPATCHED items,
+            # and empty backend synthesis output raises instead of concluding.
+            real_client = bridge.HubClient("https://hub.example", "agent-sec", "tok-sec", circle_id="pub")
+            sent_task_bodies = []
+
+            def fake_send_urlopen(req, timeout=15):
+                sent_task_bodies.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+                return _WHResp()
+
+            with mock.patch.object(bridge.urllib.request, "urlopen", side_effect=fake_send_urlopen):
+                with mock.patch.object(_WHResp, "read", return_value=json.dumps({"taskId": "task-real-1"}).encode("utf-8")):
+                    dres = wstore.dispatch_action_item("hub-1", "pub", "grp-1", "s-3", "act-1", real_client)
+            self.assertEqual(dres["taskId"], "task-real-1")
+            self.assertEqual(sent_task_bodies[0][1]["idempotencyKey"], "action-dispatch-grp-1-s-3-act-1")
+            self.assertFalse(wstore.approve_action_item("hub-1", "pub", "grp-1", "s-3", "act-1", "owner", approve=False))
+
+            empty_backend = mock.Mock()
+            empty_backend.execute.return_value = None
+            q_empty = _Q()
+            mock_hub.conclude_meeting_session.reset_mock()
+            with self.assertRaises(RuntimeError), mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    mock_hub, empty_backend, q_empty, 404,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-empty", "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            mock_hub.conclude_meeting_session.assert_not_called()
+            self.assertEqual(q_empty.finished, [])
 
 
 def json_item(row):
