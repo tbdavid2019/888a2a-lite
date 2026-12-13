@@ -1930,6 +1930,7 @@
   let memoryFallbackActivePid = "";
   let memoryFallbackUpdatedAt = 0;
   let memoryFallbackHistory = {};
+  let memoryFallbackHistoryTs = {};
 
   function getStorage(kind) {
     try { return window[kind] || null; } catch { return null; }
@@ -2020,8 +2021,10 @@
   let groupRoster = [];
   let activeChat = null; // { type: "peer" | "group", id: string, title: string }
   let ackedSeqs = new Set();
+  let failedSeqs = new Set();
   let seenGroupMsgIds = new Set();
   let lastSeq = 0;
+  let maxAckedSeq = 0;
   let sseAbort = null;
   let heartbeatTimer = null;
   let pollTimer = null;
@@ -2121,8 +2124,8 @@
     return `${circleId || "public"}:${agentId}`;
   }
 
-  function readAuthoritativeProfileState() {
-    const ls = getStorage("localStorage");
+  function readAuthoritativeProfileState(allowLS = true) {
+    const ls = allowLS ? getStorage("localStorage") : null;
     const ss = getStorage("sessionStorage");
     const parseCandidate = (store, fallbackTs) => {
       if (!store) return null;
@@ -2137,8 +2140,9 @@
       } catch {}
       return null;
     };
-    const lsCand = parseCandidate(ls, 1);
-    const ssCand = parseCandidate(ss, 2);
+    // Prefer legacy pre-ts localStorage (2) over stale legacy sessionStorage (1)
+    const lsCand = parseCandidate(ls, 2);
+    const ssCand = parseCandidate(ss, 1);
     const memCand = memoryFallbackUpdatedAt > 0
       ? { raw: memoryFallbackProfiles, activePid: memoryFallbackActivePid, ts: memoryFallbackUpdatedAt }
       : null;
@@ -2150,41 +2154,56 @@
     return winner || { raw: {}, activePid: "", ts: 0 };
   }
 
-  function loadProfiles() {
-    const state = readAuthoritativeProfileState();
+  function loadProfiles(allowLS = true) {
+    const state = readAuthoritativeProfileState(allowLS);
     const cleaned = {};
     Object.entries(state.raw || {}).forEach(([k, v]) => {
       if (v && v.agentId && v.token) {
         const pid = profileIdFor(v.circleId, v.agentId);
-        cleaned[pid] = { ...v, profileId: pid };
+        const { _persisted, _allowLS, ...cleanVal } = v;
+        cleaned[pid] = { ...cleanVal, profileId: pid };
       }
     });
     return cleaned;
   }
 
-  function writeProfileState(all, activePid) {
-    const ts = Math.max(Date.now(), memoryFallbackUpdatedAt + 1);
-    memoryFallbackProfiles = all;
+  function writeProfileState(all, activePid, opts = {}) {
+    const allowLS = opts.allowLS !== false;
+    const ls = allowLS ? getStorage("localStorage") : null;
+    const ss = getStorage("sessionStorage");
+    const existingMaxTs = Math.max(
+      ls ? (Number(safeGetItem(ls, PROFILE_TS_KEY) || "") || 0) : 0,
+      Number(safeGetItem(ss, PROFILE_TS_KEY) || "") || 0,
+      memoryFallbackUpdatedAt,
+      2
+    );
+    const ts = Math.max(Date.now(), existingMaxTs + 1);
+    const cleanAll = {};
+    Object.entries(all || {}).forEach(([k, v]) => {
+      if (v && typeof v === "object") {
+        const { _persisted, _allowLS, ...rest } = v;
+        cleanAll[k] = rest;
+      }
+    });
+    memoryFallbackProfiles = cleanAll;
     memoryFallbackActivePid = activePid;
     memoryFallbackUpdatedAt = ts;
-    const serialized = JSON.stringify(all);
+    const serialized = JSON.stringify(cleanAll);
     const persistTo = (store) => {
       if (!store) return false;
       const okP = safeSetItem(store, PROFILE_KEY, serialized);
       const okA = activePid ? safeSetItem(store, ACTIVE_PROFILE_KEY, activePid) : (safeRemoveItem(store, ACTIVE_PROFILE_KEY), true);
-      if (okP && okA) {
-        safeSetItem(store, PROFILE_TS_KEY, String(ts));
-        return true;
-      }
-      return false;
+      const okT = safeSetItem(store, PROFILE_TS_KEY, String(ts));
+      return okP && okA && okT;
     };
-    const okLs = persistTo(getStorage("localStorage"));
-    const okSs = persistTo(getStorage("sessionStorage"));
+    const okLs = allowLS ? persistTo(ls) : false;
+    const okSs = persistTo(ss);
     return okLs || okSs;
   }
 
   function renderSavedProfilesPicker() {
-    const all = loadProfiles();
+    const allowLS = session?._allowLS !== false;
+    const all = loadProfiles(allowLS);
     const entries = Object.values(all);
     const row = $("saved-profiles-row");
     const sel = $("saved-profile-select");
@@ -2201,22 +2220,25 @@
     row.classList.remove("hidden");
   }
 
-  function saveProfile(prof) {
-    const all = loadProfiles();
+  function saveProfile(prof, opts = {}) {
+    const allowLS = opts.allowLS !== false;
+    const all = loadProfiles(allowLS);
     const pid = profileIdFor(prof.circleId, prof.agentId);
-    const stored = { ...prof, profileId: pid };
+    const { _persisted, _allowLS, ...cleanProf } = prof;
+    const stored = { ...cleanProf, profileId: pid };
     all[pid] = stored;
-    const persisted = writeProfileState(all, pid);
+    const persisted = writeProfileState(all, pid, { allowLS });
     renderSavedProfilesPicker();
-    return { ...stored, _persisted: persisted };
+    return { ...stored, _persisted: persisted, _allowLS: allowLS };
   }
 
-  function removeProfile(pid) {
-    const state = readAuthoritativeProfileState();
-    const all = loadProfiles();
+  function removeProfile(pid, opts = {}) {
+    const allowLS = opts.allowLS !== false;
+    const state = readAuthoritativeProfileState(allowLS);
+    const all = loadProfiles(allowLS);
     delete all[pid];
     const nextActive = state.activePid === pid ? "" : state.activePid;
-    writeProfileState(all, nextActive);
+    writeProfileState(all, nextActive, { allowLS });
     renderSavedProfilesPicker();
   }
 
@@ -2225,43 +2247,65 @@
     return `${HISTORY_PREFIX}${targetSession.circleId || "public"}:${targetSession.agentId}`;
   }
 
+  function cloneHistoryObj(obj) {
+    try { return JSON.parse(JSON.stringify(obj || {})); } catch { return {}; }
+  }
+
   function loadHistory(targetSession = session) {
     const k = historyKey(targetSession);
     if (!k) return {};
-    if (memoryFallbackHistory[k]) return memoryFallbackHistory[k];
-    const ls = getStorage("localStorage");
+    const allowLS = targetSession?._allowLS !== false;
+    const ls = allowLS ? getStorage("localStorage") : null;
     const ss = getStorage("sessionStorage");
-    const lsRaw = safeGetItem(ls, k);
-    const ssRaw = safeGetItem(ss, k);
-    const lsTs = Number(safeGetItem(ls, `${k}:ts`) || "") || 1;
-    const ssTs = Number(safeGetItem(ss, `${k}:ts`) || "") || 2;
-    const ordered = ssRaw && (!lsRaw || ssTs > lsTs) ? [ssRaw, lsRaw] : [lsRaw, ssRaw];
-    for (const raw of ordered) {
-      if (!raw) continue;
+    const parseHist = (store, fallbackTs) => {
+      if (!store) return null;
+      const raw = safeGetItem(store, k);
+      if (raw == null) return null;
+      const ts = Number(safeGetItem(store, `${k}:ts`) || "") || fallbackTs;
       try {
         const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object") {
-          memoryFallbackHistory[k] = parsed;
-          return parsed;
-        }
+        if (parsed && typeof parsed === "object") return { data: parsed, ts };
       } catch {}
+      return null;
+    };
+    const lsCand = parseHist(ls, 2);
+    const ssCand = parseHist(ss, 1);
+    const memTs = memoryFallbackHistoryTs[k] || 0;
+    const memCand = memTs > 0 && memoryFallbackHistory[k] ? { data: memoryFallbackHistory[k], ts: memTs } : null;
+    let winner = memCand;
+    for (const c of [lsCand, ssCand]) {
+      if (!c) continue;
+      if (!winner || c.ts > winner.ts) winner = c;
     }
-    return {};
+    return winner ? cloneHistoryObj(winner.data) : {};
   }
 
   function saveHistory(store, targetSession = session) {
     const k = historyKey(targetSession);
     if (!k) return false;
-    memoryFallbackHistory[k] = store;
-    const serialized = JSON.stringify(store);
-    const ts = String(Date.now());
-    const ls = getStorage("localStorage");
+    const allowLS = targetSession?._allowLS !== false;
+    const ls = allowLS ? getStorage("localStorage") : null;
     const ss = getStorage("sessionStorage");
-    const okLs = safeSetItem(ls, k, serialized);
-    if (okLs) safeSetItem(ls, `${k}:ts`, ts);
-    const okSs = safeSetItem(ss, k, serialized);
-    if (okSs) safeSetItem(ss, `${k}:ts`, ts);
-    return okLs || okSs;
+    const existingMaxTs = Math.max(
+      ls ? (Number(safeGetItem(ls, `${k}:ts`) || "") || 0) : 0,
+      Number(safeGetItem(ss, `${k}:ts`) || "") || 0,
+      memoryFallbackHistoryTs[k] || 0,
+      2
+    );
+    const ts = Math.max(Date.now(), existingMaxTs + 1);
+    const serialized = JSON.stringify(store);
+    const persistHist = (st) => {
+      if (!st) return false;
+      return safeSetItem(st, k, serialized) && safeSetItem(st, `${k}:ts`, String(ts));
+    };
+    const okLs = allowLS ? persistHist(ls) : false;
+    const okSs = persistHist(ss);
+    if (okLs || okSs) {
+      memoryFallbackHistory[k] = cloneHistoryObj(store);
+      memoryFallbackHistoryTs[k] = ts;
+      return true;
+    }
+    return false;
   }
 
   function appendLocalMessage(threadKey, entry, targetSession = session) {
@@ -2452,8 +2496,10 @@
     clearSessionCircleState();
     Object.keys(unreadCounts).forEach((k) => delete unreadCounts[k]);
     ackedSeqs = new Set();
+    failedSeqs = new Set();
     seenGroupMsgIds = new Set();
     lastSeq = 0;
+    maxAckedSeq = 0;
 
     // Validate credentials and load initial roster before committing connected UI state
     const [peersResp, groupsResp, invResp, meResp] = await Promise.all([
@@ -2628,6 +2674,7 @@
         let persistentStore = ssStore;
         let entryKey = "";
         let scopeLocked = false;
+        let scopeWebLockOk = false;
         let savedInviteProf = null;
         const scrubLegacyScope = (store, sHash = "", uHash = "") => {
           const rawLegacy = safeGetItem(store, legacyStoreKey);
@@ -2637,12 +2684,14 @@
             if (!parsed || typeof parsed !== "object") return;
             let changed = false;
             if (typeof parsed.scope === "string" && parsed.scope === pendingScope) {
-              safeRemoveItem(store, legacyStoreKey);
-              return;
+              delete parsed.scope;
+              delete parsed.idem;
+              changed = true;
             }
             if (typeof parsed.scopeHash === "string" && ((sHash && parsed.scopeHash === sHash) || (uHash && parsed.scopeHash === uHash))) {
-              safeRemoveItem(store, legacyStoreKey);
-              return;
+              delete parsed.scopeHash;
+              delete parsed.idem;
+              changed = true;
             }
             if (typeof parsed[pendingScope] === "string") {
               delete parsed[pendingScope];
@@ -2681,10 +2730,10 @@
             const parsed = JSON.parse(rawLegacy);
             if (!parsed || typeof parsed !== "object") return null;
             if (typeof parsed.scope === "string" && parsed.scope === pendingScope && typeof parsed.idem === "string" && parsed.idem) {
-              return { idem: parsed.idem, cleanup: () => safeRemoveItem(store, legacyStoreKey) };
+              return { idem: parsed.idem, cleanup: () => scrubLegacyScope(store, sHash, uHash) };
             }
             if (typeof parsed.scopeHash === "string" && ((uHash && parsed.scopeHash === uHash) || (sHash && parsed.scopeHash === sHash)) && typeof parsed.idem === "string" && parsed.idem) {
-              return { idem: parsed.idem, cleanup: () => safeRemoveItem(store, legacyStoreKey) };
+              return { idem: parsed.idem, cleanup: () => scrubLegacyScope(store, sHash, uHash) };
             }
             if (parsed.byScopeHash && typeof parsed.byScopeHash === "object") {
               const m = parsed.byScopeHash;
@@ -2734,12 +2783,14 @@
               entryKey = `${keyPrefix}${scopeHash}`;
             });
             await withNamedLock(`a2a_pending_scope_${scopeHash}`, async (usedScopeWebLock) => {
+              scopeWebLockOk = scopeLocked && usedScopeWebLock;
+              let regAllowLS = false;
               await withNamedLock("a2a_pending_reg_lock_v1", async (usedInnerWebLock) => {
-                const allowLS = scopeLocked && usedScopeWebLock && usedInnerWebLock;
-                if (!allowLS) persistentStore = ssStore;
+                regAllowLS = scopeWebLockOk && usedInnerWebLock;
+                if (!regAllowLS) persistentStore = ssStore;
                 idem = safeGetItem(persistentStore, entryKey) || (persistentStore !== ssStore ? safeGetItem(ssStore, entryKey) || "" : "");
                 const cleanups = [];
-                if (!idem && allowLS) {
+                if (!idem && regAllowLS) {
                   const mig = migrateLegacyPendingFromStore(lsStore, scopeHash, unsaltedHash);
                   if (mig) { idem = mig.idem; cleanups.push(mig.cleanup); }
                 }
@@ -2761,7 +2812,10 @@
                 }
                 if (persisted) {
                   cleanups.forEach((fn) => fn());
-                  if (allowLS) scrubLegacyScope(lsStore, scopeHash, unsaltedHash);
+                  if (regAllowLS) {
+                    scrubLegacyScope(lsStore, scopeHash, unsaltedHash);
+                    if (unsaltedHash) safeRemoveItem(lsStore, `${keyPrefix}${unsaltedHash}`);
+                  }
                   scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
                   if (unsaltedHash) safeRemoveItem(ssStore, `${keyPrefix}${unsaltedHash}`);
                 }
@@ -2787,30 +2841,35 @@
                 circleId: ident.circleId || "public",
                 canInvite: Boolean(ident.canInvite),
                 note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
-              });
+              }, { allowLS: regAllowLS && scopeWebLockOk });
               savedInviteProf = prof;
-              if (prof._persisted) {
-                // Only confirm Hub auth (which flips has_authenticated = 1) when durable profile storage succeeded
-                await hubFetch(`/hub/v1/agents/${encodeURIComponent(ident.agentId)}`, {}, prof);
-                try {
-                  await withNamedLock("a2a_pending_reg_lock_v1", async (lockOk) => {
-                    if (safeGetItem(persistentStore, entryKey) === idem) safeRemoveItem(persistentStore, entryKey);
-                    if (safeGetItem(ssStore, entryKey) === idem) safeRemoveItem(ssStore, entryKey);
-                    if (unsaltedHash) {
-                      if (scopeLocked && lockOk) safeRemoveItem(lsStore, `${keyPrefix}${unsaltedHash}`);
-                      safeRemoveItem(ssStore, `${keyPrefix}${unsaltedHash}`);
-                    }
-                    if (scopeLocked && lockOk) scrubLegacyScope(lsStore, scopeHash, unsaltedHash);
-                    scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
-                  });
-                } catch {}
-                if (window.__a2aPendingReg && scopeHash) delete window.__a2aPendingReg[scopeHash];
-                await connectWithSession(prof);
-                setStatus("connect-status", "已成功連線！", "ok");
-              } else {
-                await connectWithSession(prof);
-                setStatus("connect-status", "已連線！但瀏覽器儲存空間無法寫入，請立即點擊左側「複製憑證」備份以免重整後遺失。", "warn");
+              if (!prof._persisted) {
+                // Avoid sending authenticated requests that permanently lock has_authenticated = 1 when neither storage layer can persist the token
+                if ($("resume-agent-id")) $("resume-agent-id").value = prof.agentId;
+                if ($("resume-token")) $("resume-token").value = prof.token;
+                if ($("resume-name")) $("resume-name").value = prof.displayName || "";
+                if ($("resume-key")) $("resume-key").value = prof.note || "";
+                throw new Error("瀏覽器限制寫入 localStorage／sessionStorage，為避免永久鎖定一次性邀請恢復權限，已暫停自動連線並將新憑證帶入「接續既有 Agent ID / Token」分頁，請先備份憑證後手動接續連線。");
               }
+              await hubFetch(`/hub/v1/agents/${encodeURIComponent(ident.agentId)}`, {}, prof);
+              try {
+                await withNamedLock("a2a_pending_reg_lock_v1", async (lockOk) => {
+                  const canTouchLS = scopeWebLockOk && lockOk;
+                  if (persistentStore !== lsStore || canTouchLS) {
+                    if (safeGetItem(persistentStore, entryKey) === idem) safeRemoveItem(persistentStore, entryKey);
+                  }
+                  if (safeGetItem(ssStore, entryKey) === idem) safeRemoveItem(ssStore, entryKey);
+                  if (unsaltedHash) {
+                    if (canTouchLS) safeRemoveItem(lsStore, `${keyPrefix}${unsaltedHash}`);
+                    safeRemoveItem(ssStore, `${keyPrefix}${unsaltedHash}`);
+                  }
+                  if (canTouchLS) scrubLegacyScope(lsStore, scopeHash, unsaltedHash);
+                  scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
+                });
+              } catch {}
+              if (window.__a2aPendingReg && scopeHash) delete window.__a2aPendingReg[scopeHash];
+              await connectWithSession(prof);
+              setStatus("connect-status", "已成功連線！", "ok");
             });
           } catch (invErr) {
             if (savedInviteProf && savedInviteProf._persisted) {
@@ -2819,7 +2878,9 @@
             throw invErr;
           }
         } else {
+          let regAllowLS = false;
           await withNamedLock("a2a_pending_reg_lock_v1", async (usedWebLock) => {
+            regAllowLS = usedWebLock;
             if (usedWebLock) scrubLegacyScope(lsStore);
             scrubLegacyScope(ssStore);
             idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -2845,7 +2906,7 @@
             circleId: ident.circleId || "public",
             canInvite: Boolean(ident.canInvite),
             note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
-          });
+          }, { allowLS: regAllowLS });
           await connectWithSession(prof);
           setStatus("connect-status", "已成功連線！", "ok");
         }
@@ -3158,6 +3219,7 @@
       const tKey = `group:${groupId}`;
       const existing = store[tKey] || [];
       const byId = new Map(existing.map((m) => [m.dedupKey, m]));
+      const fetchedGmIds = [];
       let afterId = 0;
       while (expectedEpoch === sessionEpoch && session === current) {
         const data = await hubFetch(`/hub/v1/groups/${encodeURIComponent(groupId)}/history?afterId=${afterId}&limit=100`, {}, current);
@@ -3167,7 +3229,7 @@
         msgs.forEach((gm) => {
           const msgId = gm.groupMessageId ?? gm.id;
           const dk = msgId != null ? `gm:${msgId}` : `gm-ts:${gm.createdAt}:${gm.senderAgentId}`;
-          if (msgId != null) trackBounded(seenGroupMsgIds, msgId);
+          if (msgId != null) fetchedGmIds.push(msgId);
           byId.set(dk, {
             dedupKey: dk,
             fromSelf: gm.senderAgentId === current.agentId,
@@ -3183,7 +3245,9 @@
         afterId = nextId;
       }
       store[tKey] = Array.from(byId.values()).slice(-200);
-      saveHistory(store, current);
+      if (saveHistory(store, current)) {
+        fetchedGmIds.forEach((id) => trackBounded(seenGroupMsgIds, id));
+      }
     } catch (err) {
       if (expectedEpoch === sessionEpoch) setStatus("composer-status", `載入群組歷史失敗：${err.message}`, "error");
     }
@@ -3367,6 +3431,7 @@
     }
 
     if (!persisted) {
+      failedSeqs.add(seq);
       setStatus("composer-status", "瀏覽器儲存空間寫入失敗，保留 Hub 待處理狀態以免遺失訊息。", "error");
       return;
     }
@@ -3380,19 +3445,31 @@
       }
     }
 
+    const advanceContiguousSeq = (completedSeq) => {
+      if (expectedEpoch !== sessionEpoch || session !== current) return;
+      failedSeqs.delete(completedSeq);
+      if (completedSeq > maxAckedSeq) maxAckedSeq = completedSeq;
+      if (failedSeqs.size === 0) {
+        if (maxAckedSeq > lastSeq) lastSeq = maxAckedSeq;
+      } else {
+        const minFailed = Math.min(...failedSeqs);
+        if (completedSeq < minFailed && completedSeq > lastSeq) lastSeq = completedSeq;
+      }
+    };
+
     // 2. ACK only after durable local persistence succeeded
     if (!ackedSeqs.has(seq)) {
       try {
         await hubFetch(`/hub/v1/agents/${encodeURIComponent(current.agentId)}/inbox/${seq}/ack`, { method: "POST", body: "{}" }, current);
         if (expectedEpoch === sessionEpoch && session === current) {
           trackBounded(ackedSeqs, seq);
-          if (seq > lastSeq) lastSeq = seq;
+          advanceContiguousSeq(seq);
         }
       } catch {
-        // Leave lastSeq below un-ACKed item so next catch-up retries ACK
+        if (expectedEpoch === sessionEpoch && session === current) failedSeqs.add(seq);
       }
-    } else if (seq > lastSeq) {
-      lastSeq = seq;
+    } else {
+      advanceContiguousSeq(seq);
     }
   }
 
@@ -3544,6 +3621,7 @@
     input.disabled = true;
 
     try {
+      let localSaved = true;
       if (targetChat.type === "peer") {
         const res = await hubFetch(`/hub/v1/agents/${encodeURIComponent(targetChat.id)}/tasks`, {
           method: "POST",
@@ -3554,7 +3632,7 @@
             message: text,
           }),
         }, current);
-        appendLocalMessage(tKey, {
+        localSaved = appendLocalMessage(tKey, {
           dedupKey: `sent:${reqMeta.idempotencyKey}`,
           fromSelf: true,
           senderId: current.agentId,
@@ -3574,8 +3652,7 @@
         }, current);
         const gm = res.message || {};
         const gmId = gm.groupMessageId ?? gm.id;
-        if (gmId != null) trackBounded(seenGroupMsgIds, gmId);
-        appendLocalMessage(tKey, {
+        localSaved = appendLocalMessage(tKey, {
           dedupKey: gmId != null ? `gm:${gmId}` : `sent:${reqMeta.idempotencyKey}`,
           fromSelf: true,
           senderId: current.agentId,
@@ -3584,12 +3661,17 @@
           createdAt: gm.createdAt || new Date().toISOString(),
           state: "SENT",
         }, current);
+        if (gmId != null && localSaved) trackBounded(seenGroupMsgIds, gmId);
       }
       pendingSend = null;
       if (myEpoch === sessionEpoch && session === current) {
         input.value = "";
         hideMentionPopover();
-        setStatus("composer-status", "訊息已投遞至 Hub。", "ok");
+        if (localSaved) {
+          setStatus("composer-status", "訊息已投遞至 Hub。", "ok");
+        } else {
+          setStatus("composer-status", "訊息已投遞至 Hub，但瀏覽器儲存空間寫入失敗（無法保存本機對話紀錄）。", "warn");
+        }
         if (activeChat && `${activeChat.type}:${activeChat.id}` === tKey) renderChatArea();
       }
     } catch (err) {
