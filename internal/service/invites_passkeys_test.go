@@ -163,7 +163,44 @@ func TestOneTimeCircleInvitesLifecycle(t *testing.T) {
 		t.Fatalf("expected invited guest to have canInvite=false")
 	}
 
-	// 4. Reusing the same one-time invite token must fail.
+	// 4. Retrying with exact same X-Invite-Token + registrationIdempotencyKey before first auth recovers a usable token.
+	retryGuest := doJSONReq(t, handler, http.MethodPost, "/hub/v1/agents/register", map[string]string{
+		"X-Invite-Token": invResp.InviteToken,
+	}, map[string]any{
+		"displayName":                "Pumpkin",
+		"providerFamily":             "openclaw",
+		"transportId":                "http-json",
+		"capabilities":               []string{"text/plain"},
+		"registrationIdempotencyKey": "pumpkin-key-1",
+	})
+	if retryGuest.Code != http.StatusCreated {
+		t.Fatalf("expected idempotent retry recovery 201, got %d body=%s", retryGuest.Code, retryGuest.Body.String())
+	}
+	var retryResp struct {
+		Identity  hub.AgentIdentity `json:"identity"`
+		Duplicate bool              `json:"duplicate"`
+	}
+	if err := json.Unmarshal(retryGuest.Body.Bytes(), &retryResp); err != nil {
+		t.Fatalf("decode recovered guest: %v", err)
+	}
+	if !retryResp.Duplicate || retryResp.Identity.AgentID != guestResp.Identity.AgentID || retryResp.Identity.AgentToken == "" {
+		t.Fatalf("expected duplicate recovery with fresh token, got %+v", retryResp)
+	}
+	guestResp.Identity.AgentToken = retryResp.Identity.AgentToken
+
+	// 4b. Once recovered or with a different registrationIdempotencyKey, reusing the invite must fail with 409.
+	retryAfterRecovery := doJSONReq(t, handler, http.MethodPost, "/hub/v1/agents/register", map[string]string{
+		"X-Invite-Token": invResp.InviteToken,
+	}, map[string]any{
+		"displayName":                "Pumpkin",
+		"providerFamily":             "openclaw",
+		"transportId":                "http-json",
+		"capabilities":               []string{"text/plain"},
+		"registrationIdempotencyKey": "pumpkin-key-1",
+	})
+	if retryAfterRecovery.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on replay after token recovery, got %d body=%s", retryAfterRecovery.Code, retryAfterRecovery.Body.String())
+	}
 	reuse := doJSONReq(t, handler, http.MethodPost, "/hub/v1/agents/register", map[string]string{
 		"X-Invite-Token": invResp.InviteToken,
 	}, map[string]any{

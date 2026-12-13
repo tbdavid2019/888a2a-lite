@@ -2335,7 +2335,17 @@ class CircleSharedSkillsTests(unittest.TestCase):
 
         # filter_service_args strips --install-service and secrets when strip_secrets=True
         cleaned = bridge.filter_service_args(
-            ["--name", "Pumpkin", "--invite", "a2a_inv_once", "--key=mastersecret", "--private", "--install-service", "launchd"],
+            [
+                "--name", "Pumpkin",
+                "--invite", "a2a_inv_once",
+                "--key=mastersecret",
+                "--agent-id", "agent-123",
+                "--token=tok-secret",
+                "--api-key", "sk-real",
+                "--resend-api-key=re_secret",
+                "--private",
+                "--install-service", "launchd",
+            ],
             strip_secrets=True,
         )
         self.assertEqual(cleaned, ["--name", "Pumpkin"])
@@ -2345,10 +2355,12 @@ class CircleSharedSkillsTests(unittest.TestCase):
             spec_root = os.path.join(directory, "specs")
             script_copy = os.path.join(directory, "a2a_bridge_copy.py")
             with open(script_copy, "wb") as f:
-                f.write(b"# old Universal Agent Bridge\ndef main():\n    pass\n")
-            new_bridge_code = b"#!/usr/bin/env python3\n# Universal Agent Bridge v2\ndef main():\n    return 0\n"
+                f.write(b"# old Universal Agent Bridge\nBRIDGE_SPEC_REVISION = 2\ndef main():\n    pass\n")
+            new_bridge_code = b"#!/usr/bin/env python3\n# Universal Agent Bridge v2\nBRIDGE_SPEC_REVISION = 3\ndef main():\n    return 0\n"
+            import hashlib
+            new_sha = hashlib.sha256(new_bridge_code).hexdigest()
 
-            def fake_fetch(url, max_bytes, require_https=False):
+            def fake_fetch(url, max_bytes, require_https=False, require_same_origin=False):
                 if url.endswith("/llms.txt"):
                     return b"# llms v1"
                 if url.endswith("/system-card.json"):
@@ -2367,12 +2379,23 @@ class CircleSharedSkillsTests(unittest.TestCase):
 
                 status = bridge.check_bridge_update("https://a2a.example.com", script_path=script_copy)
                 self.assertTrue(status["updateAvailable"])
-                self.assertTrue(status["autoUpdateEligible"])
+                self.assertFalse(status["autoUpdateEligible"])
 
-                res = bridge.apply_bridge_upgrade("https://a2a.example.com", script_path=script_copy)
-                self.assertEqual(len(res["sha256"]), 64)
+                pinned_status = bridge.check_bridge_update(
+                    "https://a2a.example.com", script_path=script_copy, expected_sha256=new_sha
+                )
+                self.assertTrue(pinned_status["autoUpdateEligible"])
+
+                res = bridge.apply_bridge_upgrade("https://a2a.example.com", script_path=script_copy, expected_sha256=new_sha)
+                self.assertEqual(res["sha256"], new_sha)
                 with open(script_copy, "rb") as f:
                     self.assertEqual(f.read(), new_bridge_code)
+
+            # Older revision must be refused unless allow_downgrade=True
+            old_bridge_code = b"#!/usr/bin/env python3\n# Universal Agent Bridge old\nBRIDGE_SPEC_REVISION = 1\ndef main():\n    return 0\n"
+            with mock.patch.object(bridge, "_fetch_bounded_bytes", return_value=old_bridge_code):
+                with self.assertRaises(RuntimeError):
+                    bridge.apply_bridge_upgrade("https://a2a.example.com", script_path=script_copy)
 
             # Non-HTTPS remote URL must be refused for auto/apply upgrade
             with self.assertRaises(RuntimeError):
@@ -2422,12 +2445,43 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 self.assertTrue(chk["changed"])
                 self.assertFalse(os.path.exists(spec_root))
 
-        # 3. _SafeHTTPSRedirectHandler blocks downgrade redirect to plain HTTP
-        handler = bridge._SafeHTTPSRedirectHandler()
+        # 3. _SafeHTTPSRedirectHandler blocks HTTP downgrade and cross-origin redirects
+        handler = bridge._SafeHTTPSRedirectHandler(expected_origin=("https", "a2a.example.com", 443))
         with self.assertRaises(bridge.urllib.error.URLError):
             handler.redirect_request(None, None, 302, "Found", {}, "http://evil.example.com/a2a_bridge.py")
+        with self.assertRaises(bridge.urllib.error.URLError):
+            handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example.com/a2a_bridge.py")
 
-        # 4. Persisted reply delivery outage keeps retrying (not dead-lettered)
+        # 4. Pre-ACK Hub outages do not consume backend MAX_WORK_ATTEMPTS budget
+        class FlakyAckThenGoodHub:
+            agent_id = "a"
+            ack_calls = 0
+            sent = []
+            def ack_task(self, sequence):
+                self.ack_calls += 1
+                return self.ack_calls > (bridge.MAX_WORK_ATTEMPTS + 1)
+            def auto_accept_pending_invitations(self, **kwargs): return 0
+            def send_task(self, *args, **kwargs):
+                self.sent.append(args)
+                return {"state": "PENDING"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            queue = bridge.DurableWorkQueue(os.path.join(directory, "q_ack.db"), scope="hub/a")
+            queue.enqueue({"sequence": 101, "taskId": "ack-outage", "requesterAgentId": "b", "contextId": "c", "message": "hi"})
+            hub = FlakyAckThenGoodHub()
+            backend = mock.Mock()
+            backend.execute.return_value = "recovered answer"
+            for _ in range(bridge.MAX_WORK_ATTEMPTS + 2):
+                with queue._db() as db:
+                    db.execute("UPDATE work SET retry_after=0 WHERE sequence=101")
+                bridge.process_queued_task(hub, backend, queue, queue.next(), "A")
+            self.assertEqual(len(hub.sent), 1)
+            self.assertTrue(queue.has_reply(101))
+            with queue._db() as db:
+                state = db.execute("SELECT state FROM work WHERE sequence=101").fetchone()[0]
+                self.assertEqual(state, "done")
+
+        # 5. Persisted reply delivery outage keeps retrying (not dead-lettered by backend limit)
         class FlakyHub:
             agent_id = "a"
             def ack_task(self, sequence): return True

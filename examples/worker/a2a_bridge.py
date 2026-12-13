@@ -39,7 +39,6 @@ import json
 import math
 import os
 import plistlib
-import py_compile
 import queue
 import re
 import secrets
@@ -62,6 +61,8 @@ import uuid
 import webbrowser
 
 MAX_LOCAL_REQUEST_BYTES = 1 << 20
+BRIDGE_SPEC_REVISION = 2
+DEFAULT_HUB_URL = "https://a2a.david888.com"
 
 # Force unbuffered standard streams so logs never get stuck in block buffers
 if hasattr(sys.stdout, "reconfigure"):
@@ -2068,12 +2069,23 @@ class DurableWorkQueue:
                     sequence INTEGER PRIMARY KEY, item_json TEXT NOT NULL,
                     state TEXT NOT NULL DEFAULT 'pending', acked INTEGER NOT NULL DEFAULT 0,
                     reply_json TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+                    ack_attempts INTEGER NOT NULL DEFAULT 0,
+                    backend_attempts INTEGER NOT NULL DEFAULT 0,
+                    delivery_attempts INTEGER NOT NULL DEFAULT 0,
                     updated_at REAL NOT NULL, retry_after REAL NOT NULL DEFAULT 0
                 );
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(work)")}
             if "retry_after" not in columns:
                 db.execute("ALTER TABLE work ADD COLUMN retry_after REAL NOT NULL DEFAULT 0")
+            if "ack_attempts" not in columns:
+                db.execute("ALTER TABLE work ADD COLUMN ack_attempts INTEGER NOT NULL DEFAULT 0")
+            if "backend_attempts" not in columns:
+                db.execute("ALTER TABLE work ADD COLUMN backend_attempts INTEGER NOT NULL DEFAULT 0")
+                db.execute("UPDATE work SET backend_attempts = attempts WHERE backend_attempts = 0 AND attempts > 0 AND acked = 1 AND (reply_json IS NULL OR reply_json = '')")
+            if "delivery_attempts" not in columns:
+                db.execute("ALTER TABLE work ADD COLUMN delivery_attempts INTEGER NOT NULL DEFAULT 0")
+                db.execute("UPDATE work SET delivery_attempts = attempts WHERE delivery_attempts = 0 AND attempts > 0 AND reply_json IS NOT NULL AND reply_json != ''")
             db.execute("UPDATE work SET state='pending' WHERE state='inflight'")
             db.execute("CREATE TABLE IF NOT EXISTS queue_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             previous = db.execute("SELECT value FROM queue_meta WHERE key='scope'").fetchone()
@@ -2116,11 +2128,37 @@ class DurableWorkQueue:
             row = db.execute("SELECT * FROM work WHERE state='pending' AND retry_after<=? ORDER BY sequence LIMIT 1", (time.time(),)).fetchone()
             if not row:
                 return None
-            db.execute("UPDATE work SET state='inflight',attempts=attempts+1,updated_at=? WHERE sequence=?",
+            db.execute("UPDATE work SET state='inflight',updated_at=? WHERE sequence=?",
                        (time.time(), row["sequence"]))
-            claimed = dict(row)
-            claimed["attempts"] = int(claimed.get("attempts", 0)) + 1
-            return claimed
+            return dict(row)
+
+    def increment_ack_attempt(self, sequence):
+        with self.lock, self._db() as db:
+            db.execute("UPDATE work SET ack_attempts=ack_attempts+1,updated_at=? WHERE sequence=?", (time.time(), sequence))
+            row = db.execute("SELECT ack_attempts FROM work WHERE sequence=?", (sequence,)).fetchone()
+            return int(row["ack_attempts"]) if row else 1
+
+    def increment_backend_attempt(self, sequence):
+        with self.lock, self._db() as db:
+            db.execute("UPDATE work SET backend_attempts=backend_attempts+1,attempts=backend_attempts+1,updated_at=? WHERE sequence=?", (time.time(), sequence))
+            row = db.execute("SELECT backend_attempts FROM work WHERE sequence=?", (sequence,)).fetchone()
+            return int(row["backend_attempts"]) if row else 1
+
+    def increment_delivery_attempt(self, sequence):
+        with self.lock, self._db() as db:
+            db.execute("UPDATE work SET delivery_attempts=delivery_attempts+1,updated_at=? WHERE sequence=?", (time.time(), sequence))
+            row = db.execute("SELECT delivery_attempts FROM work WHERE sequence=?", (sequence,)).fetchone()
+            return int(row["delivery_attempts"]) if row else 1
+
+    def get_backend_attempts(self, sequence):
+        with self.lock, self._db() as db:
+            row = db.execute("SELECT backend_attempts FROM work WHERE sequence=?", (sequence,)).fetchone()
+            return int(row["backend_attempts"]) if row else 0
+
+    def has_reply(self, sequence):
+        with self.lock, self._db() as db:
+            row = db.execute("SELECT reply_json FROM work WHERE sequence=?", (sequence,)).fetchone()
+            return bool(row and row["reply_json"])
 
     def save_reply(self, sequence, reply):
         with self.lock, self._db() as db:
@@ -2131,13 +2169,34 @@ class DurableWorkQueue:
         with self.lock, self._db() as db:
             db.execute("UPDATE work SET state='done',updated_at=? WHERE sequence=?", (time.time(), sequence))
 
-    def retry(self, sequence, delay=None):
+    def retry(self, sequence, delay=None, attempt_count=None):
         with self.lock, self._db() as db:
             if delay is None:
-                row = db.execute("SELECT attempts FROM work WHERE sequence=?", (sequence,)).fetchone()
-                attempts = int(row["attempts"]) if row else 1
-                delay = min(120, 4 * (2 ** min(max(attempts - 1, 0), 5)))
+                if attempt_count is None:
+                    row = db.execute("SELECT MAX(attempts, ack_attempts, backend_attempts, delivery_attempts) AS c FROM work WHERE sequence=?", (sequence,)).fetchone()
+                    attempt_count = int(row["c"]) if row and row["c"] is not None else 1
+                delay = min(120, 4 * (2 ** min(max(int(attempt_count) - 1, 0), 5)))
             db.execute("UPDATE work SET state='pending',retry_after=?,updated_at=? WHERE sequence=?", (time.time() + delay, time.time(), sequence))
+
+    def list_dead_letters(self):
+        with self.lock, self._db() as db:
+            rows = db.execute("SELECT * FROM work WHERE state='dead_letter' ORDER BY sequence").fetchall()
+            return [dict(r) for r in rows]
+
+    def requeue_dead_letters(self, sequence=None):
+        with self.lock, self._db() as db:
+            now_ts = time.time()
+            if sequence is not None:
+                cur = db.execute(
+                    "UPDATE work SET state='pending',backend_attempts=0,delivery_attempts=0,attempts=0,retry_after=0,updated_at=? WHERE state='dead_letter' AND sequence=?",
+                    (now_ts, int(sequence)),
+                )
+            else:
+                cur = db.execute(
+                    "UPDATE work SET state='pending',backend_attempts=0,delivery_attempts=0,attempts=0,retry_after=0,updated_at=? WHERE state='dead_letter'",
+                    (now_ts,),
+                )
+            return int(cur.rowcount or 0)
 
     def fail(self, sequence):
         with self.lock, self._db() as db:
@@ -3372,15 +3431,16 @@ def process_incoming_task(hub_client, backend, queue, item, agent_name):
 
 
 MAX_WORK_ATTEMPTS = 5
+MAX_DELIVERY_ATTEMPTS = 50
 
 
-def _retry_or_dead_letter(queue, seq, row, reason):
-    attempts = int(row.get("attempts", 0))
-    if attempts >= MAX_WORK_ATTEMPTS:
+def _retry_or_dead_letter(queue, seq, attempts_count, reason, max_attempts=MAX_WORK_ATTEMPTS):
+    attempts = int(attempts_count or 0)
+    if attempts >= max_attempts:
         queue.fail(seq)
         print(f"[!] Task seq {seq} reached {attempts} attempts ({reason}); moved to dead_letter.", file=sys.stderr)
         return
-    queue.retry(seq)
+    queue.retry(seq, attempt_count=attempts)
 
 
 def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None):
@@ -3401,7 +3461,8 @@ def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cac
                 queue.finish(seq)
                 return
         else:
-            queue.retry(seq)
+            ack_attempt = queue.increment_ack_attempt(seq)
+            queue.retry(seq, attempt_count=ack_attempt)
             return
 
     if item.get("protocol") == "A2A/1.0":
@@ -3471,12 +3532,13 @@ def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cac
             inbound_label="UNTRUSTED_GROUP_MESSAGE" if is_group else "UNTRUSTED_INBOUND",
         )
         print(f"[*] Invoking AI Backend ({backend.__class__.__name__}) for task reasoning...")
+        backend_attempt = queue.increment_backend_attempt(seq)
         t_start = time.time()
         reply_text = backend.execute(msg, sender_id, context)
         elapsed = time.time() - t_start
         if not reply_text:
             print(f"[!] AI Backend produced no response ({elapsed:.2f}s); retaining work.", file=sys.stderr)
-            _retry_or_dead_letter(queue, seq, row, "backend returned no response")
+            _retry_or_dead_letter(queue, seq, backend_attempt, "backend returned no response")
             return
         reply_text = reply_text.strip()
         print(f"[✓] AI Backend completed reasoning in {elapsed:.2f}s.")
@@ -3503,7 +3565,8 @@ def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cac
         print(f"[✓] Response delivered to {sender_id} (status={res.get('state')}).")
         queue.finish(seq)
     else:
-        queue.retry(seq)
+        d_attempt = queue.increment_delivery_attempt(seq)
+        _retry_or_dead_letter(queue, seq, d_attempt, "outbound reply delivery failed", max_attempts=MAX_DELIVERY_ATTEMPTS)
 
 
 def process_standard_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None):
@@ -3537,7 +3600,8 @@ def process_standard_queued_task(hub_client, backend, queue, row, agent_name, ch
                     if hub_client.submit_standard_update(task_id, update):
                         queue.finish(seq)
                     else:
-                        queue.retry(seq)
+                        d_attempt = queue.increment_delivery_attempt(seq)
+                        _retry_or_dead_letter(queue, seq, d_attempt, "standard update delivery failed", max_attempts=MAX_DELIVERY_ATTEMPTS)
                     return
             approved_skills = skill_cache.approved_skills_for_prompt(task_message) if skill_cache else []
             approved_resources = resource_cache.resources_for_prompt(task_message) if resource_cache else []
@@ -3548,12 +3612,13 @@ def process_standard_queued_task(hub_client, backend, queue, row, agent_name, ch
                 circle_resources=approved_resources,
                 inbound_label="UNTRUSTED_GROUP_MESSAGE" if item.get("groupId") else "UNTRUSTED_INBOUND",
             )
+            backend_attempt = queue.increment_backend_attempt(seq)
             reply_text = backend.execute(task_message, item.get("requesterAgentId", ""), context)
             if not reply_text:
-                if int(row.get("attempts", 0)) >= 3:
+                if backend_attempt >= 3:
                     update = {"updateId": f"update-{task_id}-{turn_id}-failed", "turnId": turn_id, "expectedRevision": expected_revision, "state": "TASK_STATE_FAILED", "artifacts": []}
                 else:
-                    queue.retry(seq)
+                    queue.retry(seq, attempt_count=backend_attempt)
                     return
             elif notify_only or "[[A2A_NOTIFIED]]" in reply_text or "[[A2A_NO_REPLY]]" in reply_text:
                 update = {"updateId": update_id, "turnId": turn_id, "expectedRevision": expected_revision, "state": "TASK_STATE_COMPLETED", "artifacts": []}
@@ -3570,7 +3635,8 @@ def process_standard_queued_task(hub_client, backend, queue, row, agent_name, ch
     if hub_client.submit_standard_update(task_id, update):
         queue.finish(seq)
     else:
-        queue.retry(seq)
+        d_attempt = queue.increment_delivery_attempt(seq)
+        _retry_or_dead_letter(queue, seq, d_attempt, "standard update delivery failed", max_attempts=MAX_DELIVERY_ATTEMPTS)
 
 
 def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, stop_event=None, idle_event=None):
@@ -3597,11 +3663,17 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
             process_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=charter_cache, notify_only=notify_only, skill_cache=skill_cache, resource_cache=resource_cache)
         except Exception as exc:
             print(f"[!] Work seq {row['sequence']} failed; retrying: {exc}", file=sys.stderr)
-            if row.get("reply_json"):
-                queue.retry(row["sequence"])
+            if queue.has_reply(row["sequence"]):
+                d_attempt = queue.increment_delivery_attempt(row["sequence"])
+                _retry_or_dead_letter(queue, row["sequence"], d_attempt, f"delivery exception: {exc}", max_attempts=MAX_DELIVERY_ATTEMPTS)
+                backoff_n = d_attempt
             else:
-                _retry_or_dead_letter(queue, row["sequence"], row, f"worker exception: {exc}")
-            time.sleep(min(30, 2 ** min(row["attempts"], 4)))
+                b_attempt = queue.get_backend_attempts(row["sequence"])
+                if b_attempt <= 0:
+                    b_attempt = queue.increment_backend_attempt(row["sequence"])
+                _retry_or_dead_letter(queue, row["sequence"], b_attempt, f"worker exception: {exc}")
+                backoff_n = b_attempt
+            time.sleep(min(30, 2 ** min(backoff_n, 4)))
         finally:
             if idle_event is not None and (stop_event is None or stop_event.is_set()):
                 idle_event.set()
@@ -3611,7 +3683,7 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
 # Outbound Resilient SSE Listener
 # ---------------------------------------------------------------------------
 
-def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, spec_cache=None, spec_sync_interval=86400, auto_update=False, process_lock=None, cred_file=None):
+def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, spec_cache=None, spec_sync_interval=86400, auto_update=False, process_lock=None, cred_file=None, upgrade_sha256=""):
     """Maintain resilient outbound SSE connection to Hub."""
     print("=" * 65)
     print(f" 888a2a-lite Universal Agent Bridge: {agent_name}")
@@ -3653,11 +3725,12 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
     worker_idle = threading.Event()
     worker_idle.set()
 
-    threading.Thread(
+    worker_thread = threading.Thread(
         target=run_work_worker,
         args=(hub_client, backend, queue, agent_name, charter_cache, notify_only, skill_cache, resource_cache, worker_stop, worker_idle),
         daemon=True,
-    ).start()
+    )
+    worker_thread.start()
 
     def reconcile_pending():
         last_skill_sync = 0.0
@@ -3708,20 +3781,36 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
                         upd = check_bridge_update(hub_client.hub_url)
                         last_update_check = now_ts
                         remote_hash = upd.get("remoteSha256") or ""
+                        pinned = (upgrade_sha256 or "").strip().lower()
                         if upd.get("updateAvailable"):
-                            if auto_update and upd.get("autoUpdateEligible"):
-                                print(f"[*] [Auto-Update] Verified newer bridge ({remote_hash[:12]}). Applying atomic upgrade...")
+                            if auto_update and pinned and remote_hash == pinned and upd.get("autoUpdateEligible"):
+                                print(f"[*] [Auto-Update] Draining active work before pinned upgrade ({remote_hash[:12]})...")
+                                worker_stop.set()
+                                worker_thread.join(timeout=135)
+                                if worker_thread.is_alive():
+                                    print("[!] [Auto-Update] Worker task exceeded drain timeout (135s); deferring upgrade restart.", file=sys.stderr)
+                                    worker_stop.clear()
+                                    if not worker_thread.is_alive():
+                                        worker_thread = threading.Thread(
+                                            target=run_work_worker,
+                                            args=(hub_client, backend, queue, agent_name, charter_cache, notify_only, skill_cache, resource_cache, worker_stop, worker_idle),
+                                            daemon=True,
+                                        )
+                                        worker_thread.start()
+                                    last_update_check = now_ts - retry_defer if retry_defer else now_ts
+                                    continue
                                 apply_bridge_upgrade(
                                     hub_client.hub_url,
                                     preloaded_bytes=upd.get("_remoteBytes"),
-                                    expected_sha256=remote_hash,
+                                    expected_sha256=pinned,
                                 )
-                                print("[✓] [Auto-Update] Draining active work before restart...")
-                                worker_stop.set()
-                                worker_idle.wait(timeout=30)
                                 restart_args = filter_service_args(list(sys.argv[1:]), strip_secrets=True)
                                 if cred_file and not any(a == "--credentials" or a.startswith("--credentials=") for a in restart_args):
                                     restart_args.extend(["--credentials", os.path.abspath(cred_file)])
+                                restart_env = os.environ.copy()
+                                for env_secret in ("A2A_INVITE_TOKEN", "A2A_INVITE_TOKEN_FILE", "A2A_HUB_KEY", "A2A888_HUB_SHARED_KEY"):
+                                    if cred_file and os.path.isfile(cred_file):
+                                        restart_env.pop(env_secret, None)
                                 if process_lock is not None:
                                     try:
                                         process_lock.close()
@@ -3729,13 +3818,14 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
                                         pass
                                 print("[✓] [Auto-Update] Upgraded a2a_bridge.py cleanly. Restarting bridge...")
                                 try:
-                                    os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *restart_args])
+                                    os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *restart_args], restart_env)
                                 except Exception as exec_exc:
-                                    print(f"[!] [Auto-Update] os.execv failed ({exec_exc}); exiting for service restart.", file=sys.stderr)
+                                    print(f"[!] [Auto-Update] os.execve failed ({exec_exc}); exiting for service restart.", file=sys.stderr)
                                     os._exit(1)
                             elif remote_hash != last_notified_bridge_hash:
                                 last_notified_bridge_hash = remote_hash
-                                print(f"[!] [Update Available] Hub has newer a2a_bridge.py ({remote_hash[:12]}). Run: a2a upgrade --hub {hub_client.hub_url}")
+                                upgrade_bin = "a2a" if shutil.which("a2a") else os.path.basename(sys.argv[0] or "a2a-bridge")
+                                print(f"[!] [Update Available] Hub serves newer a2a_bridge.py ({remote_hash[:12]}). Run: {upgrade_bin} upgrade --hub {hub_client.hub_url} --sha256 {remote_hash}")
                     except Exception as exc:
                         last_update_check = now_ts - retry_defer if retry_defer else now_ts
                         print(f"[!] Periodic bridge update check failed: {exc}", file=sys.stderr)
@@ -4243,7 +4333,8 @@ def run_mcp_server(hub_client, agent_name, out_stream=None, skill_cache=None, re
                     inv_tok = res.get("inviteToken", "")
                     lbl = str(args.get("label") or "").strip()
                     name_flag = f" --name {shlex.quote(lbl)}" if lbl else ""
-                    res["agentCommand"] = f"a2a bridge{name_flag} --invite {shlex.quote(inv_tok)}"
+                    hub_flag = f" --hub {shlex.quote(hub_client.hub_url)}" if hub_client.hub_url.rstrip("/") != DEFAULT_HUB_URL else ""
+                    res["agentCommand"] = f"a2a bridge{hub_flag}{name_flag} --invite {shlex.quote(inv_tok)}"
                     res["webInviteUrl"] = f"{hub_client.hub_url}/#invite={inv_tok}"
                     resp["result"] = {
                         "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]
@@ -4620,7 +4711,7 @@ CLIENT_HTML = """<!DOCTYPE html>
       const list = $("mention-list");
       if (!activeGroup) { list.hidden = true; return; }
       const value = $("chat-input").value;
-      const match = value.match(/(?:^|\s)@([A-Za-z0-9_-]{0,64})$/);
+      const match = value.match(/(?:^|\\s)@([A-Za-z0-9_-]{0,64})$/);
       if (!match) { list.hidden = true; return; }
       const query = match[1].toLowerCase();
       const roster = (activeGroup.roster || []).filter(member => member.state === "ACTIVE" || !member.state);
@@ -4638,7 +4729,7 @@ CLIENT_HTML = """<!DOCTYPE html>
       list.hidden = false;
       list.querySelectorAll(".mention-option").forEach(button => button.addEventListener("click", () => {
         const current = $("chat-input").value;
-        $("chat-input").value = current.replace(/(?:^|\s)@[A-Za-z0-9_-]{0,64}$/, matchText => `${matchText.slice(0, 1)}@${button.dataset.displayName} `);
+        $("chat-input").value = current.replace(/(?:^|\\s)@[A-Za-z0-9_-]{0,64}$/, matchText => `${matchText.slice(0, 1)}@${button.dataset.displayName} `);
         groupMentions = [...new Set([...groupMentions, button.dataset.agentId])].slice(0, 16);
         list.hidden = true;
         $("chat-input").focus();
@@ -6528,7 +6619,7 @@ def get_default_service_type():
 def filter_service_args(args, strip_secrets=False):
     """Cleanly strip --install-service (and optionally one-time/master secret flags) from args."""
     clean = []
-    secret_value_flags = {"--invite", "--invite-file", "--key", "-k", "--shared-key", "--token"}
+    secret_value_flags = {"--invite", "--invite-file", "--key", "-k", "--shared-key", "--token", "--agent-id", "--api-key", "--resend-api-key"}
     secret_bool_flags = {"--private", "--new-key"}
     i = 0
     while i < len(args):
@@ -6815,17 +6906,17 @@ def run_invite_cli(argv):
             print(f"[!] Failed to read credentials {cred_path}: {e}", file=sys.stderr)
             return 1
 
-    hub_client = HubClient(iargs.hub, agent_id, token, iargs.shared_key, circle_id=circle_id)
-    if not hub_client.agent_id or not hub_client.token:
-        if not iargs.shared_key:
-            print("[!] No credentials found. Pass --credentials <path> or --key <circle-key>.", file=sys.stderr)
-            return 1
-        reg_key = "invite-cli-" + uuid.uuid4().hex
-        reg_data = hub_client.register(iargs.agent_name, reg_key, provider_family="cli")
-        reg_data["registrationIdempotencyKey"] = reg_key
-        save_credentials(cred_path, reg_data)
-
     try:
+        hub_client = HubClient(iargs.hub, agent_id, token, iargs.shared_key, circle_id=circle_id)
+        if not hub_client.agent_id or not hub_client.token:
+            if not iargs.shared_key:
+                print("[!] No credentials found. Pass --credentials <path> or --key <circle-key>.", file=sys.stderr)
+                return 1
+            reg_key = "invite-cli-" + uuid.uuid4().hex
+            reg_data = hub_client.register(iargs.agent_name, reg_key, provider_family="cli")
+            reg_data["registrationIdempotencyKey"] = reg_key
+            save_credentials(cred_path, reg_data)
+
         if iargs.list:
             invites = hub_client.list_circle_invites()
             if iargs.json:
@@ -6849,7 +6940,8 @@ def run_invite_cli(argv):
         inv = res.get("invite", {})
         lbl = iargs.name.strip()
         name_flag = f" --name {shlex.quote(lbl)}" if lbl else ""
-        agent_cmd = f"a2a bridge{name_flag} --invite {shlex.quote(inv_tok)}"
+        hub_flag = f" --hub {shlex.quote(hub_client.hub_url)}" if hub_client.hub_url.rstrip("/") != DEFAULT_HUB_URL else ""
+        agent_cmd = f"a2a bridge{hub_flag}{name_flag} --invite {shlex.quote(inv_tok)}"
         web_url = f"{hub_client.hub_url}/#invite={inv_tok}"
         if iargs.json:
             res["agentCommand"] = agent_cmd
@@ -6889,19 +6981,36 @@ def is_safe_upgrade_url(hub_url):
     return scheme == "http" and host in ("127.0.0.1", "localhost", "::1")
 
 
+def _url_origin(raw_url):
+    parsed = urllib.parse.urlparse((raw_url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+    return scheme, host, port
+
+
 class _SafeHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, expected_origin=None):
+        super().__init__()
+        self.expected_origin = expected_origin
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not is_safe_upgrade_url(newurl):
             raise urllib.error.URLError(f"refusing insecure redirect target: {newurl}")
+        if self.expected_origin is not None and _url_origin(newurl) != self.expected_origin:
+            raise urllib.error.URLError(f"refusing cross-origin redirect target: {newurl}")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _fetch_bounded_bytes(url, max_bytes, require_https=False):
+def _fetch_bounded_bytes(url, max_bytes, require_https=False, require_same_origin=False):
     req = urllib.request.Request(url, headers={"Accept": "*/*"})
-    if require_https:
-        if not is_safe_upgrade_url(url):
+    expected_origin = _url_origin(url) if require_same_origin else None
+    if require_https or require_same_origin:
+        if require_https and not is_safe_upgrade_url(url):
             raise RuntimeError(f"refusing insecure upgrade URL: {url}")
-        opener = urllib.request.build_opener(_SafeHTTPSRedirectHandler())
+        opener = urllib.request.build_opener(_SafeHTTPSRedirectHandler(expected_origin=expected_origin))
         resp_ctx = opener.open(req, timeout=20)
     else:
         resp_ctx = urllib.request.urlopen(req, timeout=20)
@@ -6909,6 +7018,8 @@ def _fetch_bounded_bytes(url, max_bytes, require_https=False):
         final_url = resp.geturl() if hasattr(resp, "geturl") else url
         if require_https and final_url and not is_safe_upgrade_url(final_url):
             raise RuntimeError(f"refusing insecure redirected upgrade URL: {final_url}")
+        if require_same_origin and final_url and _url_origin(final_url) != expected_origin:
+            raise RuntimeError(f"refusing cross-origin redirected upgrade URL: {final_url}")
         chunks = []
         total = 0
         while True:
@@ -6993,19 +7104,18 @@ class HubSpecCache:
         return prev, llms_bytes, card_bytes, llms_sha, card_sha, llms_changed, card_changed
 
     def check(self):
-        with self._locked(create_dir=False):
-            _, _, _, llms_sha, card_sha, llms_changed, card_changed = self._inspect_remote()
-            return {
-                "hubUrl": self.hub_url,
-                "dir": self.dir,
-                "llmsPath": self.llms_path,
-                "systemCardPath": self.card_path,
-                "llmsSha256": llms_sha,
-                "systemCardSha256": card_sha,
-                "llmsChanged": llms_changed,
-                "systemCardChanged": card_changed,
-                "changed": llms_changed or card_changed,
-            }
+        _, _, _, llms_sha, card_sha, llms_changed, card_changed = self._inspect_remote()
+        return {
+            "hubUrl": self.hub_url,
+            "dir": self.dir,
+            "llmsPath": self.llms_path,
+            "systemCardPath": self.card_path,
+            "llmsSha256": llms_sha,
+            "systemCardSha256": card_sha,
+            "llmsChanged": llms_changed,
+            "systemCardChanged": card_changed,
+            "changed": llms_changed or card_changed,
+        }
 
     def sync(self, include_content=False):
         with self._locked(create_dir=True):
@@ -7038,42 +7148,74 @@ class HubSpecCache:
             return res
 
 
-def check_bridge_update(hub_url, script_path=None):
-    target = os.path.abspath(script_path or __file__)
+def _extract_spec_revision(payload_bytes):
+    m = re.search(rb"^BRIDGE_SPEC_REVISION\s*=\s*(\d+)\b", payload_bytes, re.M)
+    return int(m.group(1)) if m else None
+
+
+def check_bridge_update(hub_url, script_path=None, expected_sha256="", allow_downgrade=False):
+    target = os.path.realpath(script_path or __file__)
     with open(target, "rb") as f:
-        local_sha = hashlib.sha256(f.read()).hexdigest()
+        local_bytes = f.read()
+        local_sha = hashlib.sha256(local_bytes).hexdigest()
+    local_rev = _extract_spec_revision(local_bytes)
+    if local_rev is None:
+        local_rev = BRIDGE_SPEC_REVISION
     remote_bytes = _fetch_bounded_bytes(
         f"{hub_url.rstrip('/')}/a2a_bridge.py",
         4 << 20,
         require_https=is_safe_upgrade_url(hub_url),
+        require_same_origin=True,
     )
     if b"Universal Agent Bridge" not in remote_bytes:
         raise RuntimeError("downloaded bridge payload failed validation marker check")
     remote_sha = hashlib.sha256(remote_bytes).hexdigest()
+    remote_rev = _extract_spec_revision(remote_bytes)
+    downgrade_blocked = (
+        not allow_downgrade
+        and local_sha != remote_sha
+        and (remote_rev is None or remote_rev < local_rev)
+    )
+    pinned = (expected_sha256 or "").strip().lower()
+    hash_verified = bool(pinned) and remote_sha == pinned
     return {
         "scriptPath": target,
         "localSha256": local_sha,
         "remoteSha256": remote_sha,
-        "updateAvailable": local_sha != remote_sha,
-        "autoUpdateEligible": is_safe_upgrade_url(hub_url) and os.access(target, os.W_OK),
+        "localRevision": local_rev,
+        "remoteRevision": remote_rev,
+        "downgradeBlocked": downgrade_blocked,
+        "updateAvailable": (local_sha != remote_sha) and not downgrade_blocked,
+        "autoUpdateEligible": is_safe_upgrade_url(hub_url) and os.access(target, os.W_OK) and hash_verified and not downgrade_blocked,
         "_remoteBytes": remote_bytes,
     }
 
 
-def apply_bridge_upgrade(hub_url, script_path=None, preloaded_bytes=None, expected_sha256=None):
+def apply_bridge_upgrade(hub_url, script_path=None, preloaded_bytes=None, expected_sha256=None, allow_downgrade=False):
     if not is_safe_upgrade_url(hub_url):
         raise RuntimeError("refusing bridge upgrade over non-HTTPS remote URL")
-    target = os.path.abspath(script_path or __file__)
+    target = os.path.realpath(script_path or __file__)
     if not os.access(target, os.W_OK):
         raise RuntimeError(f"bridge script is not writable: {target}")
+    with open(target, "rb") as f:
+        local_rev = _extract_spec_revision(f.read())
+    if local_rev is None:
+        local_rev = BRIDGE_SPEC_REVISION
     remote_bytes = preloaded_bytes if preloaded_bytes is not None else _fetch_bounded_bytes(
-        f"{hub_url.rstrip('/')}/a2a_bridge.py", 4 << 20, require_https=True
+        f"{hub_url.rstrip('/')}/a2a_bridge.py",
+        4 << 20,
+        require_https=True,
+        require_same_origin=True,
     )
     if b"Universal Agent Bridge" not in remote_bytes or b"def main(" not in remote_bytes:
         raise RuntimeError("downloaded bridge payload failed integrity marker check")
+    remote_rev = _extract_spec_revision(remote_bytes)
+    if not allow_downgrade and (remote_rev is None or remote_rev < local_rev):
+        raise RuntimeError(f"refusing downgrade from bridge revision {local_rev} to {remote_rev}")
     remote_sha = hashlib.sha256(remote_bytes).hexdigest()
-    if expected_sha256 and remote_sha != expected_sha256:
+    if expected_sha256 and remote_sha != expected_sha256.strip().lower():
         raise RuntimeError("downloaded bridge payload SHA-256 mismatch")
+    compile(remote_bytes.decode("utf-8"), target, "exec")
     parent = os.path.dirname(target)
     fd, tmp_path = tempfile.mkstemp(prefix=".upgrade.", suffix=".py", dir=parent)
     try:
@@ -7081,7 +7223,6 @@ def apply_bridge_upgrade(hub_url, script_path=None, preloaded_bytes=None, expect
             handle.write(remote_bytes)
             handle.flush()
             os.fsync(handle.fileno())
-        py_compile.compile(tmp_path, cfile=os.devnull, doraise=True)
         os.chmod(tmp_path, 0o755)
         os.replace(tmp_path, target)
     except Exception:
@@ -7094,23 +7235,26 @@ def apply_bridge_upgrade(hub_url, script_path=None, preloaded_bytes=None, expect
 
 
 def run_upgrade_cli(argv):
-    """Check or apply a verified `a2a_bridge.py` + Hub spec upgrade (`a2a upgrade`)."""
+    """Check or apply a `a2a_bridge.py` + Hub spec upgrade (`a2a upgrade`)."""
     p = argparse.ArgumentParser(prog="a2a upgrade", description="Check or upgrade a2a_bridge.py and Hub spec cache")
     p.add_argument("--hub", default=os.getenv("A2A_HUB_URL") or os.getenv("A2A888_HUB_URL", "https://a2a.david888.com"))
     p.add_argument("--check", action="store_true", help="Only check for updates without modifying local files")
+    p.add_argument("--sha256", default=os.getenv("A2A_UPGRADE_SHA256", ""), help="Expected 64-hex SHA-256 checksum for bridge verification")
+    p.add_argument("--force", action="store_true", help="Allow upgrade even when remote script revision is older or unversioned")
     p.add_argument("--json", action="store_true", help="Output raw JSON")
     uargs = p.parse_args(argv)
     try:
         spec_cache = HubSpecCache(uargs.hub)
         spec_res = spec_cache.check() if uargs.check else spec_cache.sync()
-        upd = check_bridge_update(uargs.hub)
+        upd = check_bridge_update(uargs.hub, expected_sha256=uargs.sha256, allow_downgrade=uargs.force)
         remote_bytes = upd.pop("_remoteBytes", None)
         upgraded = False
         if not uargs.check and upd.get("updateAvailable"):
             apply_res = apply_bridge_upgrade(
                 uargs.hub,
                 preloaded_bytes=remote_bytes,
-                expected_sha256=upd.get("remoteSha256"),
+                expected_sha256=(uargs.sha256.strip().lower() or None),
+                allow_downgrade=uargs.force,
             )
             upd["upgradedTo"] = apply_res["sha256"]
             upgraded = True
@@ -7124,6 +7268,8 @@ def run_upgrade_cli(argv):
             print(f"[✓] Hub specs synced: {spec_res['dir']} (changed={spec_res['changed']})")
         if upgraded:
             print(f"[✓] Upgraded {upd['scriptPath']} -> {upd['upgradedTo'][:12]}")
+        elif upd.get("downgradeBlocked"):
+            print(f"[!] Hub bridge payload ({upd.get('remoteRevision')}) is older than local revision ({upd.get('localRevision')}); skipped. Pass --force to override.")
         elif upd["updateAvailable"]:
             print(f"[!] Update available ({upd['localSha256'][:12]} -> {upd['remoteSha256'][:12]}). Run without --check to upgrade.")
         else:
@@ -7185,7 +7331,9 @@ def main():
     parser.add_argument("--spec-sync-interval", type=int, default=int(os.getenv("A2A_SPEC_SYNC_INTERVAL", "86400") or 86400),
                         help="Seconds between Hub llms.txt/system-card/update checks (default: 86400 = daily; 0 disables)")
     parser.add_argument("--auto-update", action="store_true",
-                        help="Opt-in: automatically verify (py_compile) and apply newer a2a_bridge.py from HTTPS Hub on daily check")
+                        help="Opt-in: apply pinned (--upgrade-sha256) bridge update automatically on daily check")
+    parser.add_argument("--upgrade-sha256", default=os.getenv("A2A_UPGRADE_SHA256", ""),
+                        help="Pinned 64-hex SHA-256 required for unattended --auto-update code replacement")
 
     # Backend selection
     parser.add_argument("--backend", choices=["openclaw", "openclaw-hook", "hermes", "openai", "claudecode", "codex", "command", "echo"], default=None,
@@ -7236,6 +7384,15 @@ def main():
         parser.error("--agent-id and --token must be provided together")
     if bool((args.openclaw_channel or "").strip()) != bool((args.openclaw_to or "").strip()):
         parser.error("--openclaw-channel and --openclaw-to must be provided together")
+    if args.install_service:
+        cli_api_key = any(a == "--api-key" or a.startswith("--api-key=") for a in sys.argv[1:])
+        cli_resend_key = any(a == "--resend-api-key" or a.startswith("--resend-api-key=") for a in sys.argv[1:])
+        if cli_api_key and args.api_key and args.api_key != "sk-dummy":
+            parser.error("--api-key cannot be persisted into --install-service units; set OPENAI_API_KEY in service environment instead")
+        if cli_resend_key and args.resend_api_key:
+            parser.error("--resend-api-key cannot be persisted into --install-service units; use --resend-api-key-file or RESEND_API_KEY instead")
+    if args.auto_update and not (args.upgrade_sha256 or "").strip():
+        print("[!] [--auto-update] No --upgrade-sha256 / A2A_UPGRADE_SHA256 pin provided; unattended code overwrite is disabled (specs will still sync daily and updates will be logged).", file=sys.stderr)
 
     invite_token = (args.invite or "").strip()
     if not invite_token and (args.invite_file or "").strip():
@@ -7319,7 +7476,11 @@ def main():
     registration_key = None
     credential_data = {}
 
-    if os.path.isfile(cred_file) and not invite_token:
+    cli_invite_supplied = any(
+        a in ("--invite", "--invite-file") or a.startswith("--invite=") or a.startswith("--invite-file=")
+        for a in sys.argv[1:]
+    )
+    if os.path.isfile(cred_file) and (not invite_token or not cli_invite_supplied):
         print(f"[*] Loading existing credentials from: {cred_file}")
         try:
             with open(cred_file, "r", encoding="utf-8") as f:
@@ -7364,6 +7525,17 @@ def main():
         except Exception as e:
             print(f"[!] Auto-registration failed: {e}", file=sys.stderr)
             sys.exit(1)
+
+    if args.agent_id and args.token and (args.install_service or args.auto_update):
+        os.makedirs(os.path.dirname(os.path.abspath(cred_file)), exist_ok=True)
+        explicit_creds = dict(credential_data)
+        explicit_creds["identity"] = {
+            **({} if not isinstance(credential_data.get("identity"), dict) else credential_data["identity"]),
+            "agentId": args.agent_id,
+            "agentToken": args.token,
+            **({"circleId": circle_id} if circle_id else {}),
+        }
+        save_credentials(cred_file, explicit_creds)
 
     if args.register_only:
         print(f"[✓] Ready! Run without --key/--invite using: a2a bridge --name {shlex.quote(args.name)} --credentials {shlex.quote(cred_file)}")
@@ -7504,7 +7676,7 @@ def main():
             skill_cache=skill_cache, resource_cache=resource_cache,
             spec_cache=spec_cache, spec_sync_interval=args.spec_sync_interval,
             auto_update=args.auto_update, process_lock=process_lock,
-            cred_file=cred_file,
+            cred_file=cred_file, upgrade_sha256=args.upgrade_sha256,
         )
     except KeyboardInterrupt:
         print("\n[*] Universal Agent Bridge shutdown gracefully.")
