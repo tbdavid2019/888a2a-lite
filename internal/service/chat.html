@@ -2024,7 +2024,8 @@
   let failedSeqs = new Set();
   let failedAckSeqs = new Set();
   let inboxSyncDegraded = false;
-  let seenGroupMsgIds = new Set();
+  let catchupInFlight = false;
+  let catchupQueue = Promise.resolve();
   let lastSeq = 0;
   let maxAckedSeq = 0;
   let sseAbort = null;
@@ -2251,13 +2252,20 @@
       return okEnvelope;
     };
     const okLs = allowLS ? persistTo(ls) : false;
+    let lsWritable = false;
+    if (allowLS && !okLs && ls) {
+      lsWritable = safeSetItem(ls, "__a2a_ls_probe", "1");
+      if (lsWritable) safeRemoveItem(ls, "__a2a_ls_probe");
+    }
     const okSs = persistTo(ss);
-    if (okLs || okSs) {
+    // Avoid splitting state across tabs in sessionStorage if shared localStorage is active/writable but rejected this key
+    const persisted = allowLS ? (okLs || (!lsWritable && okSs)) : okSs;
+    if (persisted) {
       memoryFallbackProfiles = cleanAll;
       memoryFallbackActivePid = activePid || "";
       memoryFallbackUpdatedAt = ts;
     }
-    return { persisted: okLs || okSs, okLs, okSs };
+    return { persisted, okLs, okSs };
   }
 
   function renderSavedProfilesPicker() {
@@ -2300,8 +2308,9 @@
       const all = loadProfiles(allowLS);
       delete all[pid];
       const nextActive = state.activePid === pid ? "" : state.activePid;
-      writeProfileStateUnlocked(all, nextActive, allowLS);
+      const wr = writeProfileStateUnlocked(all, nextActive, allowLS);
       renderSavedProfilesPicker();
+      return wr.persisted;
     });
   }
 
@@ -2368,8 +2377,14 @@
       return ok;
     };
     const okLs = allowLS ? persistHist(ls) : false;
+    let lsWritable = false;
+    if (allowLS && !okLs && ls) {
+      lsWritable = safeSetItem(ls, "__a2a_ls_probe", "1");
+      if (lsWritable) safeRemoveItem(ls, "__a2a_ls_probe");
+    }
     const okSs = persistHist(ss);
-    if (okLs || okSs) {
+    const persisted = allowLS ? (okLs || (!lsWritable && okSs)) : okSs;
+    if (persisted) {
       memoryFallbackHistory[k] = cloneHistoryObj(store);
       memoryFallbackHistoryTs[k] = ts;
       return true;
@@ -2572,7 +2587,7 @@
     failedSeqs = new Set();
     failedAckSeqs = new Set();
     inboxSyncDegraded = false;
-    seenGroupMsgIds = new Set();
+    catchupInFlight = false;
     lastSeq = 0;
     maxAckedSeq = 0;
 
@@ -2927,7 +2942,9 @@
               if (prof._durablyShared) {
                 setStatus("connect-status", "已成功連線！", "ok");
               } else {
-                setStatus("connect-status", "已成功連線（目前僅以分頁 sessionStorage 暫存憑證；關閉分頁前建議點擊左側「複製憑證」備份）。", "warn");
+                const warnMsg = "已連線（目前僅以分頁 sessionStorage 暫存憑證；關閉分頁前建議點擊左側「複製憑證」備份）。";
+                setStatus("connect-status", warnMsg, "warn");
+                setStatus("composer-status", warnMsg, "warn");
               }
             });
           } catch (invErr) {
@@ -2970,7 +2987,9 @@
           if (prof._persisted) {
             setStatus("connect-status", "已成功連線！", "ok");
           } else {
-            setStatus("connect-status", "已連線！但瀏覽器儲存空間無法寫入，重整後憑證將遺失，請立即複製備份。", "warn");
+            const warnMsg = "已連線！但瀏覽器儲存空間無法寫入，重整後憑證將遺失，請立即點擊左側「複製憑證」備份。";
+            setStatus("connect-status", warnMsg, "warn");
+            setStatus("composer-status", warnMsg, "warn");
           }
         }
       } else {
@@ -2991,7 +3010,13 @@
           note,
         });
         await connectWithSession(prof);
-        setStatus("connect-status", "憑證驗證成功！", "ok");
+        if (prof._persisted) {
+          setStatus("connect-status", "憑證驗證成功！", "ok");
+        } else {
+          const warnMsg = "已連線！但瀏覽器儲存空間無法寫入，重整後憑證將遺失，請立即點擊左側「複製憑證」備份。";
+          setStatus("connect-status", warnMsg, "warn");
+          setStatus("composer-status", warnMsg, "warn");
+        }
       }
     } catch (err) {
       setStatus("connect-status", err.message || "連線失敗", "error");
@@ -3308,22 +3333,21 @@
       }
       if (expectedEpoch !== sessionEpoch || session !== current) return;
       await withNamedLock(`a2a_history_lock_${k}`, (usedLock) => {
+        if (expectedEpoch !== sessionEpoch || session !== current) return;
         const latestStore = loadHistory(current);
         const existing = latestStore[tKey] || [];
         const merged = new Map(existing.map((m) => [m.dedupKey, m]));
         fetchedById.forEach((v, dk) => merged.set(dk, v));
-        const retained = Array.from(merged.values()).slice(-200);
+        const sortChrono = (a, b) => {
+          const idA = typeof a.dedupKey === "string" && a.dedupKey.startsWith("gm:") ? Number(a.dedupKey.slice(3)) : NaN;
+          const idB = typeof b.dedupKey === "string" && b.dedupKey.startsWith("gm:") ? Number(b.dedupKey.slice(3)) : NaN;
+          if (Number.isFinite(idA) && Number.isFinite(idB) && idA !== idB) return idA - idB;
+          return (Date.parse(a.createdAt || "") || 0) - (Date.parse(b.createdAt || "") || 0);
+        };
+        const retained = Array.from(merged.values()).sort(sortChrono).slice(-200);
         const retainedClean = retained.map(({ _gmId, ...entry }) => entry);
         latestStore[tKey] = retainedClean;
-        if (saveHistoryUnlocked(latestStore, current, usedLock)) {
-          retained.forEach((m) => {
-            if (m._gmId != null) trackBounded(seenGroupMsgIds, m._gmId);
-            else if (typeof m.dedupKey === "string" && m.dedupKey.startsWith("gm:")) {
-              const parsedId = m.dedupKey.slice(3);
-              if (parsedId) trackBounded(seenGroupMsgIds, Number(parsedId) || parsedId);
-            }
-          });
-        }
+        saveHistoryUnlocked(latestStore, current, usedLock);
       });
     } catch (err) {
       if (expectedEpoch === sessionEpoch) setStatus("composer-status", `載入群組歷史失敗：${err.message}`, "error");
@@ -3471,24 +3495,19 @@
     if (item.groupId) {
       targetThread = `group:${item.groupId}`;
       const gmId = item.groupMessageId;
-      if (gmId && seenGroupMsgIds.has(gmId)) {
-        persisted = true;
-      } else {
-        const store = loadHistory(current);
-        const existing = store[targetThread] || [];
-        const dk = gmId ? `gm:${gmId}` : `seq:${seq}`;
-        shouldNotify = !existing.some((m) => m.dedupKey === dk);
-        persisted = await appendLocalMessage(targetThread, {
-          dedupKey: dk,
-          fromSelf: item.requesterAgentId === current.agentId,
-          senderId: item.requesterAgentId,
-          senderName: peerLabel(item.requesterAgentId),
-          text: item.message,
-          createdAt: item.createdAt,
-          state: `SEQ #${seq}`,
-        }, current);
-        if (gmId && persisted) trackBounded(seenGroupMsgIds, gmId);
-      }
+      const store = loadHistory(current);
+      const existing = store[targetThread] || [];
+      const dk = gmId ? `gm:${gmId}` : `seq:${seq}`;
+      shouldNotify = !existing.some((m) => m.dedupKey === dk);
+      persisted = await appendLocalMessage(targetThread, {
+        dedupKey: dk,
+        fromSelf: item.requesterAgentId === current.agentId,
+        senderId: item.requesterAgentId,
+        senderName: peerLabel(item.requesterAgentId),
+        text: item.message,
+        createdAt: item.createdAt,
+        state: `SEQ #${seq}`,
+      }, current);
     } else {
       const peerId = item.requesterAgentId;
       targetThread = `peer:${peerId}`;
@@ -3506,6 +3525,8 @@
         state: `ACK #${seq}`,
       }, current);
     }
+
+    if (expectedEpoch !== sessionEpoch || session !== current) return;
 
     if (!persisted) {
       failedSeqs.add(seq);
@@ -3527,7 +3548,7 @@
       failedSeqs.delete(completedSeq);
       failedAckSeqs.delete(completedSeq);
       if (completedSeq > maxAckedSeq) maxAckedSeq = completedSeq;
-      if (inboxSyncDegraded) return;
+      if (inboxSyncDegraded || catchupInFlight) return;
       if (failedSeqs.size === 0) {
         if (maxAckedSeq > lastSeq) lastSeq = maxAckedSeq;
       } else {
@@ -3556,48 +3577,57 @@
   }
 
   async function catchupInbox(expectedEpoch = sessionEpoch) {
-    if (!session || expectedEpoch !== sessionEpoch) return;
-    const current = session;
-    const startCursor = lastSeq;
-    let cursor = startCursor;
-    const returnedSeqs = new Set();
-    let syncOk = true;
-    try {
-      while (expectedEpoch === sessionEpoch && session === current) {
-        const data = await hubFetch(`/hub/v1/agents/${encodeURIComponent(current.agentId)}/inbox?afterSequence=${cursor}&limit=100`, {}, current);
-        if (expectedEpoch !== sessionEpoch || session !== current) return;
-        const items = data.items || [];
-        if (!items.length) break;
-        let maxBatchSeq = cursor;
-        for (const item of items) {
-          if (typeof item.sequence === "number") {
-            returnedSeqs.add(item.sequence);
-            if (item.sequence > maxBatchSeq) maxBatchSeq = item.sequence;
+    const runCatchup = async () => {
+      if (!session || expectedEpoch !== sessionEpoch) return;
+      const current = session;
+      const startCursor = lastSeq;
+      let cursor = startCursor;
+      const preLoopFailedAckSeqs = new Set(failedAckSeqs);
+      const returnedSeqs = new Set();
+      let syncOk = true;
+      catchupInFlight = true;
+      try {
+        while (expectedEpoch === sessionEpoch && session === current) {
+          const data = await hubFetch(`/hub/v1/agents/${encodeURIComponent(current.agentId)}/inbox?afterSequence=${cursor}&limit=100`, {}, current);
+          if (expectedEpoch !== sessionEpoch || session !== current) return;
+          const items = data.items || [];
+          if (!items.length) break;
+          let maxBatchSeq = cursor;
+          for (const item of items) {
+            if (typeof item.sequence === "number") {
+              returnedSeqs.add(item.sequence);
+              if (item.sequence > maxBatchSeq) maxBatchSeq = item.sequence;
+            }
+            await handleIncomingItem(item, expectedEpoch);
           }
-          await handleIncomingItem(item, expectedEpoch);
+          if (maxBatchSeq <= cursor) break;
+          cursor = maxBatchSeq;
         }
-        if (maxBatchSeq <= cursor) break;
-        cursor = maxBatchSeq;
+      } catch {
+        syncOk = false;
+        if (expectedEpoch === sessionEpoch && session === current) inboxSyncDegraded = true;
+      } finally {
+        if (expectedEpoch === sessionEpoch && session === current) catchupInFlight = false;
       }
-    } catch {
-      syncOk = false;
-      if (expectedEpoch === sessionEpoch && session === current) inboxSyncDegraded = true;
-    }
-    if (syncOk && expectedEpoch === sessionEpoch && session === current) {
-      inboxSyncDegraded = false;
-      // If an earlier ACK succeeded on Hub before response loss, a clean Poll from <= seq omits it
-      failedAckSeqs.forEach((s) => {
-        if (s > startCursor && !returnedSeqs.has(s)) {
-          failedAckSeqs.delete(s);
-          failedSeqs.delete(s);
-          trackBounded(ackedSeqs, s);
-          if (s > maxAckedSeq) maxAckedSeq = s;
+      if (syncOk && expectedEpoch === sessionEpoch && session === current) {
+        inboxSyncDegraded = false;
+        // Clear only ACKs that already existed before this sweep when omitted by a clean Poll from <= seq
+        preLoopFailedAckSeqs.forEach((s) => {
+          if (s > startCursor && !returnedSeqs.has(s)) {
+            failedAckSeqs.delete(s);
+            failedSeqs.delete(s);
+            trackBounded(ackedSeqs, s);
+            if (s > maxAckedSeq) maxAckedSeq = s;
+          }
+        });
+        if (failedSeqs.size === 0 && maxAckedSeq > lastSeq) {
+          lastSeq = maxAckedSeq;
         }
-      });
-      if (failedSeqs.size === 0 && maxAckedSeq > lastSeq) {
-        lastSeq = maxAckedSeq;
       }
-    }
+    };
+    const nextRun = catchupQueue.catch(() => {}).then(runCatchup);
+    catchupQueue = nextRun.catch(() => {});
+    return await nextRun;
   }
 
   async function startSSE(expectedEpoch = sessionEpoch) {
@@ -3767,7 +3797,6 @@
           createdAt: gm.createdAt || new Date().toISOString(),
           state: "SENT",
         }, current);
-        if (gmId != null && localSaved) trackBounded(seenGroupMsgIds, gmId);
       }
       pendingSend = null;
       if (myEpoch === sessionEpoch && session === current) {
@@ -3933,10 +3962,16 @@
     const pid = $("saved-profile-select").value;
     if (!pid) return;
     const wasCurrent = session && session.profileId === pid;
-    await removeProfile(pid);
+    const removedOk = await removeProfile(pid);
     if (wasCurrent) {
       resetChatURL();
-      resetDisconnectedUI("已移除該本機憑證。", "ok");
+      if (removedOk) {
+        resetDisconnectedUI("已移除該本機憑證。", "ok");
+      } else {
+        resetDisconnectedUI("無法寫入瀏覽器儲存空間，已中斷目前連線但重整後舊憑證可能仍存在。", "warn");
+      }
+    } else if (!removedOk) {
+      setStatus("connect-status", "無法寫入瀏覽器儲存空間，舊憑證可能未被清除。", "warn");
     }
   });
 
@@ -5161,7 +5196,13 @@
       note: ident.circleId && ident.circleId !== "public" ? "Passkey 私密圈" : "Passkey",
     });
     await connectWithSession(prof);
-    setStatus("connect-status", "Passkey 登入成功！", "ok");
+    if (prof._persisted) {
+      setStatus("connect-status", "Passkey 登入成功！", "ok");
+    } else {
+      const warnMsg = "Passkey 已登入！但瀏覽器儲存空間無法寫入，重整後憑證將遺失，請立即點擊左側「複製憑證」備份。";
+      setStatus("connect-status", warnMsg, "warn");
+      setStatus("composer-status", warnMsg, "warn");
+    }
   }
 
   async function initializePasskeyConditionalUI() {
