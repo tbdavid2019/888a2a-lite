@@ -2056,6 +2056,7 @@
   let volatileUnackedSeqs = new Set();
   let inboxSyncDegraded = false;
   let catchupInFlight = false;
+  let catchupGeneration = 0;
   let catchupQueue = Promise.resolve();
   let lastSeq = 0;
   let maxAckedSeq = 0;
@@ -2362,6 +2363,7 @@
 
   async function setActiveProfile(pid, opts = {}) {
     return await withNamedLock("a2a_profile_state_lock_v1", async (usedLock) => {
+      if (typeof opts.shouldProceed === "function" && !opts.shouldProceed()) return false;
       const allowLS = usedLock && canUseSharedLS() && opts.allowLS !== false;
       const all = loadProfiles(allowLS);
       if (!all[pid]) return false;
@@ -2457,8 +2459,13 @@
       const meta = loadHistoryWithMeta(targetSession, false);
       const store = meta.data;
       const list = store[threadKey] || [];
-      if (entry.dedupKey && list.some((m) => m.dedupKey === entry.dedupKey)) {
-        return { persisted: true, inserted: false, durable: meta.durable };
+      const alreadyInStore = Boolean(entry.dedupKey && list.some((m) => m.dedupKey === entry.dedupKey));
+      if (alreadyInStore) {
+        if (meta.durable || !usedLock || !canUseSharedLS() || targetSession?._allowLS === false) {
+          return { persisted: true, inserted: false, durable: meta.durable };
+        }
+        const promoted = saveHistoryUnlocked(store, targetSession, usedLock);
+        return { persisted: true, inserted: false, durable: promoted.durable };
       }
       list.push(entry);
       if (list.length > 200) list.splice(0, list.length - 200);
@@ -2542,6 +2549,7 @@
     if (sseAbort) { sseAbort.abort(); sseAbort = null; }
     if (catchupAbort) { catchupAbort.abort(); catchupAbort = null; }
     catchupInFlight = false;
+    catchupGeneration += 1;
     catchupQueue = Promise.resolve();
     sendInFlight = false;
     if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
@@ -2750,7 +2758,7 @@
         refreshRosterAndGroups(myEpoch).catch(() => {});
         refreshCircleResources(myEpoch).catch(() => {});
         refreshCircleSkills(myEpoch).catch(() => {});
-        if (inboxSyncDegraded || failedSeqs.size > 0) {
+        if (!catchupInFlight) {
           catchupInbox(myEpoch).catch(() => {});
         }
       }
@@ -3403,7 +3411,10 @@
     if (prevKey && prevKey !== nextKey) {
       draftsByThread.set(prevKey, input.value);
     }
-    if (!prevKey || prevKey !== nextKey) {
+    if (prevKey && prevKey !== nextKey) {
+      input.value = draftsByThread.get(nextKey) || "";
+      hideMentionPopover();
+    } else if (!prevKey && draftsByThread.has(nextKey)) {
       input.value = draftsByThread.get(nextKey) || "";
       hideMentionPopover();
     }
@@ -3647,7 +3658,10 @@
     const current = session;
     const seq = item.sequence;
     const sseGap = fromSSE && seq > maxDeliveredSeq + 1;
-    if (sseGap) inboxSyncDegraded = true;
+    if (sseGap) {
+      catchupGeneration += 1;
+      inboxSyncDegraded = true;
+    }
 
     // 1. Persist locally FIRST before acknowledging on Hub
     let persisted = false;
@@ -3711,8 +3725,9 @@
     }
 
     if (!durable) {
-      trackBounded(volatileUnackedSeqs, seq);
-      if ((activeChat && targetThread === `${activeChat.type}:${activeChat.id}`) || !activeChat) {
+      const firstVolatile = !volatileUnackedSeqs.has(seq);
+      volatileUnackedSeqs.add(seq);
+      if (firstVolatile && ((activeChat && targetThread === `${activeChat.type}:${activeChat.id}`) || !activeChat)) {
         setStatus("composer-status", "目前僅於分頁暫存（localStorage 停用或無 Web Locks），私訊暫不對 Hub 簽收以免關閉分頁後遺失。", "warn");
       }
       if (sseGap) void catchupInbox(expectedEpoch).catch(() => {});
@@ -3765,10 +3780,12 @@
     const runCatchup = async () => {
       if (!session || expectedEpoch !== sessionEpoch) return;
       const current = session;
+      const preSweepGen = catchupGeneration;
       const startCursor = lastSeq;
       let cursor = startCursor;
       let highestBatchSeq = cursor;
       const preLoopFailedAckSeqs = new Set(failedAckSeqs);
+      const preLoopVolatileSeqs = new Set(volatileUnackedSeqs);
       const returnedSeqs = new Set();
       let syncOk = true;
       const myCatchupCtrl = new AbortController();
@@ -3801,7 +3818,7 @@
         if (catchupAbort === myCatchupCtrl) catchupAbort = null;
         if (expectedEpoch === sessionEpoch && session === current) catchupInFlight = false;
       }
-      if (syncOk && expectedEpoch === sessionEpoch && session === current) {
+      if (syncOk && expectedEpoch === sessionEpoch && session === current && preSweepGen === catchupGeneration) {
         inboxSyncDegraded = false;
         const confirmedSeq = Math.max(highestBatchSeq, maxAckedSeq);
         if (confirmedSeq > maxDeliveredSeq) maxDeliveredSeq = confirmedSeq;
@@ -3810,6 +3827,13 @@
           if (s > startCursor && !returnedSeqs.has(s)) {
             failedAckSeqs.delete(s);
             failedSeqs.delete(s);
+            trackBounded(ackedSeqs, s);
+            if (s > maxAckedSeq) maxAckedSeq = s;
+          }
+        });
+        preLoopVolatileSeqs.forEach((s) => {
+          if (s > startCursor && !returnedSeqs.has(s)) {
+            volatileUnackedSeqs.delete(s);
             trackBounded(ackedSeqs, s);
             if (s > maxAckedSeq) maxAckedSeq = s;
           }
@@ -4012,7 +4036,7 @@
         if (onSameChat) renderChatArea();
       }
     } catch (err) {
-      if (myEpoch === sessionEpoch) {
+      if (myEpoch === sessionEpoch && session === current && activeChat && `${activeChat.type}:${activeChat.id}` === tKey) {
         setStatus("composer-status", `${err.message || "傳送失敗"}（再按一次送出將沿用相同冪等鍵重試）`, "error");
       }
     } finally {
@@ -4155,10 +4179,13 @@
     const pid = $("saved-profile-select").value;
     const prof = loadProfiles()[pid];
     if (!prof) return;
+    const switchEpoch = sessionEpoch + 1;
     try {
       const ok = await connectInteractiveSession(prof);
-      if (ok && session?.profileId === pid) {
-        await setActiveProfile(pid);
+      if (ok && sessionEpoch === switchEpoch && session?.profileId === pid) {
+        await setActiveProfile(pid, {
+          shouldProceed: () => sessionEpoch === switchEpoch && session?.profileId === pid,
+        });
       }
     } catch (err) {
       handleInteractiveConnectError(err, "切換失敗");
@@ -5514,12 +5541,17 @@
         delBtn.style.cssText = "padding:4px 8px;font-size:12px;flex-shrink:0;";
         delBtn.textContent = "移除";
         delBtn.addEventListener("click", async () => {
+          const delEpoch = sessionEpoch;
+          const delSession = session;
+          if (!delSession) return;
           try {
-            await hubFetch(`/hub/v1/passkeys/${encodeURIComponent(pk.credentialId)}`, { method: "DELETE" }, session);
+            await hubFetch(`/hub/v1/passkeys/${encodeURIComponent(pk.credentialId)}`, { method: "DELETE" }, delSession);
+            if (delEpoch !== sessionEpoch || session !== delSession) return;
             $("passkey-modal-status").textContent = "已移除 Passkey。";
             try {
               await refreshPasskeysList(true);
             } catch (refreshErr) {
+              if (delEpoch !== sessionEpoch || session !== delSession) return;
               if (refreshErr && refreshErr.status === 401) {
                 $("passkey-modal").close();
                 resetDisconnectedUI("已移除目前裝置使用的 Passkey，請重新登入。", "ok");
@@ -5528,6 +5560,7 @@
               throw refreshErr;
             }
           } catch (err) {
+            if (delEpoch !== sessionEpoch || session !== delSession) return;
             $("passkey-modal-status").textContent = err.message || "移除失敗";
           }
         });
@@ -5543,6 +5576,8 @@
 
   async function registerNewPasskey() {
     if (!session) return;
+    const myEpoch = sessionEpoch;
+    const current = session;
     const btn = $("btn-register-passkey");
     btn.disabled = true;
     setModalFeedback("passkey-modal-status", "正在啟動裝置 Passkey 驗證...");
@@ -5551,12 +5586,14 @@
       const optData = await hubFetch("/hub/v1/passkeys/register/options", {
         method: "POST",
         body: JSON.stringify({ promotion: false, label }),
-      }, session);
+      }, current);
+      if (myEpoch !== sessionEpoch || session !== current) return;
       const publicKey = parseCreationOptionsCompat(optData.publicKey);
       let cred;
       try {
         cred = await navigator.credentials.create({ publicKey });
       } catch (err) {
+        if (myEpoch !== sessionEpoch || session !== current) return;
         if (err && err.name === "InvalidStateError") {
           setModalFeedback("passkey-modal-status", "此裝置／密碼管理器已經綁定過這個身分的 Passkey。", "error");
         } else if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) {
@@ -5568,7 +5605,7 @@
         }
         return;
       }
-      if (!cred) return;
+      if (!cred || myEpoch !== sessionEpoch || session !== current) return;
       const encoded = serializeCredentialCompat(cred);
       let signaledUnknown = false;
       const signalOrphaned = async () => {
@@ -5585,8 +5622,8 @@
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Agent-ID": session.agentId,
-          "Authorization": `Bearer ${session.token}`,
+          "X-Agent-ID": current.agentId,
+          "Authorization": `Bearer ${current.token}`,
         },
         body: JSON.stringify({ challengeId: optData.challengeId, label, credential: encoded }),
       });
@@ -5597,11 +5634,14 @@
         const errData = await res.json().catch(() => ({}));
         throw new Error((errData.error && errData.error.message) || `HTTP ${res.status}`);
       }
+      if (myEpoch !== sessionEpoch || session !== current) return;
       $("passkey-label-input").value = "";
       setModalFeedback("passkey-modal-status", "✓ Passkey 綁定成功！已列入下方清單，日後不需 Circle Key 即可一鍵登入。", "ok");
       await refreshPasskeysList();
     } catch (err) {
-      setModalFeedback("passkey-modal-status", err.message || "Passkey 綁定失敗", "error");
+      if (myEpoch === sessionEpoch && session === current) {
+        setModalFeedback("passkey-modal-status", err.message || "Passkey 綁定失敗", "error");
+      }
     } finally {
       btn.disabled = false;
     }
