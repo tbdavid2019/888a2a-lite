@@ -282,8 +282,27 @@ func (service *Service) RenewGroupSecretary(ctx context.Context, agentID, token,
 	if leaseSeconds < 30 || leaseSeconds > 86400 {
 		return hub.GroupSecretary{}, fmt.Errorf("%w: secretary lease is invalid", ErrValidation)
 	}
-	now := service.now().UTC()
-	secretary, err := service.store.GroupSecretaries().RenewGroupSecretary(ctx, service.config.HubID, member.CircleID, groupID, agentID, epoch, now.Add(time.Duration(leaseSeconds)*time.Second))
+	var secretary hub.GroupSecretary
+	err = service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		if aErr := service.verifyTxActiveAgent(ctx, tx, agentID); aErr != nil {
+			return aErr
+		}
+		freshGroup, gErr := tx.Groups().FindGroup(ctx, groupID)
+		if gErr != nil {
+			return gErr
+		}
+		if !freshGroup.IsActive() || freshGroup.CircleID != member.CircleID {
+			return ErrGroupUnavailable
+		}
+		freshMember, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
+		if mErr != nil || !freshMember.IsActive() || freshMember.CircleID != freshGroup.CircleID {
+			return ErrForbidden
+		}
+		now := service.now().UTC()
+		var rErr error
+		secretary, rErr = tx.GroupSecretaries().RenewGroupSecretary(ctx, service.config.HubID, freshGroup.CircleID, groupID, agentID, epoch, now.Add(time.Duration(leaseSeconds)*time.Second))
+		return rErr
+	})
 	if err == nil {
 		service.audit(ctx, hub.Event{Type: hub.EventGroupSecretaryRenewed, CircleID: member.CircleID, ActorAgentID: agentID, TargetAgentID: groupID, Details: map[string]any{"groupId": groupID, "epoch": epoch}})
 	}
@@ -295,13 +314,29 @@ func (service *Service) RevokeGroupSecretary(ctx context.Context, agentID, token
 	if err != nil {
 		return err
 	}
-	if !member.CanManageMembers() {
-		sec, secErr := service.store.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, member.CircleID, groupID)
-		if secErr != nil || sec.State != hub.SecretaryActive || sec.AgentID != agentID {
+	err = service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		if aErr := service.verifyTxActiveAgent(ctx, tx, agentID); aErr != nil {
+			return aErr
+		}
+		freshGroup, gErr := tx.Groups().FindGroup(ctx, groupID)
+		if gErr != nil {
+			return gErr
+		}
+		if !freshGroup.IsActive() || freshGroup.CircleID != member.CircleID {
+			return ErrGroupUnavailable
+		}
+		freshMember, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
+		if mErr != nil || !freshMember.IsActive() || freshMember.CircleID != freshGroup.CircleID {
 			return ErrForbidden
 		}
-	}
-	err = service.store.GroupSecretaries().RevokeGroupSecretary(ctx, service.config.HubID, member.CircleID, groupID, epoch, service.now().UTC())
+		if !freshMember.CanManageMembers() {
+			sec, secErr := tx.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, freshGroup.CircleID, groupID)
+			if secErr != nil || sec.State != hub.SecretaryActive || sec.AgentID != agentID {
+				return ErrForbidden
+			}
+		}
+		return tx.GroupSecretaries().RevokeGroupSecretary(ctx, service.config.HubID, freshGroup.CircleID, groupID, epoch, service.now().UTC())
+	})
 	if err == nil {
 		service.audit(ctx, hub.Event{Type: hub.EventGroupSecretaryRevoked, CircleID: member.CircleID, ActorAgentID: agentID, TargetAgentID: groupID, Details: map[string]any{"groupId": groupID, "epoch": epoch}})
 	}
@@ -629,7 +664,23 @@ func (service *Service) TransferOwnership(ctx context.Context, agentID, token, g
 	if actor.Role != hub.GroupRoleOwner {
 		return ErrForbidden
 	}
-	err = service.store.Groups().TransferOwnership(ctx, groupID, agentID, targetAgentID)
+	err = service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		if aErr := service.verifyTxActiveAgent(ctx, tx, agentID); aErr != nil {
+			return aErr
+		}
+		freshGroup, gErr := tx.Groups().FindGroup(ctx, groupID)
+		if gErr != nil {
+			return gErr
+		}
+		if !freshGroup.IsActive() || freshGroup.CircleID != actor.CircleID || freshGroup.OwnerAgentID != agentID {
+			return ErrForbidden
+		}
+		freshActor, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
+		if mErr != nil || !freshActor.IsActive() || freshActor.Role != hub.GroupRoleOwner {
+			return ErrForbidden
+		}
+		return tx.Groups().TransferOwnership(ctx, groupID, agentID, targetAgentID)
+	})
 	if err == nil {
 		service.audit(ctx, hub.Event{Type: hub.EventGroupOwnershipTransferred, ActorAgentID: agentID, TargetAgentID: targetAgentID, Details: map[string]any{"groupId": groupID}})
 	}
@@ -740,11 +791,26 @@ func (service *Service) GroupHistory(ctx context.Context, agentID, token, groupI
 func (service *Service) verifyTxActiveAgent(ctx context.Context, tx store.TxStore, agentID string) error {
 	agent, err := tx.Agents().FindAgent(ctx, agentID)
 	if err != nil {
-		return ErrUnauthenticated
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrUnauthenticated
+		}
+		return err
 	}
 	state := agent.StateAt(service.now().UTC())
 	if state == hub.AgentStateExpired || state == hub.AgentStateRevoked {
 		return ErrUnauthenticated
+	}
+	if service.circleResolver.Mode() == circle.ModeMulti {
+		circleRecord, circleErr := tx.Circles().FindCircle(ctx, agent.CircleID)
+		if circleErr != nil {
+			if errors.Is(circleErr, store.ErrNotFound) {
+				return ErrCircleDisabled
+			}
+			return circleErr
+		}
+		if circleRecord.State == hub.CircleStateDisabled {
+			return ErrCircleDisabled
+		}
 	}
 	return nil
 }
@@ -817,7 +883,7 @@ func (service *Service) mergeSecretaryWindowMessages(ctx context.Context, tx sto
 		}
 		belowCutoff := 0
 		for id := range byID {
-			if id <= w.cutoff {
+			if id > afterID && id <= w.cutoff {
 				belowCutoff++
 			}
 		}
@@ -844,13 +910,35 @@ func (service *Service) SendGroupMessage(ctx context.Context, agentID, token, gr
 	if err != nil {
 		return hub.GroupMessage{}, false, err
 	}
-	senderAgent, agErr := service.store.Agents().FindAgent(ctx, agentID)
-	triggerAuthorized := agErr == nil && isAuthorizedMeetingTrigger(member, senderAgent)
-	message, duplicate, err := service.store.Groups().SendGroupMessage(ctx, hub.GroupMessage{
-		HubID: service.config.HubID, CircleID: member.CircleID, GroupID: groupID, SenderAgentID: agentID,
-		ContextID: strings.TrimSpace(input.ContextID), IdempotencyKey: input.IdempotencyKey,
-		Message: input.Message, Trust: "UNTRUSTED_DATA", TriggerAuthorized: triggerAuthorized, CreatedAt: service.now().UTC(),
-	}, service.maxGroupFanout())
+	var (
+		message   hub.GroupMessage
+		duplicate bool
+	)
+	err = service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		if aErr := service.verifyTxActiveAgent(ctx, tx, agentID); aErr != nil {
+			return aErr
+		}
+		freshGroup, gErr := tx.Groups().FindGroup(ctx, groupID)
+		if gErr != nil {
+			return gErr
+		}
+		if !freshGroup.IsActive() || freshGroup.CircleID != member.CircleID {
+			return ErrGroupUnavailable
+		}
+		freshMember, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
+		if mErr != nil || !freshMember.IsActive() || freshMember.CircleID != freshGroup.CircleID {
+			return ErrForbidden
+		}
+		senderAgent, agErr := tx.Agents().FindAgent(ctx, agentID)
+		triggerAuthorized := agErr == nil && isAuthorizedMeetingTrigger(freshMember, senderAgent)
+		var sErr error
+		message, duplicate, sErr = tx.Groups().SendGroupMessage(ctx, hub.GroupMessage{
+			HubID: service.config.HubID, CircleID: freshGroup.CircleID, GroupID: groupID, SenderAgentID: agentID,
+			ContextID: strings.TrimSpace(input.ContextID), IdempotencyKey: input.IdempotencyKey,
+			Message: input.Message, Trust: "UNTRUSTED_DATA", TriggerAuthorized: triggerAuthorized, CreatedAt: service.now().UTC(),
+		}, service.maxGroupFanout())
+		return sErr
+	})
 	if err == nil {
 		eventType := hub.EventGroupMessageQueued
 		if duplicate {

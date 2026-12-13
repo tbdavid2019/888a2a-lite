@@ -4889,7 +4889,17 @@
             circleSkillExpectedVer = Number(full.version || s.version || 0);
             $("chat-skill-slug").value = full.slug;
             $("chat-skill-slug").readOnly = true;
-            $("chat-skill-ttl").value = full.ttlSeconds ? String(full.ttlSeconds) : "";
+            const ttlSel = $("chat-skill-ttl");
+            Array.from(ttlSel.querySelectorAll('option[data-custom-ttl="1"]')).forEach(opt => opt.remove());
+            const ttlStr = full.ttlSeconds ? String(full.ttlSeconds) : "";
+            if (ttlStr && !Array.from(ttlSel.options).some(opt => opt.value === ttlStr)) {
+              const customOpt = document.createElement("option");
+              customOpt.value = ttlStr;
+              customOpt.textContent = `${ttlStr}s`;
+              customOpt.dataset.customTtl = "1";
+              ttlSel.appendChild(customOpt);
+            }
+            ttlSel.value = ttlStr;
             $("chat-skill-content").value = full.content || "";
             $("skill-editor-card").classList.remove("hidden");
           } catch (err) {

@@ -1429,7 +1429,12 @@ def redact_secrets(text):
 _ORIG_URLOPEN = urllib.request.urlopen
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
 def _is_forbidden_ip_obj(ip):
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _is_forbidden_ip_obj(ip.ipv4_mapped)
     return (
         ip.is_private
         or ip.is_loopback
@@ -1437,6 +1442,7 @@ def _is_forbidden_ip_obj(ip):
         or ip.is_reserved
         or ip.is_multicast
         or ip.is_unspecified
+        or (isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET)
     )
 
 
@@ -1554,6 +1560,10 @@ def _safe_outbound_urlopen(req, host_allowlist=None, allow_insecure=False, timeo
 
     class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req_inner, fp, code, msg, headers, newurl):
+            if req_inner.get_method() != "GET" and code in (301, 302, 303):
+                raise urllib.error.HTTPError(
+                    newurl, code, f"Refusing lossy HTTP {code} redirect on {req_inner.get_method()} export request", headers, fp,
+                )
             new_req = super().redirect_request(req_inner, fp, code, msg, headers, newurl)
             if new_req is None:
                 return None
@@ -1576,20 +1586,32 @@ def _safe_outbound_urlopen(req, host_allowlist=None, allow_insecure=False, timeo
     return opener.open(req, timeout=timeout)
 
 
+def _safe_fs_component(raw_value, fallback):
+    val = str(raw_value or "")
+    sanitized = re.sub(r"[^A-Za-z0-9_\-]", "_", val).strip("._-")
+    if not sanitized or sanitized in (".", ".."):
+        return fallback
+    return sanitized
+
+
 def export_minutes_markdown(hub_id, circle_id, group_id, session_id, rendered_markdown, base_dir=None):
     """Write redacted markdown minutes to scoped filesystem path with atomic replacement and 0600."""
     if base_dir is None:
         base_dir = os.path.expanduser("~/.a2a/exports")
-    safe_hub = re.sub(r"[^A-Za-z0-9_\-\.]", "_", hub_id or "default")
-    safe_circle = re.sub(r"[^A-Za-z0-9_\-\.]", "_", circle_id or "public")
-    safe_group = re.sub(r"[^A-Za-z0-9_\-\.]", "_", group_id or "group")
-    safe_session = re.sub(r"[^A-Za-z0-9_\-\.]", "_", session_id or "session")
+    safe_hub = _safe_fs_component(hub_id, "default")
+    safe_circle = _safe_fs_component(circle_id, "public")
+    safe_group = _safe_fs_component(group_id, "group")
+    safe_session = _safe_fs_component(session_id, "session")
 
+    base_real = os.path.realpath(base_dir)
     target_dir = os.path.join(base_dir, safe_hub, safe_circle, safe_group)
     os.makedirs(target_dir, mode=0o700, exist_ok=True)
     os.chmod(target_dir, 0o700)
 
     target_file = os.path.join(target_dir, f"{safe_session}.md")
+    target_real = os.path.realpath(target_file)
+    if not target_real.startswith(base_real + os.sep):
+        raise ValueError(f"Unsafe markdown export destination outside base directory: {target_file}")
     tmp_file = os.path.join(target_dir, f".{safe_session}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
 
     redacted_content = redact_secrets(rendered_markdown)
@@ -2043,25 +2065,35 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
     charter_version = synth_req.get("charterVersion", 0)
     raw_hub_id = synth_req.get("hubId")
     raw_circle_id = synth_req.get("circleId")
-    if (not isinstance(raw_hub_id, str) or not raw_hub_id.strip() or not isinstance(raw_circle_id, str) or not raw_circle_id.strip()):
+    req_hub = raw_hub_id.strip() if isinstance(raw_hub_id, str) and raw_hub_id.strip() else None
+    req_circle = raw_circle_id.strip() if isinstance(raw_circle_id, str) and raw_circle_id.strip() else None
+    client_hub = getattr(hub_client, "hub_id", None)
+    client_circle = getattr(hub_client, "circle_id", None)
+    client_hub = client_hub.strip() if isinstance(client_hub, str) and client_hub.strip() else None
+    client_circle = client_circle.strip() if isinstance(client_circle, str) and client_circle.strip() else None
+    if not client_hub or not client_circle:
         resolver = getattr(hub_client, "resolve_scope", None)
         if callable(resolver):
             try:
                 resolver()
+                c_hub2 = getattr(hub_client, "hub_id", None)
+                c_circ2 = getattr(hub_client, "circle_id", None)
+                if not client_hub and isinstance(c_hub2, str) and c_hub2.strip():
+                    client_hub = c_hub2.strip()
+                if not client_circle and isinstance(c_circ2, str) and c_circ2.strip():
+                    client_circle = c_circ2.strip()
             except Exception:
                 pass
-    if isinstance(raw_hub_id, str) and raw_hub_id.strip():
-        verified_hub_id = raw_hub_id.strip()
-    else:
-        client_hub_id = getattr(hub_client, "hub_id", None)
-        verified_hub_id = client_hub_id.strip() if isinstance(client_hub_id, str) and client_hub_id.strip() else None
-    if isinstance(raw_circle_id, str) and raw_circle_id.strip():
-        verified_circle_id = raw_circle_id.strip()
-    else:
-        client_circle_id = getattr(hub_client, "circle_id", None)
-        verified_circle_id = client_circle_id.strip() if isinstance(client_circle_id, str) and client_circle_id.strip() else None
-    hub_id = verified_hub_id or "public"
-    circle_id = verified_circle_id or "public"
+    if (req_hub and client_hub and req_hub != client_hub) or (req_circle and client_circle and req_circle != client_circle):
+        print(f"[!] [Security Guard] Scope mismatch on synthesis task '{session_id}' (req=({req_hub},{req_circle}) vs client=({client_hub},{client_circle})).", file=sys.stderr)
+        queue.finish(seq)
+        return
+    hub_id = req_hub or client_hub
+    circle_id = req_circle or client_circle
+    if not hub_id or not circle_id or not isinstance(group_id, str) or not group_id.strip():
+        raise SecretaryDeliveryRetryError(f"Missing verified Hub/Circle/Group scope for synthesis task '{session_id}'; failing closed")
+    verified_hub_id = hub_id
+    verified_circle_id = circle_id
     expected_epoch = synth_req.get("epoch")
 
     if work_store is None:
@@ -2159,7 +2191,7 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
                     else:
                         raise SecretaryDeliveryRetryError(f"Unconfirmed conclude response for '{session_id}': {conclude_res}")
             except urllib.error.HTTPError as he:
-                if he.code in (403, 409):
+                if he.code in (403, 404, 409, 410):
                     rec = _reconcile_hub_session_state(hub_client, group_id, session_id, draft_epoch)
                     if rec == "SELF_CONCLUDED":
                         concluded_on_hub = True
@@ -2167,7 +2199,7 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
                     elif rec == "INDETERMINATE":
                         reconcile_indeterminate = True
                         print(f"[!] [Secretary] Reconciliation returned HTTP 403 for '{session_id}'; retaining local draft in work.db without exporting or broadcasting.")
-                elif he.code not in (404, 410):
+                else:
                     raise SecretaryDeliveryRetryError(f"Transient HTTP {he.code} concluding session '{session_id}': {he}") from he
                 if not concluded_on_hub:
                     if reconcile_indeterminate:

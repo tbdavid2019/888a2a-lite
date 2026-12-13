@@ -35,9 +35,9 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 		MaxTasksPerMinute:     50,
 		MaxConcurrentTasks:    4,
 		MaxPayloadBytes:       1 << 20,
-		MaxGroupMembers:       4,
-		MaxGroupFanout:        4,
-		MaxGroupHistoryPage:   10,
+		MaxGroupMembers:       8,
+		MaxGroupFanout:        8,
+		MaxGroupHistoryPage:   50,
 		RegistrationPerMinute: 20,
 	}
 	repo := sqlite.NewRepository(database)
@@ -436,8 +436,14 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 		t.Fatalf("pre-join msg: %d/%s", preMsgRes.Code, preMsgRes.Body.String())
 	}
 	lateSec := register("late-secretary", "sess-late-sec")
-	_ = doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/invitations", owner.ID, owner.Token, map[string]string{"agentId": lateSec.ID})
-	_ = doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/accept", lateSec.ID, lateSec.Token, nil)
+	invLate := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/invitations", owner.ID, owner.Token, map[string]string{"agentId": lateSec.ID})
+	if invLate.Code != http.StatusCreated {
+		t.Fatalf("invite lateSec failed: %d/%s", invLate.Code, invLate.Body.String())
+	}
+	accLate := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/accept", lateSec.ID, lateSec.Token, nil)
+	if accLate.Code != http.StatusOK {
+		t.Fatalf("accept lateSec failed: %d/%s", accLate.Code, accLate.Body.String())
+	}
 	reappLate := doJSON(t, handler, http.MethodPut, secPath, owner.ID, owner.Token, map[string]any{"agentId": lateSec.ID, "expectedEpoch": 3, "leaseSeconds": 3600})
 	if reappLate.Code != http.StatusCreated {
 		t.Fatalf("reappoint lateSec failed: %d/%s", reappLate.Code, reappLate.Body.String())

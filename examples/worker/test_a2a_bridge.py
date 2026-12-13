@@ -2764,7 +2764,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bridge.process_secretary_synthesis_task(
                     mock_hub, mock.Mock(), q_fail, 402,
-                    {"groupId": "grp-1", "sessionId": "s-2", "startRevision": 1, "cutoffRevision": 5},
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-2", "startRevision": 1, "cutoffRevision": 5},
                     charter_cache=mock_charter,
                     work_store=bridge.SecretaryWorkStore(db_path=os.path.join(directory, "work.db")),
                 )
@@ -3433,7 +3433,13 @@ class CircleSharedSkillsTests(unittest.TestCase):
                     bridge.validate_outbound_url("https://nx.example.test/hook", require_dns=True)
                 self.assertIn("DNS resolution failed", str(fail_ctx.exception))
 
-            # Cross-origin redirect strips Authorization/Cookie/X-Hub-Signature-256 and pins resolved public IP.
+            # CGNAT 100.64.0.0/10 and IPv4-mapped IPv6 addresses are blocked by SSRF guard.
+            with self.assertRaises(ValueError):
+                bridge.validate_outbound_url("https://100.64.0.1/hook")
+            with self.assertRaises(ValueError):
+                bridge.validate_outbound_url("https://[::ffff:10.0.0.1]/hook")
+
+            # Cross-origin 302 POST->GET redirect is refused; 307 strips Authorization/Cookie/X-Hub-Signature-256.
             class _FakeOpener:
                 def open(self_inner, req_inner, timeout=10):
                     return req_inner
@@ -3452,9 +3458,67 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 mock_build.side_effect = _capture_opener
                 bridge._safe_outbound_urlopen(req_redir)
                 redir_handler = next(h for h in built_handlers if isinstance(h, bridge.urllib.request.HTTPRedirectHandler))
-                redirected = redir_handler.redirect_request(req_redir, None, 302, "Found", {}, "https://dst.example.test/other")
+                with self.assertRaises(bridge.urllib.error.HTTPError):
+                    redir_handler.redirect_request(req_redir, None, 302, "Found", {}, "https://dst.example.test/other")
+                req_get_redir = bridge.urllib.request.Request(
+                    "https://src.example.test/hook",
+                    headers={"Authorization": "Bearer sec-tok", "X-Hub-Signature-256": "sha256=abc"},
+                    method="GET",
+                )
+                redirected = redir_handler.redirect_request(req_get_redir, None, 302, "Found", {}, "https://dst.example.test/other")
                 self.assertIsNotNone(redirected)
                 self.assertFalse(any(k.lower() in ("authorization", "x-hub-signature-256") for k in list(redirected.headers.keys()) + list(redirected.unredirected_hdrs.keys())))
+
+            # Missing scope fails closed without 'public' fallback; scope mismatch drops without concluding.
+            hub_noscope = mock.Mock()
+            hub_noscope.hub_id = None
+            hub_noscope.circle_id = None
+            hub_noscope.resolve_scope.return_value = (None, None)
+            with self.assertRaises(bridge.SecretaryDeliveryRetryError):
+                bridge.process_secretary_synthesis_task(
+                    hub_noscope, backend_never, _Q(), 414,
+                    {"groupId": "grp-1", "sessionId": "s-noscope", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            hub_mismatch = mock.Mock()
+            hub_mismatch.hub_id = "hub-real"
+            hub_mismatch.circle_id = "circ-real"
+            q_mm = _Q()
+            with mock.patch("sys.stderr", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_mismatch, backend_never, q_mm, 415,
+                    {"hubId": "hub-other", "circleId": "circ-real", "groupId": "grp-1", "sessionId": "s-mm", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(q_mm.finished, [415])
+            hub_mismatch.conclude_meeting_session.assert_not_called()
+
+            # HTTP 404 during conclude_meeting_session reconciles session state before discarding draft.
+            hub_404_won = mock.Mock()
+            hub_404_won.hub_id = "hub-1"
+            hub_404_won.circle_id = "pub"
+            hub_404_won.agent_id = "agent-sec"
+            hub_404_won.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_404_won.conclude_meeting_session.side_effect = bridge.urllib.error.HTTPError(
+                "https://hub.example/conclude", 404, "Not Found", {}, io.BytesIO(b'{"error":"proxy_404"}')
+            )
+            hub_404_won.get_meeting_session.return_value = {
+                "sessionId": "s-404-won", "state": "CONCLUDED", "concludedByAgentId": "agent-sec", "concludedEpoch": 1,
+            }
+            q_404w = _Q()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_404_won, backend_rec, q_404w, 416,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-404-won", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(q_404w.finished, [416])
+            self.assertEqual(wstore.get_minutes("hub-1", "pub", "grp-1", "s-404-won")["hub_concluded"], 1)
+
+            # Markdown export sanitizes '.'/'..' traversal segments safely within base_dir.
+            with tempfile.TemporaryDirectory() as md_tmp:
+                safe_p = bridge.export_minutes_markdown("..", "../x", ".", "../s", "hello", base_dir=md_tmp)
+                self.assertTrue(os.path.realpath(safe_p).startswith(os.path.realpath(md_tmp) + os.sep))
 
             # finalize_concluded_minutes CAS rejects mismatched epoch without inserting export_outbox rows.
             self.assertTrue(wstore.save_minutes(
