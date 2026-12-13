@@ -2345,7 +2345,13 @@
         : null;
       const all = loadProfiles(allowLS);
       const pid = profileIdFor(prof.circleId, prof.agentId);
-      const { _persisted, _durablyShared, _allowLS, ...cleanProf } = prof;
+      const { _persisted, _durablyShared, _allowLS, _keptNewer, ...cleanProf } = prof;
+      const existing = all[pid];
+      const incomingExpMs = cleanProf.expiresAt ? (Date.parse(cleanProf.expiresAt) || 0) : 0;
+      const existingExpMs = existing?.expiresAt ? (Date.parse(existing.expiresAt) || 0) : 0;
+      if (existing && existing.token && existingExpMs > 0 && incomingExpMs > 0 && incomingExpMs < existingExpMs) {
+        return { ...existing, _persisted: true, _durablyShared: existing._durablyShared ?? allowLS, _allowLS: allowLS, _keptNewer: true };
+      }
       const stored = { ...cleanProf, profileId: pid };
       all[pid] = stored;
       const nextActive = state && state.activePid ? state.activePid : pid;
@@ -2531,9 +2537,16 @@
         return { persisted: persistedNow, inserted: false, durable: promoted.durable };
       }
       const sorted = [...list, entry].sort(compareHistoryEntries);
-      store[threadKey] = sorted.length > 200 ? sorted.slice(-200) : sorted;
+      const retained = sorted.length > 200 ? sorted.slice(-200) : sorted;
+      const entryKept = entry.dedupKey
+        ? retained.some((m) => m && m.dedupKey === entry.dedupKey)
+        : retained.includes(entry);
+      if (!entryKept) {
+        return { persisted: false, inserted: false, durable: false, droppedByCap: true };
+      }
+      store[threadKey] = retained;
       const sr = saveHistoryUnlocked(store, targetSession, usedLock);
-      return { persisted: sr.persisted, inserted: sr.persisted, durable: sr.durable };
+      return { persisted: sr.persisted, inserted: sr.persisted, durable: sr.durable, droppedByCap: false };
     });
   }
 
@@ -3797,6 +3810,7 @@
     let persisted = false;
     let durable = false;
     let shouldNotify = false;
+    let droppedByCap = false;
     let targetThread = "";
 
     if (item.groupId) {
@@ -3812,8 +3826,9 @@
         createdAt: item.createdAt,
         state: `SEQ #${seq}`,
       }, current);
-      persisted = appRes.persisted;
-      durable = appRes.persisted; // Group history lives durably in Hub SQLite
+      // Hub /groups/{id}/history durably stores group messages even if local 200-item window drops an older entry
+      persisted = appRes.persisted || Boolean(appRes.droppedByCap);
+      durable = persisted;
       shouldNotify = appRes.inserted;
     } else {
       const peerId = item.requesterAgentId;
@@ -3830,10 +3845,21 @@
       }, current);
       persisted = appRes.persisted;
       durable = appRes.durable;
+      droppedByCap = Boolean(appRes.droppedByCap);
       shouldNotify = appRes.inserted;
     }
 
     if (expectedEpoch !== sessionEpoch || session !== current || abortSignal?.aborted) return;
+
+    if (!persisted && droppedByCap) {
+      const firstDropped = !volatileUnackedSeqs.has(seq);
+      volatileUnackedSeqs.add(seq);
+      if (firstDropped && ((activeChat && targetThread === `${activeChat.type}:${activeChat.id}`) || !activeChat)) {
+        setStatus("composer-status", "對話已達本機 200 筆上限，較舊訊息暫保留於 Hub 待收狀態以免遺失。", "warn");
+      }
+      if (sseGap) void catchupInbox(expectedEpoch).catch(() => {});
+      return;
+    }
 
     if (!persisted) {
       failedSeqs.add(seq);
@@ -4983,6 +5009,8 @@
   });
 
   $("btn-skills-new-toggle").addEventListener("click", () => {
+    if (skillFetchAbort) { skillFetchAbort.abort(); skillFetchAbort = null; }
+    skillEditorEpoch += 1;
     circleSkillExpectedVer = 0;
     $("chat-skill-slug").value = "";
     $("chat-skill-slug").readOnly = false;
@@ -4992,7 +5020,11 @@
     setSkillEditorMode("doc");
     $("skill-editor-card").classList.toggle("hidden");
   });
-  $("btn-skill-editor-cancel").addEventListener("click", () => $("skill-editor-card").classList.add("hidden"));
+  $("btn-skill-editor-cancel").addEventListener("click", () => {
+    if (skillFetchAbort) { skillFetchAbort.abort(); skillFetchAbort = null; }
+    skillEditorEpoch += 1;
+    $("skill-editor-card").classList.add("hidden");
+  });
   $("btn-skill-desktop-notify").addEventListener("click", async () => {
     if (!("Notification" in window)) return;
     try { await Notification.requestPermission(); } catch {}
@@ -5315,17 +5347,17 @@
             btnView.textContent = t("btnViewContent");
             return;
           }
+          const myEpoch = sessionEpoch;
+          const current = session;
+          if (!current) return;
           try {
-            const myEpoch = sessionEpoch;
-            const current = session;
-            if (!current) return;
             const full = await hubFetch(`/hub/v1/circle/resources/${encodeURIComponent(r.slug)}`, {}, current);
             if (myEpoch !== sessionEpoch || session !== current) return;
             bodyPre.textContent = full.content || "";
             bodyPre.classList.remove("hidden");
             btnView.textContent = t("btnHideContent");
           } catch (err) {
-            if (typeof myEpoch !== "undefined" && myEpoch === sessionEpoch && session === current) {
+            if (myEpoch === sessionEpoch && session === current) {
               alert(err.message || t("skillMsgPublishFailed"));
             }
           }
@@ -5468,6 +5500,8 @@
     $("resource-editor-card").classList.toggle("hidden");
   });
   $("btn-res-editor-cancel").addEventListener("click", () => {
+    if (resFetchAbort) { resFetchAbort.abort(); resFetchAbort = null; }
+    resEditorEpoch += 1;
     clearResourceEditorForm();
     $("resource-editor-card").classList.add("hidden");
   });
@@ -5689,14 +5723,14 @@
   async function completePasskeyLoginVerify(challengeId, publicKey, encoded, verifyEpoch = sessionEpoch, abortCtrl = null) {
     const isCurrentAttempt = () => sessionEpoch === verifyEpoch && !session && (!abortCtrl || (passkeyAutofillController === abortCtrl && !abortCtrl.signal.aborted));
     if (!isCurrentAttempt()) return;
+    // Do not abort /login/verify after WebAuthn submission so rotated agentToken returned by Hub is always saved
     const res = await fetch("/hub/v1/passkeys/login/verify", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ challengeId, credential: encoded }),
-      signal: abortCtrl ? abortCtrl.signal : undefined,
     });
-    if (!isCurrentAttempt()) return;
     if (!res.ok) {
+      if (!isCurrentAttempt()) return;
       if (res.status === 404 && window.PublicKeyCredential && typeof PublicKeyCredential.signalUnknownCredential === "function") {
         await PublicKeyCredential.signalUnknownCredential({
           rpId: publicKey.rpId,
@@ -5709,11 +5743,15 @@
     }
     const data = await res.json();
     const ident = data.identity || {};
-    if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整 Passkey 憑證");
-    // Hub already rotated agentToken on /login/verify commit; always save rotated credentials without hijacking activePid if superseded
+    if (!ident.agentId || !ident.agentToken) {
+      if (!isCurrentAttempt()) return;
+      throw new Error("Hub 未回傳完整 Passkey 憑證");
+    }
+    // Always persist newer server-rotated credentials without hijacking activePid if this attempt was superseded
     const prof = await saveProfile({
       agentId: ident.agentId,
       token: ident.agentToken,
+      expiresAt: ident.expiresAt || "",
       displayName: data.displayName || ident.agentId,
       circleId: ident.circleId || "public",
       canInvite: Boolean(data.canInvite || ident.canInvite),
@@ -5733,15 +5771,12 @@
   }
 
   async function initializePasskeyConditionalUI() {
-    if (session || passkeyExplicitInFlight) return;
+    if (session || connectingPid || passkeyExplicitInFlight) return;
     const preCapEpoch = sessionEpoch;
     const caps = await detectPasskeyCapabilities();
-    if (passkeyExplicitInFlight || session || sessionEpoch !== preCapEpoch) return;
+    if (passkeyExplicitInFlight || session || connectingPid || sessionEpoch !== preCapEpoch) return;
     if ($("btn-passkey-login")) {
       $("btn-passkey-login").classList.toggle("hidden", !caps.supported);
-    }
-    if ($("btn-manage-passkeys") && session) {
-      $("btn-manage-passkeys").classList.toggle("hidden", !caps.supported);
     }
     if (!caps.conditionalGet) return;
     const startEpoch = sessionEpoch;
@@ -5818,7 +5853,7 @@
       if (myExplicitId === passkeyExplicitSeq) {
         passkeyExplicitInFlight = false;
         if (btn) btn.disabled = false;
-        if (!session) initializePasskeyConditionalUI();
+        if (!session && !connectingPid && startEpoch === sessionEpoch) initializePasskeyConditionalUI();
       }
     }
   }
