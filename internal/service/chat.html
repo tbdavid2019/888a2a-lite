@@ -2069,8 +2069,11 @@
   let reconnectDelay = 1000;
   let mentionItems = [];
   let mentionIndex = 0;
+  let activeAuthAbort = null;
+  let passkeyExplicitInFlight = false;
   let pendingSendsByThread = new Map(); // threadKey -> { threadKey, text, idempotencyKey, taskId }
   let draftsByThread = new Map(); // threadKey -> draft text
+  let threadStatusByThread = new Map(); // threadKey -> { text, kind }
   let sendInFlight = false;
   let circleSkills = [];
   let circleSkillProposals = [];
@@ -2385,18 +2388,38 @@
     try { return JSON.parse(JSON.stringify(obj || {})); } catch { return {}; }
   }
 
+  function compareHistoryEntries(a, b) {
+    const tA = Date.parse(a?.createdAt || "") || 0;
+    const tB = Date.parse(b?.createdAt || "") || 0;
+    if (tA !== tB) return tA - tB;
+    const dkA = String(a?.dedupKey || "");
+    const dkB = String(b?.dedupKey || "");
+    const matchA = /^gm:(\d+)$/.exec(dkA);
+    const matchB = /^gm:(\d+)$/.exec(dkB);
+    const idA = matchA ? Number(matchA[1]) : NaN;
+    const idB = matchB ? Number(matchB[1]) : NaN;
+    const bucketA = Number.isFinite(idA) ? 0 : 1;
+    const bucketB = Number.isFinite(idB) ? 0 : 1;
+    if (bucketA !== bucketB) return bucketA - bucketB;
+    if (bucketA === 0 && idA !== idB) return idA - idB;
+    if (dkA < dkB) return -1;
+    if (dkA > dkB) return 1;
+    return 0;
+  }
+
   function mergeHistoryStores(primary, secondary) {
     const merged = cloneHistoryObj(primary || {});
     Object.entries(secondary || {}).forEach(([tKey, sList]) => {
       if (!Array.isArray(sList) || !sList.length) return;
       const pList = Array.isArray(merged[tKey]) ? merged[tKey] : [];
-      const seen = new Set(pList.map((m) => m && m.dedupKey).filter(Boolean));
-      const combined = [...pList];
-      sList.forEach((m) => {
-        if (!m || (m.dedupKey && seen.has(m.dedupKey))) return;
-        if (m.dedupKey) seen.add(m.dedupKey);
-        combined.push(m);
-      });
+      const byKey = new Map();
+      const unkeyed = [];
+      for (const m of [...sList, ...pList]) {
+        if (!m) continue;
+        if (m.dedupKey) byKey.set(m.dedupKey, m);
+        else unkeyed.push(m);
+      }
+      const combined = [...byKey.values(), ...unkeyed].sort(compareHistoryEntries);
       merged[tKey] = combined.length > 200 ? combined.slice(-200) : combined;
     });
     return merged;
@@ -2581,6 +2604,7 @@
   }
 
   function stopLoops() {
+    if (activeAuthAbort) { activeAuthAbort.abort(); activeAuthAbort = null; }
     if (sseAbort) { sseAbort.abort(); sseAbort = null; }
     if (catchupAbort) { catchupAbort.abort(); catchupAbort = null; }
     catchupInFlight = false;
@@ -2640,7 +2664,17 @@
     circleResourceProposals = [];
     circleResourceCollectionVersion = 0;
     if ($("skills-modal-backdrop")?.open) $("skills-modal-backdrop").close();
+    if ($("skills-modal-meta")) $("skills-modal-meta").textContent = "";
+    if ($("chat-proposals-count")) $("chat-proposals-count").textContent = "0";
+    if ($("chat-skill-proposals-list")) $("chat-skill-proposals-list").replaceChildren();
+    if ($("chat-skills-count")) $("chat-skills-count").textContent = "0";
+    if ($("chat-skills-list")) $("chat-skills-list").replaceChildren();
     if ($("resources-modal-backdrop")?.open) $("resources-modal-backdrop").close();
+    if ($("resources-modal-meta")) $("resources-modal-meta").textContent = "";
+    if ($("chat-res-proposals-count")) $("chat-res-proposals-count").textContent = "0";
+    if ($("chat-res-proposals-list")) $("chat-res-proposals-list").replaceChildren();
+    if ($("chat-resources-count")) $("chat-resources-count").textContent = "0";
+    if ($("chat-resources-list")) $("chat-resources-list").replaceChildren();
     if ($("circle-invite-modal")?.open) $("circle-invite-modal").close();
     if ($("circle-invite-status")) $("circle-invite-status").textContent = "";
     if ($("circle-invite-result")) $("circle-invite-result").classList.add("hidden");
@@ -2672,6 +2706,7 @@
     groupRoster = [];
     pendingSendsByThread = new Map();
     draftsByThread = new Map();
+    threadStatusByThread = new Map();
     volatileUnackedSeqs = new Set();
     maxDeliveredSeq = 0;
     if ($("composer-input")) $("composer-input").value = "";
@@ -2724,6 +2759,7 @@
     groupRoster = [];
     pendingSendsByThread = new Map();
     draftsByThread = new Map();
+    threadStatusByThread = new Map();
     if ($("composer-input")) $("composer-input").value = "";
     hideMentionPopover();
     clearSessionCircleState();
@@ -2876,6 +2912,10 @@
 
   async function doConnect() {
     const startEpoch = sessionEpoch;
+    if (activeAuthAbort) activeAuthAbort.abort();
+    const connectAbort = new AbortController();
+    activeAuthAbort = connectAbort;
+    const isStaleConnect = () => sessionEpoch !== startEpoch || connectAbort.signal.aborted;
     const btn = $("btn-connect");
     btn.disabled = true;
     try {
@@ -3079,10 +3119,12 @@
                   if (unsaltedHash) safeRemoveItem(ssStore, `${keyPrefix}${unsaltedHash}`);
                 }
               });
+              if (isStaleConnect()) return;
               setStatus("connect-status", "正在向 Hub 註冊瀏覽器工作台身分...");
               const data = await hubFetch("/hub/v1/agents/register", {
                 method: "POST",
                 headers,
+                signal: connectAbort.signal,
                 body: JSON.stringify({
                   displayName,
                   providerFamily: "browser",
@@ -3091,6 +3133,7 @@
                   registrationIdempotencyKey: idem,
                 }),
               }, null);
+              if (isStaleConnect()) return;
               const ident = data.identity || {};
               if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整憑證");
               const prof = await saveProfile({
@@ -3100,10 +3143,10 @@
                 circleId: ident.circleId || "public",
                 canInvite: Boolean(ident.canInvite),
                 note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
-              }, { allowLS: regAllowLS && scopeWebLockOk, preserveActiveIf: () => sessionEpoch !== startEpoch });
+              }, { allowLS: regAllowLS && scopeWebLockOk, preserveActiveIf: () => isStaleConnect() });
               savedInviteProf = prof;
+              if (!prof || isStaleConnect()) return;
               if (!prof._persisted) {
-                if (sessionEpoch !== startEpoch) return;
                 switchConnectMode("resume");
                 if ($("resume-agent-id")) $("resume-agent-id").value = prof.agentId;
                 if ($("resume-token")) $("resume-token").value = prof.token;
@@ -3111,7 +3154,8 @@
                 if ($("resume-key")) $("resume-key").value = prof.note || "";
                 throw new Error("瀏覽器限制寫入 localStorage／sessionStorage，為避免永久鎖定一次性邀請恢復權限，已暫停自動連線並切換至「接續既有 Agent ID / Token」分頁預填新憑證，請先備份後再手動連線。");
               }
-              await hubFetch(`/hub/v1/agents/${encodeURIComponent(ident.agentId)}`, {}, prof);
+              await hubFetch(`/hub/v1/agents/${encodeURIComponent(ident.agentId)}`, { signal: connectAbort.signal }, prof);
+              if (isStaleConnect()) return;
               try {
                 await withNamedLock("a2a_pending_reg_lock_v1", async (lockOk) => {
                   const canTouchLS = scopeWebLockOk && lockOk;
@@ -3128,7 +3172,7 @@
                 });
               } catch {}
               if (window.__a2aPendingReg && scopeHash) delete window.__a2aPendingReg[scopeHash];
-              if (sessionEpoch !== startEpoch) return;
+              if (isStaleConnect()) return;
               if (!(await connectInteractiveSession(prof))) return;
               if (prof._durablyShared) {
                 setStatus("connect-status", "已成功連線！", "ok");
@@ -3137,7 +3181,8 @@
               }
             });
           } catch (invErr) {
-            if (savedInviteProf && savedInviteProf._persisted) {
+            if (invErr?.name === "AbortError" || (isStaleConnect() && !invErr?._attemptEpoch)) return;
+            if (savedInviteProf && savedInviteProf._persisted && !isStaleConnect()) {
               const wrapped = new Error(`已取得並儲存本機憑證（${savedInviteProf.agentId}），但連線驗證逾時（${invErr.message || "網路錯誤"}）；請直接點上方「切換 / 已儲存憑證」連線，無需重用邀請碼。`);
               wrapped._attemptEpoch = invErr?._attemptEpoch;
               throw wrapped;
@@ -3152,10 +3197,12 @@
             scrubLegacyScope(ssStore);
             idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
           });
+          if (isStaleConnect()) return;
           setStatus("connect-status", "正在向 Hub 註冊瀏覽器工作台身分...");
           const data = await hubFetch("/hub/v1/agents/register", {
             method: "POST",
             headers,
+            signal: connectAbort.signal,
             body: JSON.stringify({
               displayName,
               providerFamily: "browser",
@@ -3166,7 +3213,7 @@
           }, null);
           const ident = data.identity || {};
           if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整憑證");
-          if (sessionEpoch !== startEpoch) return;
+          if (isStaleConnect()) return;
           const prof = await saveProfile({
             agentId: ident.agentId,
             token: ident.agentToken,
@@ -3174,8 +3221,8 @@
             circleId: ident.circleId || "public",
             canInvite: Boolean(ident.canInvite),
             note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
-          }, { allowLS: regAllowLS, shouldProceed: () => sessionEpoch === startEpoch });
-          if (!prof || sessionEpoch !== startEpoch) return;
+          }, { allowLS: regAllowLS, shouldProceed: () => !isStaleConnect() });
+          if (!prof || isStaleConnect()) return;
           if (!(await connectInteractiveSession(prof))) return;
           if (prof._durablyShared) {
             setStatus("connect-status", "已成功連線！", "ok");
@@ -3193,8 +3240,8 @@
         if (!agentId || !token) throw new Error("請輸入 Agent ID 與 Agent Token");
         const probeSession = { agentId, token, displayName: displayName || agentId, circleId: "public", note };
         setStatus("connect-status", "正在驗證 Agent 憑證...");
-        const selfCard = await hubFetch(`/hub/v1/agents/${encodeURIComponent(agentId)}`, {}, probeSession);
-        if (sessionEpoch !== startEpoch) return;
+        const selfCard = await hubFetch(`/hub/v1/agents/${encodeURIComponent(agentId)}`, { signal: connectAbort.signal }, probeSession);
+        if (isStaleConnect()) return;
         const agentObj = selfCard.agent || selfCard;
         const prof = await saveProfile({
           agentId,
@@ -3202,8 +3249,8 @@
           displayName: displayName || agentObj.displayName || agentId,
           circleId: agentObj.circleId || "public",
           note,
-        }, { shouldProceed: () => sessionEpoch === startEpoch });
-        if (!prof || sessionEpoch !== startEpoch) return;
+        }, { shouldProceed: () => !isStaleConnect() });
+        if (!prof || isStaleConnect()) return;
         if (!(await connectInteractiveSession(prof))) return;
         if (prof._durablyShared) {
           setStatus("connect-status", "憑證驗證成功！", "ok");
@@ -3214,8 +3261,10 @@
         }
       }
     } catch (err) {
+      if (err?.name === "AbortError" || (isStaleConnect() && !err?._attemptEpoch)) return;
       handleInteractiveConnectError(err, "連線失敗");
     } finally {
+      if (activeAuthAbort === connectAbort) activeAuthAbort = null;
       btn.disabled = false;
     }
   }
@@ -3488,12 +3537,25 @@
   }
 
   function restoreThreadComposerStatus(tKey) {
-    const ps = pendingSendsByThread.get(tKey);
-    if (ps && ps.lastStatus) {
-      setStatus("composer-status", ps.lastStatus.text, ps.lastStatus.kind);
+    const st = threadStatusByThread.get(tKey);
+    if (st) {
+      setStatus("composer-status", st.text, st.kind);
     } else {
       setStatus("composer-status", "");
     }
+  }
+
+  function clearActiveChatState(clearInput = false) {
+    const inp = $("composer-input");
+    if (!clearInput && activeChat && inp) {
+      draftsByThread.set(`${activeChat.type}:${activeChat.id}`, inp.value);
+    }
+    activeChat = null;
+    if (inp) inp.value = "";
+    hideMentionPopover();
+    if ($("invite-panel")) $("invite-panel").classList.add("hidden");
+    renderSidebar();
+    renderChatArea();
   }
 
   function selectPeer(peer, pushUrl = true) {
@@ -3567,25 +3629,7 @@
         const existing = latestStore[tKey] || [];
         const merged = new Map(existing.map((m) => [m.dedupKey, m]));
         fetchedById.forEach((v, dk) => merged.set(dk, v));
-        const sortChrono = (a, b) => {
-          const tA = Date.parse(a.createdAt || "") || 0;
-          const tB = Date.parse(b.createdAt || "") || 0;
-          if (tA !== tB) return tA - tB;
-          const dkA = String(a.dedupKey || "");
-          const dkB = String(b.dedupKey || "");
-          const matchA = /^gm:(\d+)$/.exec(dkA);
-          const matchB = /^gm:(\d+)$/.exec(dkB);
-          const idA = matchA ? Number(matchA[1]) : NaN;
-          const idB = matchB ? Number(matchB[1]) : NaN;
-          const bucketA = Number.isFinite(idA) ? 0 : 1;
-          const bucketB = Number.isFinite(idB) ? 0 : 1;
-          if (bucketA !== bucketB) return bucketA - bucketB;
-          if (bucketA === 0 && idA !== idB) return idA - idB;
-          if (dkA < dkB) return -1;
-          if (dkA > dkB) return 1;
-          return 0;
-        };
-        const retained = Array.from(merged.values()).sort(sortChrono).slice(-200);
+        const retained = Array.from(merged.values()).sort(compareHistoryEntries).slice(-200);
         const retainedClean = retained.map(({ _gmId, ...entry }) => entry);
         latestStore[tKey] = retainedClean;
         if (!saveHistoryUnlocked(latestStore, current, usedLock).persisted) {
@@ -4108,13 +4152,13 @@
       }
       if (myEpoch === sessionEpoch && session === current) {
         draftsByThread.delete(tKey);
+        pendingSendsByThread.delete(tKey);
         const onSameChat = activeChat && `${activeChat.type}:${activeChat.id}` === tKey;
         const warnText = "訊息已投遞至 Hub，但瀏覽器儲存空間寫入失敗（無法保存本機對話紀錄）。";
         if (localSaved) {
-          pendingSendsByThread.delete(tKey);
+          threadStatusByThread.delete(tKey);
         } else {
-          const prevMeta = pendingSendsByThread.get(tKey) || reqMeta;
-          pendingSendsByThread.set(tKey, { ...prevMeta, lastStatus: { text: warnText, kind: "warn" } });
+          threadStatusByThread.set(tKey, { text: warnText, kind: "warn" });
         }
         if (onSameChat) {
           input.value = "";
@@ -4130,8 +4174,7 @@
     } catch (err) {
       if (myEpoch === sessionEpoch && session === current) {
         const errText = `${err.message || "傳送失敗"}（再按一次送出將沿用相同冪等鍵重試）`;
-        const prevMeta = pendingSendsByThread.get(tKey) || reqMeta;
-        pendingSendsByThread.set(tKey, { ...prevMeta, lastStatus: { text: errText, kind: "error" } });
+        threadStatusByThread.set(tKey, { text: errText, kind: "error" });
         if (activeChat && `${activeChat.type}:${activeChat.id}` === tKey) {
           setStatus("composer-status", errText, "error");
         }
@@ -4235,6 +4278,7 @@
       if (p) {
         selectPeer(p, false);
       } else {
+        clearActiveChatState(false);
         resetChatURL();
         setStatus("composer-status", `找不到指定的對話對象 ${id}（可能已離線或屬於其他 Circle），請從左側點選在線 Agent。`, "error");
       }
@@ -4244,16 +4288,13 @@
       if (g) {
         await selectGroup(g, false, expectedEpoch);
       } else {
+        clearActiveChatState(false);
         resetChatURL();
         setStatus("composer-status", `找不到指定的群組 ${id}（可能不屬於目前 Circle），請從左側點選或建立群組。`, "error");
       }
     } else if (activeChat) {
-      activeChat = null;
-      if ($("composer-input")) $("composer-input").value = "";
-      hideMentionPopover();
+      clearActiveChatState(false);
       setStatus("composer-status", "");
-      renderSidebar();
-      renderChatArea();
     }
   }
 
@@ -4537,7 +4578,9 @@
   }
 
   async function handleCircleSkillSSE(ev, expectedEpoch = sessionEpoch) {
+    const current = session;
     await refreshCircleSkills(expectedEpoch);
+    if (expectedEpoch !== sessionEpoch || session !== current) return;
     notifySkillProposal(ev);
   }
 
@@ -4583,7 +4626,9 @@
         btnApprove.type = "button";
         btnApprove.textContent = t("btnApprovePublish");
         btnApprove.addEventListener("click", async () => {
-          if (!session) return;
+          const myEpoch = sessionEpoch;
+          const current = session;
+          if (!current) return;
           btnApprove.disabled = true;
           try {
             const existing = circleSkills.find((s) => s.slug === p.slug);
@@ -4595,11 +4640,14 @@
             await hubFetch(`/hub/v1/circle/skills/proposals/${encodeURIComponent(p.slug)}/approve`, {
               method: "POST",
               body: JSON.stringify(payload),
-            }, session);
-            await refreshCircleSkills();
-            renderSkillsModal();
+            }, current);
+            if (myEpoch !== sessionEpoch || session !== current) return;
+            await refreshCircleSkills(myEpoch);
+            if (myEpoch === sessionEpoch && session === current) renderSkillsModal();
           } catch (err) {
-            $("chat-skill-status").textContent = err.message || t("skillMsgApproveFailed");
+            if (myEpoch === sessionEpoch && session === current) {
+              $("chat-skill-status").textContent = err.message || t("skillMsgApproveFailed");
+            }
           } finally {
             btnApprove.disabled = false;
           }
@@ -4610,17 +4658,22 @@
         btnReject.className = "secondary";
         btnReject.textContent = t("btnReject");
         btnReject.addEventListener("click", async () => {
-          if (!session) return;
+          const myEpoch = sessionEpoch;
+          const current = session;
+          if (!current) return;
           btnReject.disabled = true;
           try {
             await hubFetch(`/hub/v1/circle/skills/proposals/${encodeURIComponent(p.slug)}/reject`, {
               method: "POST",
               body: JSON.stringify({ expectedVersion: 0, reason: "Rejected in Chat UI", idempotencyKey: skillIdemKey("ui-rej") }),
-            }, session);
-            await refreshCircleSkills();
-            renderSkillsModal();
+            }, current);
+            if (myEpoch !== sessionEpoch || session !== current) return;
+            await refreshCircleSkills(myEpoch);
+            if (myEpoch === sessionEpoch && session === current) renderSkillsModal();
           } catch (err) {
-            $("chat-skill-status").textContent = err.message || t("skillMsgRejectFailed");
+            if (myEpoch === sessionEpoch && session === current) {
+              $("chat-skill-status").textContent = err.message || t("skillMsgRejectFailed");
+            }
           } finally {
             btnReject.disabled = false;
           }
@@ -4759,11 +4812,23 @@
 
   function closeModals() {
     if ($("skills-modal-backdrop")?.open) $("skills-modal-backdrop").close();
+    if ($("skills-modal-meta")) $("skills-modal-meta").textContent = "";
+    if ($("chat-proposals-count")) $("chat-proposals-count").textContent = "0";
+    if ($("chat-skill-proposals-list")) $("chat-skill-proposals-list").replaceChildren();
+    if ($("chat-skills-count")) $("chat-skills-count").textContent = "0";
+    if ($("chat-skills-list")) $("chat-skills-list").replaceChildren();
     if ($("resources-modal-backdrop")?.open) $("resources-modal-backdrop").close();
+    if ($("resources-modal-meta")) $("resources-modal-meta").textContent = "";
+    if ($("chat-res-proposals-count")) $("chat-res-proposals-count").textContent = "0";
+    if ($("chat-res-proposals-list")) $("chat-res-proposals-list").replaceChildren();
+    if ($("chat-resources-count")) $("chat-resources-count").textContent = "0";
+    if ($("chat-resources-list")) $("chat-resources-list").replaceChildren();
   }
 
   function openSkillsModal() {
     if (!session) return;
+    const myEpoch = sessionEpoch;
+    const current = session;
     const dlg = $("skills-modal-backdrop");
     lastModalOpener = document.activeElement;
     if ($("btn-skills-new-toggle")) $("btn-skills-new-toggle").classList.toggle("hidden", hubWritePolicy === "admin_only");
@@ -4772,8 +4837,11 @@
       else dlg.setAttribute("open", "");
     }
     $("skill-toast").classList.remove("visible");
+    renderSkillsModal();
     if ($("btn-skills-close")) $("btn-skills-close").focus();
-    refreshCircleSkills().then(renderSkillsModal).catch(() => {});
+    refreshCircleSkills(myEpoch).then(() => {
+      if (myEpoch === sessionEpoch && session === current && $("skills-modal-backdrop")?.open) renderSkillsModal();
+    }).catch(() => {});
   }
 
   $("btn-circle-skills").addEventListener("click", openSkillsModal);
@@ -4783,7 +4851,13 @@
   });
   $("btn-skill-toast-close").addEventListener("click", () => $("skill-toast").classList.remove("visible"));
   $("btn-skills-close").addEventListener("click", closeModals);
-  $("btn-skills-refresh").addEventListener("click", () => refreshCircleSkills().then(renderSkillsModal).catch(() => {}));
+  $("btn-skills-refresh").addEventListener("click", () => {
+    const myEpoch = sessionEpoch;
+    const current = session;
+    refreshCircleSkills(myEpoch).then(() => {
+      if (myEpoch === sessionEpoch && session === current && $("skills-modal-backdrop")?.open) renderSkillsModal();
+    }).catch(() => {});
+  });
   function setSkillEditorMode(mode) {
     skillEditorMode = mode === "npx" ? "npx" : "doc";
     const isNpx = skillEditorMode === "npx";
@@ -4885,6 +4959,8 @@
   });
   $("btn-chat-skill-submit").addEventListener("click", async () => {
     if (!session) return;
+    const myEpoch = sessionEpoch;
+    const current = session;
     let content = $("chat-skill-content").value;
     const autoNpx = skillEditorMode === "npx" || looksLikeCliCommands(content);
     if (autoNpx) {
@@ -4899,13 +4975,16 @@
     const body = { content, expectedVersion: circleSkillExpectedVer, idempotencyKey: skillIdemKey("ui-put") };
     if (ttlRaw !== "") body.ttlSeconds = Number(ttlRaw);
     try {
-      await hubFetch(`/hub/v1/circle/skills/${encodeURIComponent(slug)}`, { method: "PUT", body: JSON.stringify(body) }, session);
+      await hubFetch(`/hub/v1/circle/skills/${encodeURIComponent(slug)}`, { method: "PUT", body: JSON.stringify(body) }, current);
+      if (myEpoch !== sessionEpoch || session !== current) return;
       $("skill-editor-card").classList.add("hidden");
       $("chat-skill-status").textContent = "";
-      await refreshCircleSkills();
-      renderSkillsModal();
+      await refreshCircleSkills(myEpoch);
+      if (myEpoch === sessionEpoch && session === current) renderSkillsModal();
     } catch (err) {
-      $("chat-skill-status").textContent = err.message || t("skillMsgPublishFailed");
+      if (myEpoch === sessionEpoch && session === current) {
+        $("chat-skill-status").textContent = err.message || t("skillMsgPublishFailed");
+      }
     }
   });
 
@@ -5012,7 +5091,9 @@
   }
 
   async function handleCircleResourceSSE(ev, expectedEpoch = sessionEpoch) {
+    const current = session;
     await refreshCircleResources(expectedEpoch);
+    if (expectedEpoch !== sessionEpoch || session !== current) return;
     notifyResourceProposal(ev);
   }
 
@@ -5064,6 +5145,9 @@
           btnApprove.type = "button";
           btnApprove.textContent = t("btnApprovePublish");
           btnApprove.addEventListener("click", async () => {
+            const myEpoch = sessionEpoch;
+            const current = session;
+            if (!current) return;
             const existing = circleResources.find((r) => r.slug === p.slug);
             const payload = {
               expectedVersion: existing ? Number(existing.version) : 0,
@@ -5075,11 +5159,14 @@
               await hubFetch(`/hub/v1/circle/resources/proposals/${encodeURIComponent(p.slug)}/approve`, {
                 method: "POST",
                 body: JSON.stringify(payload),
-              }, session);
-              await refreshCircleResources();
-              renderResourcesModal();
+              }, current);
+              if (myEpoch !== sessionEpoch || session !== current) return;
+              await refreshCircleResources(myEpoch);
+              if (myEpoch === sessionEpoch && session === current) renderResourcesModal();
             } catch (err) {
-              alert(err.message || t("skillMsgApproveFailed"));
+              if (myEpoch === sessionEpoch && session === current) {
+                alert(err.message || t("skillMsgApproveFailed"));
+              }
             }
           });
 
@@ -5088,6 +5175,9 @@
           btnReject.className = "secondary";
           btnReject.textContent = t("btnReject");
           btnReject.addEventListener("click", async () => {
+            const myEpoch = sessionEpoch;
+            const current = session;
+            if (!current) return;
             const existing = circleResources.find((r) => r.slug === p.slug);
             try {
               await hubFetch(`/hub/v1/circle/resources/proposals/${encodeURIComponent(p.slug)}/reject`, {
@@ -5098,11 +5188,14 @@
                   reason: "rejected in web chat",
                   idempotencyKey: skillIdemKey("ui-res-rej"),
                 }),
-              }, session);
-              await refreshCircleResources();
-              renderResourcesModal();
+              }, current);
+              if (myEpoch !== sessionEpoch || session !== current) return;
+              await refreshCircleResources(myEpoch);
+              if (myEpoch === sessionEpoch && session === current) renderResourcesModal();
             } catch (err) {
-              alert(err.message || t("skillMsgRejectFailed"));
+              if (myEpoch === sessionEpoch && session === current) {
+                alert(err.message || t("skillMsgRejectFailed"));
+              }
             }
           });
 
@@ -5181,12 +5274,16 @@
             return;
           }
           try {
-            const full = await hubFetch(`/hub/v1/circle/resources/${encodeURIComponent(r.slug)}`, {}, session);
+            const myEpoch = sessionEpoch;
+            const current = session;
+            if (!current) return;
+            const full = await hubFetch(`/hub/v1/circle/resources/${encodeURIComponent(r.slug)}`, {}, current);
+            if (myEpoch !== sessionEpoch || session !== current) return;
             bodyPre.textContent = full.content || "";
             bodyPre.classList.remove("hidden");
             btnView.textContent = t("btnHideContent");
           } catch (err) {
-            alert(err.message || t("skillMsgPublishFailed"));
+            if (session) alert(err.message || t("skillMsgPublishFailed"));
           }
         });
 
@@ -5260,16 +5357,21 @@
         btnDel.className = "secondary";
         btnDel.textContent = t("btnDelete");
         btnDel.addEventListener("click", async () => {
-          if (!session || !confirm(`${t("resConfirmDelete")} ${r.slug} (v${r.version})?`)) return;
+          const myEpoch = sessionEpoch;
+          const current = session;
+          if (!current || !confirm(`${t("resConfirmDelete")} ${r.slug} (v${r.version})?`)) return;
           try {
             await hubFetch(`/hub/v1/circle/resources/${encodeURIComponent(r.slug)}`, {
               method: "DELETE",
               body: JSON.stringify({ expectedVersion: Number(r.version), idempotencyKey: skillIdemKey("ui-res-del") }),
-            }, session);
-            await refreshCircleResources();
-            renderResourcesModal();
+            }, current);
+            if (myEpoch !== sessionEpoch || session !== current) return;
+            await refreshCircleResources(myEpoch);
+            if (myEpoch === sessionEpoch && session === current) renderResourcesModal();
           } catch (err) {
-            alert(err.message || t("skillMsgPublishFailed"));
+            if (myEpoch === sessionEpoch && session === current) {
+              alert(err.message || t("skillMsgPublishFailed"));
+            }
           }
         });
 
@@ -5282,6 +5384,8 @@
 
   function openResourcesModal() {
     if (!session) return;
+    const myEpoch = sessionEpoch;
+    const current = session;
     const dlg = $("resources-modal-backdrop");
     lastModalOpener = document.activeElement;
     if ($("btn-resources-new-toggle")) $("btn-resources-new-toggle").classList.toggle("hidden", hubWritePolicy === "admin_only");
@@ -5290,14 +5394,20 @@
       else dlg.setAttribute("open", "");
     }
     renderResourcesModal();
-    refreshCircleResources().catch(() => {});
+    refreshCircleResources(myEpoch).then(() => {
+      if (myEpoch === sessionEpoch && session === current && $("resources-modal-backdrop")?.open) renderResourcesModal();
+    }).catch(() => {});
     if ($("btn-resources-close")) $("btn-resources-close").focus();
   }
 
   $("btn-circle-resources").addEventListener("click", openResourcesModal);
   $("btn-resources-close").addEventListener("click", closeModals);
   $("btn-resources-refresh").addEventListener("click", () => {
-    refreshCircleResources().then(() => renderResourcesModal()).catch(() => {});
+    const myEpoch = sessionEpoch;
+    const current = session;
+    refreshCircleResources(myEpoch).then(() => {
+      if (myEpoch === sessionEpoch && session === current && $("resources-modal-backdrop")?.open) renderResourcesModal();
+    }).catch(() => {});
   });
   $("res-mode-doc").addEventListener("click", () => setResourceEditorMode("doc"));
   $("res-mode-asset").addEventListener("click", () => setResourceEditorMode("asset"));
@@ -5367,6 +5477,8 @@
 
   $("btn-chat-res-submit").addEventListener("click", async () => {
     if (!session) return;
+    const myEpoch = sessionEpoch;
+    const current = session;
     const isAsset = resEditorMode === "asset";
     const ttlRaw = $("chat-res-ttl").value;
     let slug = $("chat-res-slug").value.trim().toLowerCase();
@@ -5409,13 +5521,16 @@
       }
     }
     try {
-      await hubFetch(`/hub/v1/circle/resources/${encodeURIComponent(slug)}`, { method: "PUT", body: JSON.stringify(body) }, session);
+      await hubFetch(`/hub/v1/circle/resources/${encodeURIComponent(slug)}`, { method: "PUT", body: JSON.stringify(body) }, current);
+      if (myEpoch !== sessionEpoch || session !== current) return;
       clearResourceEditorForm();
       $("resource-editor-card").classList.add("hidden");
-      await refreshCircleResources();
-      renderResourcesModal();
+      await refreshCircleResources(myEpoch);
+      if (myEpoch === sessionEpoch && session === current) renderResourcesModal();
     } catch (err) {
-      $("chat-res-status").textContent = err.message || t("skillMsgPublishFailed");
+      if (myEpoch === sessionEpoch && session === current) {
+        $("chat-res-status").textContent = err.message || t("skillMsgPublishFailed");
+      }
     }
   });
 
@@ -5522,12 +5637,16 @@
     }
   }
 
-  async function completePasskeyLoginVerify(challengeId, publicKey, encoded, verifyEpoch = sessionEpoch) {
+  async function completePasskeyLoginVerify(challengeId, publicKey, encoded, verifyEpoch = sessionEpoch, abortCtrl = null) {
+    const isCurrentAttempt = () => sessionEpoch === verifyEpoch && !session && (!abortCtrl || (passkeyAutofillController === abortCtrl && !abortCtrl.signal.aborted));
+    if (!isCurrentAttempt()) return;
     const res = await fetch("/hub/v1/passkeys/login/verify", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ challengeId, credential: encoded }),
+      signal: abortCtrl ? abortCtrl.signal : undefined,
     });
+    if (!isCurrentAttempt()) return;
     if (!res.ok) {
       if (res.status === 404 && window.PublicKeyCredential && typeof PublicKeyCredential.signalUnknownCredential === "function") {
         await PublicKeyCredential.signalUnknownCredential({
@@ -5535,13 +5654,14 @@
           credentialId: encoded.id,
         }).catch(() => {});
       }
+      if (!isCurrentAttempt()) return;
       const errData = await res.json().catch(() => ({}));
       throw new Error((errData.error && errData.error.message) || `HTTP ${res.status}`);
     }
     const data = await res.json();
     const ident = data.identity || {};
     if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整 Passkey 憑證");
-    if (sessionEpoch !== verifyEpoch || session) return;
+    if (!isCurrentAttempt()) return;
     const prof = await saveProfile({
       agentId: ident.agentId,
       token: ident.agentToken,
@@ -5550,9 +5670,9 @@
       canInvite: Boolean(data.canInvite || ident.canInvite),
       note: ident.circleId && ident.circleId !== "public" ? "Passkey 私密圈" : "Passkey",
     }, {
-      shouldProceed: () => sessionEpoch === verifyEpoch && !session,
+      shouldProceed: () => isCurrentAttempt(),
     });
-    if (!prof || sessionEpoch !== verifyEpoch || session) return;
+    if (!prof || !isCurrentAttempt()) return;
     if (!(await connectInteractiveSession(prof))) return;
     if (prof._durablyShared) {
       setStatus("connect-status", "Passkey 登入成功！", "ok");
@@ -5564,7 +5684,8 @@
   }
 
   async function initializePasskeyConditionalUI() {
-    if (session) return;
+    if (session || passkeyExplicitInFlight) return;
+    const preCapEpoch = sessionEpoch;
     const caps = await detectPasskeyCapabilities();
     if ($("btn-passkey-login")) {
       $("btn-passkey-login").classList.toggle("hidden", !caps.supported);
@@ -5572,7 +5693,7 @@
     if ($("btn-manage-passkeys") && session) {
       $("btn-manage-passkeys").classList.toggle("hidden", !caps.supported);
     }
-    if (!caps.conditionalGet || session) return;
+    if (!caps.conditionalGet || session || passkeyExplicitInFlight || sessionEpoch !== preCapEpoch) return;
     const startEpoch = sessionEpoch;
     passkeyAutofillController.abort();
     const myCtrl = new AbortController();
@@ -5589,9 +5710,13 @@
         mediation: "conditional",
       });
       if (!cred || session || startEpoch !== sessionEpoch || passkeyAutofillController !== myCtrl || myCtrl.signal.aborted) return;
-      await completePasskeyLoginVerify(optData.challengeId, publicKey, serializeCredentialCompat(cred), startEpoch);
+      await completePasskeyLoginVerify(optData.challengeId, publicKey, serializeCredentialCompat(cred), startEpoch, myCtrl);
     } catch (err) {
       if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) return;
+      if (err?._attemptEpoch) {
+        handleInteractiveConnectError(err, "Passkey 登入失敗");
+        return;
+      }
       if (startEpoch !== sessionEpoch || passkeyAutofillController !== myCtrl || myCtrl.signal.aborted || session) return;
       handleInteractiveConnectError(err, "Passkey 登入失敗");
     }
@@ -5599,6 +5724,7 @@
 
   async function triggerPasskeyLoginButton() {
     const startEpoch = sessionEpoch;
+    passkeyExplicitInFlight = true;
     passkeyAutofillController.abort();
     const myCtrl = new AbortController();
     passkeyAutofillController = myCtrl;
@@ -5622,17 +5748,24 @@
         if (startEpoch !== sessionEpoch || passkeyAutofillController !== myCtrl) return;
         if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) {
           setStatus("connect-status", "已取消 Passkey 驗證。");
+          passkeyExplicitInFlight = false;
           initializePasskeyConditionalUI();
           return;
         }
         throw err;
       }
       if (!cred || startEpoch !== sessionEpoch || passkeyAutofillController !== myCtrl || myCtrl.signal.aborted) return;
-      await completePasskeyLoginVerify(optData.challengeId, publicKey, serializeCredentialCompat(cred), startEpoch);
+      await completePasskeyLoginVerify(optData.challengeId, publicKey, serializeCredentialCompat(cred), startEpoch, myCtrl);
     } catch (err) {
-      if (startEpoch !== sessionEpoch && !err?._attemptEpoch) return;
+      if (err?.name === "AbortError") return;
+      if (err?._attemptEpoch) {
+        handleInteractiveConnectError(err, "Passkey 登入失敗");
+        return;
+      }
+      if (startEpoch !== sessionEpoch || passkeyAutofillController !== myCtrl || myCtrl.signal.aborted) return;
       handleInteractiveConnectError(err, "Passkey 登入失敗");
     } finally {
+      passkeyExplicitInFlight = false;
       if (btn) btn.disabled = false;
     }
   }
