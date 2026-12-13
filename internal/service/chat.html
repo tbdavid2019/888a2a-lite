@@ -4891,11 +4891,19 @@
             $("chat-skill-slug").readOnly = true;
             const ttlSel = $("chat-skill-ttl");
             Array.from(ttlSel.querySelectorAll('option[data-custom-ttl="1"]')).forEach(opt => opt.remove());
-            const ttlStr = full.ttlSeconds ? String(full.ttlSeconds) : "";
-            if (ttlStr && !Array.from(ttlSel.options).some(opt => opt.value === ttlStr)) {
+            let ttlStr = "";
+            if (full.expiresAt) {
+              const expMs = Date.parse(full.expiresAt);
+              if (!Number.isNaN(expMs) && expMs > Date.now()) {
+                ttlStr = String(Math.min(31536000, Math.max(60, Math.round((expMs - Date.now()) / 1000))));
+              }
+            } else if (full.ttlSeconds) {
+              ttlStr = String(full.ttlSeconds);
+            }
+            if (ttlStr && (full.expiresAt || !Array.from(ttlSel.options).some(opt => opt.value === ttlStr))) {
               const customOpt = document.createElement("option");
               customOpt.value = ttlStr;
-              customOpt.textContent = `${ttlStr}s`;
+              customOpt.textContent = `${ttlStr}s${full.expiresAt ? " (原到期時間)" : ""}`;
               customOpt.dataset.customTtl = "1";
               ttlSel.appendChild(customOpt);
             }
@@ -5107,7 +5115,9 @@
     circleSkillExpectedVer = 0;
     $("chat-skill-slug").value = "";
     $("chat-skill-slug").readOnly = false;
-    $("chat-skill-ttl").value = "";
+    const ttlSel = $("chat-skill-ttl");
+    Array.from(ttlSel.querySelectorAll('option[data-custom-ttl="1"]')).forEach(opt => opt.remove());
+    ttlSel.value = "";
     $("chat-skill-content").value = "";
     $("chat-skill-status").textContent = "";
     setSkillEditorMode("doc");

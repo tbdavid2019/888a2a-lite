@@ -3515,10 +3515,50 @@ class CircleSharedSkillsTests(unittest.TestCase):
             self.assertEqual(q_404w.finished, [416])
             self.assertEqual(wstore.get_minutes("hub-1", "pub", "grp-1", "s-404-won")["hub_concluded"], 1)
 
-            # Markdown export sanitizes '.'/'..' traversal segments safely within base_dir.
+            # Markdown export prevents collisions (a.b vs a_b) and refuses symlink escapes before mkdir/chmod.
             with tempfile.TemporaryDirectory() as md_tmp:
                 safe_p = bridge.export_minutes_markdown("..", "../x", ".", "../s", "hello", base_dir=md_tmp)
                 self.assertTrue(os.path.realpath(safe_p).startswith(os.path.realpath(md_tmp) + os.sep))
+                p_dot = bridge.export_minutes_markdown("hub-1", "pub", "grp-1", "a.b", "dot", base_dir=md_tmp)
+                p_und = bridge.export_minutes_markdown("hub-1", "pub", "grp-1", "a_b", "und", base_dir=md_tmp)
+                self.assertNotEqual(p_dot, p_und)
+                with tempfile.TemporaryDirectory() as outside_dir:
+                    outside_sub = os.path.join(md_tmp, "symhub")
+                    os.symlink(outside_dir, outside_sub)
+                    with self.assertRaises(ValueError):
+                        bridge.export_minutes_markdown("symhub", "pub", "grp-1", "s1", "hello", base_dir=md_tmp)
+
+            # Real HubClient with unresolved get_me fails closed even when task supplies hubId/circleId.
+            real_unres = bridge.HubClient("https://hub.example", "agent-sec", "tok-sec")
+            with mock.patch.object(real_unres, "get_me", side_effect=bridge.urllib.error.URLError("down")):
+                with self.assertRaises(bridge.SecretaryDeliveryRetryError):
+                    bridge.process_secretary_synthesis_task(
+                        real_unres, backend_never, _Q(), 417,
+                        {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-unres", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                        charter_cache=None, work_store=wstore,
+                    )
+
+            # HTTP 404/410 on session lookup during reconciliation returns INDETERMINATE and retains draft for retry.
+            hub_get_404 = mock.Mock()
+            hub_get_404.hub_id = "hub-1"
+            hub_get_404.circle_id = "pub"
+            hub_get_404.agent_id = "agent-sec"
+            hub_get_404.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_get_404.conclude_meeting_session.side_effect = bridge.urllib.error.HTTPError(
+                "https://hub.example/conclude", 404, "Not Found", {}, io.BytesIO(b'{}')
+            )
+            hub_get_404.get_meeting_session.side_effect = bridge.urllib.error.HTTPError(
+                "https://hub.example/sess", 410, "Gone", {}, io.BytesIO(b'{}')
+            )
+            q_g404 = _Q()
+            with self.assertRaises(bridge.SecretaryDeliveryRetryError), mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_get_404, backend_rec, q_g404, 418,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-get-410", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(q_g404.finished, [])
+            self.assertIsNotNone(wstore.get_minutes("hub-1", "pub", "grp-1", "s-get-410"))
 
             # finalize_concluded_minutes CAS rejects mismatched epoch without inserting export_outbox rows.
             self.assertTrue(wstore.save_minutes(

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tbdavid2019/888a2a-lite/internal/circle"
 	"github.com/tbdavid2019/888a2a-lite/internal/hub"
 	"github.com/tbdavid2019/888a2a-lite/internal/store"
 )
@@ -105,8 +106,11 @@ func (service *Service) PutGroupCharter(ctx context.Context, agentID, token, gro
 		if !freshGroup.IsActive() || freshGroup.CircleID != member.CircleID {
 			return ErrGroupUnavailable
 		}
-		freshMember, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
-		if mErr != nil || !freshMember.IsActive() || !freshMember.CanManageMembers() {
+		freshMember, mErr := service.verifyTxActiveMember(ctx, tx, groupID, agentID)
+		if mErr != nil {
+			return mErr
+		}
+		if !freshMember.CanManageMembers() {
 			return ErrForbidden
 		}
 		charter := hub.GroupCharter{HubID: service.config.HubID, CircleID: freshGroup.CircleID, GroupID: groupID, Content: input.Content, ContentHash: hub.GroupCharterContentHash(input.Content), UpdatedBy: agentID}
@@ -221,6 +225,9 @@ func (service *Service) AppointGroupSecretary(ctx context.Context, agentID, toke
 		if !curActor.IsActive() || !curActor.CanManageMembers() || curActorAgent.RevokedAt != nil || !curActorAgent.ExpiresAt.After(now) {
 			return ErrForbidden
 		}
+		if cErr := service.verifyTxActiveCircle(ctx, tx, curActor.CircleID); cErr != nil {
+			return cErr
+		}
 		grp, grpErr := tx.Groups().FindGroup(ctx, groupID)
 		if grpErr != nil {
 			return grpErr
@@ -294,8 +301,11 @@ func (service *Service) RenewGroupSecretary(ctx context.Context, agentID, token,
 		if !freshGroup.IsActive() || freshGroup.CircleID != member.CircleID {
 			return ErrGroupUnavailable
 		}
-		freshMember, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
-		if mErr != nil || !freshMember.IsActive() || freshMember.CircleID != freshGroup.CircleID {
+		freshMember, mErr := service.verifyTxActiveMember(ctx, tx, groupID, agentID)
+		if mErr != nil {
+			return mErr
+		}
+		if freshMember.CircleID != freshGroup.CircleID {
 			return ErrForbidden
 		}
 		now := service.now().UTC()
@@ -325,13 +335,22 @@ func (service *Service) RevokeGroupSecretary(ctx context.Context, agentID, token
 		if !freshGroup.IsActive() || freshGroup.CircleID != member.CircleID {
 			return ErrGroupUnavailable
 		}
-		freshMember, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
-		if mErr != nil || !freshMember.IsActive() || freshMember.CircleID != freshGroup.CircleID {
+		freshMember, mErr := service.verifyTxActiveMember(ctx, tx, groupID, agentID)
+		if mErr != nil {
+			return mErr
+		}
+		if freshMember.CircleID != freshGroup.CircleID {
 			return ErrForbidden
 		}
 		if !freshMember.CanManageMembers() {
 			sec, secErr := tx.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, freshGroup.CircleID, groupID)
-			if secErr != nil || sec.State != hub.SecretaryActive || sec.AgentID != agentID {
+			if secErr != nil {
+				if errors.Is(secErr, store.ErrNotFound) {
+					return ErrForbidden
+				}
+				return secErr
+			}
+			if sec.State != hub.SecretaryActive || sec.AgentID != agentID {
 				return ErrForbidden
 			}
 		}
@@ -409,6 +428,9 @@ func (service *Service) InviteMember(ctx context.Context, agentID, token, groupI
 		}
 		if !curActor.IsActive() || !curActor.CanManageMembers() || curActorAgent.RevokedAt != nil || !curActorAgent.ExpiresAt.After(now) {
 			return ErrForbidden
+		}
+		if cErr := service.verifyTxActiveCircle(ctx, tx, curActor.CircleID); cErr != nil {
+			return cErr
 		}
 		curGroup, grpErr := tx.Groups().FindGroup(ctx, groupID)
 		if grpErr != nil {
@@ -644,8 +666,11 @@ func (service *Service) RemoveMember(ctx context.Context, agentID, token, groupI
 		if !freshGroup.IsActive() || freshGroup.CircleID != actor.CircleID {
 			return ErrGroupUnavailable
 		}
-		freshActor, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
-		if mErr != nil || !freshActor.IsActive() || !freshActor.CanManageMembers() || freshActor.AgentID == targetAgentID {
+		freshActor, mErr := service.verifyTxActiveMember(ctx, tx, groupID, agentID)
+		if mErr != nil {
+			return mErr
+		}
+		if !freshActor.CanManageMembers() || freshActor.AgentID == targetAgentID {
 			return ErrForbidden
 		}
 		return tx.Groups().RemoveMember(ctx, groupID, targetAgentID, service.now().UTC())
@@ -675,8 +700,11 @@ func (service *Service) TransferOwnership(ctx context.Context, agentID, token, g
 		if !freshGroup.IsActive() || freshGroup.CircleID != actor.CircleID || freshGroup.OwnerAgentID != agentID {
 			return ErrForbidden
 		}
-		freshActor, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
-		if mErr != nil || !freshActor.IsActive() || freshActor.Role != hub.GroupRoleOwner {
+		freshActor, mErr := service.verifyTxActiveMember(ctx, tx, groupID, agentID)
+		if mErr != nil {
+			return mErr
+		}
+		if freshActor.Role != hub.GroupRoleOwner {
 			return ErrForbidden
 		}
 		return tx.Groups().TransferOwnership(ctx, groupID, agentID, targetAgentID)
@@ -706,8 +734,11 @@ func (service *Service) ArchiveGroup(ctx context.Context, agentID, token, groupI
 		if !freshGroup.IsActive() || freshGroup.CircleID != actor.CircleID {
 			return ErrGroupUnavailable
 		}
-		freshActor, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
-		if mErr != nil || !freshActor.IsActive() || freshActor.Role != hub.GroupRoleOwner {
+		freshActor, mErr := service.verifyTxActiveMember(ctx, tx, groupID, agentID)
+		if mErr != nil {
+			return mErr
+		}
+		if freshActor.Role != hub.GroupRoleOwner {
 			return ErrForbidden
 		}
 		return tx.Groups().ArchiveGroup(ctx, groupID, service.now().UTC())
@@ -755,8 +786,11 @@ func (service *Service) GroupHistory(ctx context.Context, agentID, token, groupI
 		if gErr != nil {
 			return gErr
 		}
-		freshMember, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
-		if mErr != nil || !freshMember.IsActive() || freshMember.CircleID != freshGroup.CircleID {
+		freshMember, mErr := service.verifyTxActiveMember(ctx, tx, groupID, agentID)
+		if mErr != nil {
+			return mErr
+		}
+		if freshMember.CircleID != freshGroup.CircleID {
 			return ErrForbidden
 		}
 		base, lErr := tx.Groups().ListGroupMessages(ctx, groupID, agentID, afterID, limit)
@@ -788,6 +822,37 @@ func (service *Service) GroupHistory(ctx context.Context, agentID, token, groupI
 	return items, next, nil
 }
 
+func (service *Service) verifyTxActiveCircle(ctx context.Context, tx store.TxStore, circleID string) error {
+	if service.circleResolver.Mode() != circle.ModeMulti {
+		return nil
+	}
+	circleRecord, circleErr := tx.Circles().FindCircle(ctx, circleID)
+	if circleErr != nil {
+		if errors.Is(circleErr, store.ErrNotFound) {
+			return ErrCircleDisabled
+		}
+		return circleErr
+	}
+	if circleRecord.State == hub.CircleStateDisabled {
+		return ErrCircleDisabled
+	}
+	return nil
+}
+
+func (service *Service) verifyTxActiveMember(ctx context.Context, tx store.TxStore, groupID, agentID string) (hub.GroupMember, error) {
+	member, err := tx.Groups().FindMember(ctx, groupID, agentID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return hub.GroupMember{}, ErrForbidden
+		}
+		return hub.GroupMember{}, err
+	}
+	if !member.IsActive() {
+		return hub.GroupMember{}, ErrForbidden
+	}
+	return member, nil
+}
+
 func (service *Service) verifyTxActiveAgent(ctx context.Context, tx store.TxStore, agentID string) error {
 	agent, err := tx.Agents().FindAgent(ctx, agentID)
 	if err != nil {
@@ -800,19 +865,7 @@ func (service *Service) verifyTxActiveAgent(ctx context.Context, tx store.TxStor
 	if state == hub.AgentStateExpired || state == hub.AgentStateRevoked {
 		return ErrUnauthenticated
 	}
-	if service.circleResolver.Mode() == circle.ModeMulti {
-		circleRecord, circleErr := tx.Circles().FindCircle(ctx, agent.CircleID)
-		if circleErr != nil {
-			if errors.Is(circleErr, store.ErrNotFound) {
-				return ErrCircleDisabled
-			}
-			return circleErr
-		}
-		if circleRecord.State == hub.CircleStateDisabled {
-			return ErrCircleDisabled
-		}
-	}
-	return nil
+	return service.verifyTxActiveCircle(ctx, tx, agent.CircleID)
 }
 
 func (service *Service) mergeSecretaryWindowMessages(ctx context.Context, tx store.TxStore, group hub.Group, agentID string, afterID uint64, limit int, base []hub.GroupMessage) ([]hub.GroupMessage, error) {
@@ -925,8 +978,11 @@ func (service *Service) SendGroupMessage(ctx context.Context, agentID, token, gr
 		if !freshGroup.IsActive() || freshGroup.CircleID != member.CircleID {
 			return ErrGroupUnavailable
 		}
-		freshMember, mErr := tx.Groups().FindMember(ctx, groupID, agentID)
-		if mErr != nil || !freshMember.IsActive() || freshMember.CircleID != freshGroup.CircleID {
+		freshMember, mErr := service.verifyTxActiveMember(ctx, tx, groupID, agentID)
+		if mErr != nil {
+			return mErr
+		}
+		if freshMember.CircleID != freshGroup.CircleID {
 			return ErrForbidden
 		}
 		senderAgent, agErr := tx.Agents().FindAgent(ctx, agentID)
@@ -1152,6 +1208,9 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 		if !curActor.IsActive() || curAgent.RevokedAt != nil || !curAgent.ExpiresAt.After(now) || !isAuthorizedMeetingTrigger(curActor, curAgent) {
 			return ErrForbidden
 		}
+		if cErr := service.verifyTxActiveCircle(ctx, tx, curActor.CircleID); cErr != nil {
+			return cErr
+		}
 		actor = curActor
 		group, err := tx.Groups().FindGroup(ctx, groupID)
 		if err != nil {
@@ -1336,6 +1395,9 @@ func (service *Service) ConcludeMeetingSession(ctx context.Context, agentID, tok
 		}
 		if curAgent.RevokedAt != nil || !curAgent.ExpiresAt.After(now) {
 			return ErrForbidden
+		}
+		if cErr := service.verifyTxActiveCircle(ctx, tx, curMember.CircleID); cErr != nil {
+			return cErr
 		}
 		member = curMember
 		grp, grpErr := tx.Groups().FindGroup(ctx, groupID)

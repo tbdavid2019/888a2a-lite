@@ -1588,10 +1588,11 @@ def _safe_outbound_urlopen(req, host_allowlist=None, allow_insecure=False, timeo
 
 def _safe_fs_component(raw_value, fallback):
     val = str(raw_value or "")
-    sanitized = re.sub(r"[^A-Za-z0-9_\-]", "_", val).strip("._-")
-    if not sanitized or sanitized in (".", ".."):
-        return fallback
-    return sanitized
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_\-]*", val):
+        return val
+    prefix = re.sub(r"[^A-Za-z0-9_\-]", "_", val).strip("._-") or fallback
+    digest = hashlib.sha256(val.encode("utf-8")).hexdigest()[:12]
+    return f"{prefix}_{digest}"
 
 
 def export_minutes_markdown(hub_id, circle_id, group_id, session_id, rendered_markdown, base_dir=None):
@@ -1603,12 +1604,28 @@ def export_minutes_markdown(hub_id, circle_id, group_id, session_id, rendered_ma
     safe_group = _safe_fs_component(group_id, "group")
     safe_session = _safe_fs_component(session_id, "session")
 
+    os.makedirs(base_dir, mode=0o700, exist_ok=True)
     base_real = os.path.realpath(base_dir)
-    target_dir = os.path.join(base_dir, safe_hub, safe_circle, safe_group)
-    os.makedirs(target_dir, mode=0o700, exist_ok=True)
-    os.chmod(target_dir, 0o700)
+    if os.path.islink(base_dir):
+        raise ValueError(f"Unsafe symlink markdown export base directory: {base_dir}")
+    curr = base_dir
+    for seg in (safe_hub, safe_circle, safe_group):
+        curr = os.path.join(curr, seg)
+        if os.path.lexists(curr):
+            if os.path.islink(curr) or not os.path.isdir(curr):
+                raise ValueError(f"Unsafe export path segment: {curr}")
+            if not os.path.realpath(curr).startswith(base_real + os.sep):
+                raise ValueError(f"Unsafe markdown export destination outside base directory: {curr}")
+            os.chmod(curr, 0o700)
+        else:
+            os.mkdir(curr, 0o700)
+            if not os.path.realpath(curr).startswith(base_real + os.sep):
+                raise ValueError(f"Unsafe markdown export destination outside base directory: {curr}")
+    target_dir = curr
 
     target_file = os.path.join(target_dir, f"{safe_session}.md")
+    if os.path.lexists(target_file) and os.path.islink(target_file):
+        raise ValueError(f"Unsafe symlink export file target: {target_file}")
     target_real = os.path.realpath(target_file)
     if not target_real.startswith(base_real + os.sep):
         raise ValueError(f"Unsafe markdown export destination outside base directory: {target_file}")
@@ -2037,9 +2054,9 @@ def _fetch_hub_session_state(hub_client, group_id, session_id):
     try:
         live_sess = getter(group_id, session_id)
     except urllib.error.HTTPError as ghe:
-        if ghe.code == 403:
+        if ghe.code in (403, 404, 410):
             return "INDETERMINATE", None
-        if ghe.code in (404, 409, 410):
+        if ghe.code == 409:
             return "UNCONCLUDED", None
         raise SecretaryDeliveryRetryError(f"Transient HTTP {ghe.code} reconciling session '{session_id}': {ghe}") from ghe
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as gexc:
@@ -2071,7 +2088,18 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
     client_circle = getattr(hub_client, "circle_id", None)
     client_hub = client_hub.strip() if isinstance(client_hub, str) and client_hub.strip() else None
     client_circle = client_circle.strip() if isinstance(client_circle, str) and client_circle.strip() else None
-    if not client_hub or not client_circle:
+    if isinstance(hub_client, HubClient):
+        try:
+            hub_client.resolve_scope()
+        except Exception as exc:
+            raise SecretaryDeliveryRetryError(f"Failed verifying HubClient scope for synthesis task '{session_id}': {exc}") from exc
+        c_hub2 = getattr(hub_client, "hub_id", None)
+        c_circ2 = getattr(hub_client, "circle_id", None)
+        client_hub = c_hub2.strip() if isinstance(c_hub2, str) and c_hub2.strip() else None
+        client_circle = c_circ2.strip() if isinstance(c_circ2, str) and c_circ2.strip() else None
+        if not client_hub or not client_circle:
+            raise SecretaryDeliveryRetryError(f"Authenticated HubClient scope unavailable for synthesis task '{session_id}'; failing closed")
+    elif not client_hub or not client_circle:
         resolver = getattr(hub_client, "resolve_scope", None)
         if callable(resolver):
             try:
@@ -2088,8 +2116,8 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
         print(f"[!] [Security Guard] Scope mismatch on synthesis task '{session_id}' (req=({req_hub},{req_circle}) vs client=({client_hub},{client_circle})).", file=sys.stderr)
         queue.finish(seq)
         return
-    hub_id = req_hub or client_hub
-    circle_id = req_circle or client_circle
+    hub_id = client_hub or req_hub
+    circle_id = client_circle or req_circle
     if not hub_id or not circle_id or not isinstance(group_id, str) or not group_id.strip():
         raise SecretaryDeliveryRetryError(f"Missing verified Hub/Circle/Group scope for synthesis task '{session_id}'; failing closed")
     verified_hub_id = hub_id
