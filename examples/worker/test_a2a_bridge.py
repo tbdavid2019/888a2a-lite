@@ -2734,9 +2734,22 @@ class CircleSharedSkillsTests(unittest.TestCase):
         }
         with mock.patch.object(bridge, "process_secretary_synthesis_task") as mock_synth, \
              mock.patch("sys.stdout", io.StringIO()):
-            bridge.process_queued_task(client, mock.Mock(), q, untrusted_row, "SecBot")
+            bridge.process_queued_task(client, mock.Mock(), q, untrusted_row, "SecBot", secretary_mode=True, secretary_group_id="grp-1")
             mock_synth.assert_not_called()
             self.assertEqual(q.finished, [401])
+
+            # Non-secretary or mismatched secretary_group_id rejects even TRUSTED GOVERNANCE_COMMAND synthesis tasks!
+            trusted_wrong_role = {
+                "acked": 1,
+                "item_json": json.dumps({
+                    "sequence": 4011, "groupId": "grp-1", "trust": "GOVERNANCE_COMMAND",
+                    "message": json.dumps({"type": "MEETING_SYNTHESIS", "groupId": "grp-1", "sessionId": "s-1"}),
+                }),
+            }
+            bridge.process_queued_task(client, mock.Mock(), q, trusted_wrong_role, "WorkerBot", secretary_mode=False)
+            bridge.process_queued_task(client, mock.Mock(), q, trusted_wrong_role, "SecOtherGrp", secretary_mode=True, secretary_group_id="grp-other")
+            mock_synth.assert_not_called()
+            self.assertEqual(q.finished, [401, 4011, 4011])
 
         with tempfile.TemporaryDirectory() as directory:
             mock_hub = mock.Mock()
@@ -3059,13 +3072,13 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 "https://hub.example/session", 403, "Forbidden", {}, io.BytesIO(b'{"error":"removed"}')
             )
             q_indet = _Q()
-            with mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(bridge.SecretaryDeliveryRetryError), mock.patch("sys.stdout", io.StringIO()):
                 bridge.process_secretary_synthesis_task(
                     hub_indet, backend_rec, q_indet, 4093,
                     {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-indet", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
                     charter_cache=None, work_store=wstore,
                 )
-            self.assertEqual(q_indet.finished, [4093])
+            self.assertEqual(q_indet.finished, [])
             indet_row = wstore.get_minutes("hub-1", "pub", "grp-1", "s-indet")
             self.assertIsNotNone(indet_row)
             self.assertEqual(indet_row["hub_concluded"], 0)
@@ -3184,7 +3197,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 sleep_calls.append(1)
                 if len(sleep_calls) >= 2:
                     stop_w.set()
-            t_w = threading.Thread(target=bridge.run_work_worker, args=(hub_wretry, backend_never, q_worker, "SecBot"), kwargs={"stop_event": stop_w, "idle_event": idle_w, "work_db_path": wstore.db_path, "secretary_mode": True}, daemon=True)
+            t_w = threading.Thread(target=bridge.run_work_worker, args=(hub_wretry, backend_never, q_worker, "SecBot"), kwargs={"stop_event": stop_w, "idle_event": idle_w, "work_db_path": wstore.db_path, "secretary_mode": True, "secretary_group_id": "grp-1"}, daemon=True)
             with mock.patch("time.sleep", fake_sleep), mock.patch("sys.stderr", io.StringIO()):
                 t_w.start()
                 t_w.join(timeout=5)
@@ -3281,10 +3294,11 @@ class CircleSharedSkillsTests(unittest.TestCase):
             self.assertIsNotNone(wstore.get_minutes("hub-1", "pub", "grp-1", "s-ooo"))
             self.assertEqual(wstore.get_minutes("hub-1", "pub", "grp-1", "s-ooo")["epoch"], 2)
 
-            # Scoped export_outbox filters by hub_id, circle_id, and enabled_providers + forwards Idempotency-Key header.
+            # Scoped export_outbox filters by hub_id, circle_id, group_id, and enabled_providers + forwards Idempotency-Key header.
             exp_match = wstore.enqueue_export("hub-1", "pub", "grp-1", "s-exp-scope", "WEBHOOK", "# Match")
             exp_other_hub = wstore.enqueue_export("hub-other", "pub", "grp-1", "s-exp-scope", "WEBHOOK", "# OtherHub")
             exp_other_circle = wstore.enqueue_export("hub-1", "priv", "grp-1", "s-exp-scope", "WEBHOOK", "# OtherCircle")
+            exp_other_group = wstore.enqueue_export("hub-1", "pub", "grp-other", "s-exp-scope", "WEBHOOK", "# OtherGroup")
             exp_disabled = wstore.enqueue_export("hub-1", "pub", "grp-1", "s-exp-scope", "GITHUB", "# Disabled")
             captured_reqs = []
             def fake_urlopen(req, timeout=15):
@@ -3296,15 +3310,16 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 return resp_m
             with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), mock.patch.dict(os.environ, {"A2A_EXPORT_WEBHOOK_URL": "https://hooks.example.test/a2a"}, clear=False):
                 scoped_res = wstore.process_export_outbox(
-                    hub_id="hub-1", circle_id="pub", enabled_providers={"WEBHOOK"},
+                    hub_id="hub-1", circle_id="pub", group_id="grp-1", enabled_providers={"WEBHOOK"}, require_scope=True,
                 )
             self.assertEqual([r["job_id"] for r in scoped_res], [exp_match["job_id"]])
             self.assertEqual(captured_reqs[0].get_header("Idempotency-key"), exp_match["idempotency_key"])
             with wstore._get_conn() as conn:
                 s_oh = conn.execute("SELECT state FROM export_outbox WHERE job_id=?", (exp_other_hub["job_id"],)).fetchone()["state"]
                 s_oc = conn.execute("SELECT state FROM export_outbox WHERE job_id=?", (exp_other_circle["job_id"],)).fetchone()["state"]
+                s_og = conn.execute("SELECT state FROM export_outbox WHERE job_id=?", (exp_other_group["job_id"],)).fetchone()["state"]
                 s_dis = conn.execute("SELECT state FROM export_outbox WHERE job_id=?", (exp_disabled["job_id"],)).fetchone()["state"]
-            self.assertEqual((s_oh, s_oc, s_dis), ("PENDING", "PENDING", "PENDING"))
+            self.assertEqual((s_oh, s_oc, s_og, s_dis), ("PENDING", "PENDING", "PENDING", "PENDING"))
 
             # Non-secretary workers (secretary_mode=False) must NOT touch shared export_outbox, whereas secretary_mode=True sweeps matching Hub/Circle.
             exp_worker_job = wstore.enqueue_export("hub-nonsec", "pub", "grp-1", "s-nonsec", "MARKDOWN", "# Wait")
@@ -3342,7 +3357,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
             t_s = threading.Thread(
                 target=bridge.run_work_worker,
                 args=(hub_nonsec, backend_never, q_nonsec, "SecBot"),
-                kwargs={"stop_event": stop_s, "idle_event": idle_s, "work_db_path": wstore.db_path, "secretary_mode": True},
+                kwargs={"stop_event": stop_s, "idle_event": idle_s, "work_db_path": wstore.db_path, "secretary_mode": True, "secretary_group_id": "grp-1"},
                 daemon=True,
             )
             with mock.patch("time.sleep", fake_s_sleep):
@@ -3408,11 +3423,49 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 iso_state = conn.execute("SELECT state FROM export_outbox WHERE job_id=?", (other_hub_job["job_id"],)).fetchone()["state"]
             self.assertEqual(iso_state, "PENDING")
 
-            # DNS resolution returning private IP is blocked by SSRF guard.
+            # DNS resolution returning private IP is blocked by SSRF guard, and require_dns=True fails closed on DNS errors.
             with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("10.0.0.8", 443))]):
                 with self.assertRaises(ValueError) as dns_ctx:
                     bridge.validate_outbound_url("https://rebind.example.test/hook")
                 self.assertIn("SSRF protection", str(dns_ctx.exception))
+            with mock.patch("socket.getaddrinfo", side_effect=OSError("dns timeout")):
+                with self.assertRaises(ValueError) as fail_ctx:
+                    bridge.validate_outbound_url("https://nx.example.test/hook", require_dns=True)
+                self.assertIn("DNS resolution failed", str(fail_ctx.exception))
+
+            # Cross-origin redirect strips Authorization/Cookie/X-Hub-Signature-256 and pins resolved public IP.
+            class _FakeOpener:
+                def open(self_inner, req_inner, timeout=10):
+                    return req_inner
+            req_redir = bridge.urllib.request.Request(
+                "https://src.example.test/hook",
+                headers={"Authorization": "Bearer sec-tok", "X-Hub-Signature-256": "sha256=abc", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with mock.patch.object(bridge.urllib.request, "urlopen", bridge._ORIG_URLOPEN), \
+                 mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]), \
+                 mock.patch.object(bridge.urllib.request, "build_opener") as mock_build:
+                built_handlers = []
+                def _capture_opener(*handlers):
+                    built_handlers.extend(handlers)
+                    return _FakeOpener()
+                mock_build.side_effect = _capture_opener
+                bridge._safe_outbound_urlopen(req_redir)
+                redir_handler = next(h for h in built_handlers if isinstance(h, bridge.urllib.request.HTTPRedirectHandler))
+                redirected = redir_handler.redirect_request(req_redir, None, 302, "Found", {}, "https://dst.example.test/other")
+                self.assertIsNotNone(redirected)
+                self.assertFalse(any(k.lower() in ("authorization", "x-hub-signature-256") for k in list(redirected.headers.keys()) + list(redirected.unredirected_hdrs.keys())))
+
+            # finalize_concluded_minutes CAS rejects mismatched epoch without inserting export_outbox rows.
+            self.assertTrue(wstore.save_minutes(
+                "hub-1", "pub", "grp-1", "s-fin-cas", 1, 1, 1, "E2", "# E2", "mock", [], [], synth_locked=1, epoch=2,
+            ))
+            self.assertFalse(wstore.finalize_concluded_minutes(
+                "hub-1", "pub", "grp-1", "s-fin-cas", "E1", "# E1", expected_epoch=1,
+            ))
+            with wstore._get_conn() as conn:
+                fin_jobs = conn.execute("SELECT 1 FROM export_outbox WHERE session_id='s-fin-cas'").fetchall()
+            self.assertEqual(fin_jobs, [])
 
 
 def json_item(row):

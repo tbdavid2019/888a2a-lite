@@ -95,6 +95,9 @@ func (service *Service) PutGroupCharter(ctx context.Context, agentID, token, gro
 	var result hub.GroupCharter
 	var duplicate bool
 	err = service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		if aErr := service.verifyTxActiveAgent(ctx, tx, agentID); aErr != nil {
+			return aErr
+		}
 		freshGroup, gErr := tx.Groups().FindGroup(ctx, groupID)
 		if gErr != nil {
 			return gErr
@@ -596,6 +599,9 @@ func (service *Service) RemoveMember(ctx context.Context, agentID, token, groupI
 		return ErrForbidden
 	}
 	err = service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		if aErr := service.verifyTxActiveAgent(ctx, tx, agentID); aErr != nil {
+			return aErr
+		}
 		freshGroup, gErr := tx.Groups().FindGroup(ctx, groupID)
 		if gErr != nil {
 			return gErr
@@ -639,6 +645,9 @@ func (service *Service) ArchiveGroup(ctx context.Context, agentID, token, groupI
 		return ErrForbidden
 	}
 	err = service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		if aErr := service.verifyTxActiveAgent(ctx, tx, agentID); aErr != nil {
+			return aErr
+		}
 		freshGroup, gErr := tx.Groups().FindGroup(ctx, groupID)
 		if gErr != nil {
 			return gErr
@@ -688,6 +697,9 @@ func (service *Service) GroupHistory(ctx context.Context, agentID, token, groupI
 	}
 	var messages []hub.GroupMessage
 	err := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		if aErr := service.verifyTxActiveAgent(ctx, tx, agentID); aErr != nil {
+			return aErr
+		}
 		freshGroup, gErr := tx.Groups().FindGroup(ctx, groupID)
 		if gErr != nil {
 			return gErr
@@ -725,7 +737,19 @@ func (service *Service) GroupHistory(ctx context.Context, agentID, token, groupI
 	return items, next, nil
 }
 
-func (service *Service) mergeSecretaryWindowMessages(ctx context.Context, tx store.TxStore, group hub.AgentGroup, agentID string, afterID uint64, limit int, base []hub.GroupMessage) ([]hub.GroupMessage, error) {
+func (service *Service) verifyTxActiveAgent(ctx context.Context, tx store.TxStore, agentID string) error {
+	agent, err := tx.Agents().FindAgent(ctx, agentID)
+	if err != nil {
+		return ErrUnauthenticated
+	}
+	state := agent.StateAt(service.now().UTC())
+	if state == hub.AgentStateExpired || state == hub.AgentStateRevoked {
+		return ErrUnauthenticated
+	}
+	return nil
+}
+
+func (service *Service) mergeSecretaryWindowMessages(ctx context.Context, tx store.TxStore, group hub.Group, agentID string, afterID uint64, limit int, base []hub.GroupMessage) ([]hub.GroupMessage, error) {
 	now := service.now().UTC()
 	sec, secErr := tx.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, group.CircleID, group.GroupID)
 	if secErr != nil {
@@ -781,13 +805,8 @@ func (service *Service) mergeSecretaryWindowMessages(ctx context.Context, tx sto
 	for _, m := range base {
 		byID[m.ID] = m
 	}
-	collected := 0
 	for _, w := range windows {
-		remaining := limit - collected
-		if remaining <= 0 {
-			break
-		}
-		winMsgs, winErr := tx.Groups().ListGroupMessagesInWindowForAgent(ctx, group.GroupID, group.CircleID, agentID, afterID, w.start, w.cutoff, remaining)
+		winMsgs, winErr := tx.Groups().ListGroupMessagesInWindowForAgent(ctx, group.GroupID, group.CircleID, agentID, afterID, w.start, w.cutoff, limit)
 		if winErr != nil {
 			return base, winErr
 		}
@@ -795,7 +814,15 @@ func (service *Service) mergeSecretaryWindowMessages(ctx context.Context, tx sto
 			if _, exists := byID[m.ID]; !exists {
 				byID[m.ID] = m
 			}
-			collected++
+		}
+		belowCutoff := 0
+		for id := range byID {
+			if id <= w.cutoff {
+				belowCutoff++
+			}
+		}
+		if belowCutoff >= limit {
+			break
 		}
 	}
 	merged := make([]hub.GroupMessage, 0, len(byID))

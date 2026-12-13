@@ -142,7 +142,7 @@ $$\text{Local Safety Policy} > \text{Human-approved Group Charter} > \text{Untru
 - 路徑規格：`~/.a2a/exports/<hubScope>/<circleScope>/<groupScope>/<sessionId>.md`
 - 檔案安全：強制 `0600` 權限；使用隨機臨時檔名寫入後，以原子替換（Atomic Rename）更新目標檔案。
 ### 匯出發布箱（Export Outbox）與重試策略
-- 支援指數退避重試（Exponential Backoff）：當外部端點暫時斷線時，以 5s、10s、20s... 逐步退避。
+- 支援指數退避重試（Exponential Backoff）：當外部端點暫時斷線時，以 `5 * 2^attempts`（10s、20s、40s...）逐步退避。
 - 死信隊列（Dead-Letter Queue）：超過最大嘗試次數（預設 5 次）後自動轉入 `DEAD_LETTER` 狀態，避免堵塞發布佇列。
 - 至少一次交付與冪等鍵（At-Least-Once & Idempotency Key）：每筆匯出工作包含獨立 `idempotency_key` 與內容雜湊，並於外部 Webhook／Wiki／GitHub 請求轉發 `Idempotency-Key` 標頭供接收端依鍵去重（若請求已送達但本機寫入完成前中斷，逾時回收仍可能重送，故整體語義為至少一次交付）。
 ### 外部網路安全防護邊界（SSRF & Allowlist）

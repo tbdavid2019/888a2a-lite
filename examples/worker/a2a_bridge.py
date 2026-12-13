@@ -974,7 +974,7 @@ class SecretaryWorkStore:
                 WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ?
             """, (hub_id, circle_id, group_id, session_id))
 
-    def finalize_concluded_minutes(self, hub_id, circle_id, group_id, session_id, summary_text, rendered_md, max_attempts=5):
+    def finalize_concluded_minutes(self, hub_id, circle_id, group_id, session_id, summary_text, rendered_md, max_attempts=5, expected_epoch=None):
         exports = [("MARKDOWN", rendered_md)]
         webhook_url = os.getenv("A2A_EXPORT_WEBHOOK_URL", "").strip()
         if webhook_url:
@@ -988,10 +988,20 @@ class SecretaryWorkStore:
 
         now = datetime.now(timezone.utc).isoformat()
         with self._get_conn() as conn:
-            conn.execute("""
-                UPDATE group_minutes SET hub_concluded = 1
-                WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ?
-            """, (hub_id, circle_id, group_id, session_id))
+            if expected_epoch is not None:
+                upd_cur = conn.execute("""
+                    UPDATE group_minutes
+                    SET summary = ?, rendered_markdown = ?, hub_concluded = 1
+                    WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND epoch = ?
+                """, (summary_text, rendered_md, hub_id, circle_id, group_id, session_id, int(expected_epoch)))
+            else:
+                upd_cur = conn.execute("""
+                    UPDATE group_minutes
+                    SET summary = ?, rendered_markdown = ?, hub_concluded = 1
+                    WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ?
+                """, (summary_text, rendered_md, hub_id, circle_id, group_id, session_id))
+            if upd_cur.rowcount != 1:
+                return False
             for provider, payload in exports:
                 idem_key = f"export-{group_id}-{session_id}-{provider.lower()}"
                 existing = conn.execute("""
@@ -1007,6 +1017,7 @@ class SecretaryWorkStore:
                     (hub_id, circle_id, group_id, session_id, job_id, provider, payload, payload_hash, idempotency_key, attempts, max_attempts, next_retry_at, state, created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'PENDING', ?, ?)
                 """, (hub_id, circle_id, group_id, session_id, job_id, provider, payload, payload_hash, idem_key, max_attempts, now, now, now))
+        return True
 
     def delete_minutes(self, hub_id, circle_id, group_id, session_id, expected_epoch=None):
         with self._get_conn() as conn:
@@ -1250,9 +1261,14 @@ class SecretaryWorkStore:
             """, (hub_id, circle_id, group_id, session_id, job_id)).fetchone()
             return dict(row)
 
-    def process_export_outbox(self, export_handler=None, max_jobs=10, hub_id=None, circle_id=None, enabled_providers=None, require_scope=False):
+    def process_export_outbox(self, export_handler=None, max_jobs=10, hub_id=None, circle_id=None, group_id=None, enabled_providers=None, require_scope=False):
         if require_scope:
-            if not isinstance(hub_id, str) or not hub_id.strip() or not isinstance(circle_id, str) or not circle_id.strip() or enabled_providers is None:
+            if (
+                not isinstance(hub_id, str) or not hub_id.strip()
+                or not isinstance(circle_id, str) or not circle_id.strip()
+                or not isinstance(group_id, str) or not group_id.strip()
+                or enabled_providers is None
+            ):
                 return []
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat(timespec="microseconds")
@@ -1266,6 +1282,9 @@ class SecretaryWorkStore:
         if circle_id:
             clauses.append("circle_id = ?")
             params.append(circle_id)
+        if group_id:
+            clauses.append("group_id = ?")
+            params.append(group_id)
         if enabled_providers is not None:
             prov_list = [str(p).upper() for p in enabled_providers if p]
             if not prov_list:
@@ -1421,8 +1440,7 @@ def _is_forbidden_ip_obj(ip):
     )
 
 
-def validate_outbound_url(url, host_allowlist=None, allow_insecure_for_test=False):
-    """Enforce HTTPS, block private IP/SSRF, and verify against host allowlist."""
+def _resolve_pinned_target(url, host_allowlist=None, allow_insecure_for_test=False, require_dns=False):
     if not isinstance(url, str) or not url.strip():
         raise ValueError("URL cannot be empty")
     parsed = urllib.parse.urlparse(url.strip())
@@ -1433,34 +1451,7 @@ def validate_outbound_url(url, host_allowlist=None, allow_insecure_for_test=Fals
     if not hostname:
         raise ValueError("Invalid URL: missing hostname")
 
-    if not allow_insecure_for_test:
-        if hostname in ("localhost", "127.0.0.1", "::1") or hostname.endswith(".internal") or hostname.endswith(".local"):
-            raise ValueError(f"SSRF protection: destination '{hostname}' is forbidden")
-        is_ip = False
-        try:
-            ip = ipaddress.ip_address(hostname)
-            is_ip = True
-        except ValueError:
-            pass
-
-        if is_ip and _is_forbidden_ip_obj(ip):
-            raise ValueError(f"SSRF protection: IP destination '{hostname}' is private/forbidden")
-        if not is_ip:
-            import socket as _socket
-            try:
-                addr_infos = _socket.getaddrinfo(hostname, None, type=_socket.SOCK_STREAM)
-            except OSError:
-                addr_infos = []
-            for _fam, _stype, _proto, _canon, sockaddr in addr_infos:
-                raw_addr = sockaddr[0].split("%")[0] if sockaddr else ""
-                if not raw_addr:
-                    continue
-                try:
-                    resolved_ip = ipaddress.ip_address(raw_addr)
-                except ValueError:
-                    continue
-                if _is_forbidden_ip_obj(resolved_ip):
-                    raise ValueError(f"SSRF protection: resolved IP '{raw_addr}' for '{hostname}' is private/forbidden")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
 
     allowlist_env = os.getenv("A2A_EXPORT_ALLOWLIST", "").strip()
     effective_allowlist = set()
@@ -1472,6 +1463,58 @@ def validate_outbound_url(url, host_allowlist=None, allow_insecure_for_test=Fals
     if effective_allowlist and hostname not in effective_allowlist:
         raise ValueError(f"Host '{hostname}' is not permitted by export allowlist")
 
+    pinned_ip = hostname
+    if not allow_insecure_for_test:
+        if hostname in ("localhost", "127.0.0.1", "::1") or hostname.endswith(".internal") or hostname.endswith(".local"):
+            raise ValueError(f"SSRF protection: destination '{hostname}' is forbidden")
+        is_ip = False
+        try:
+            ip = ipaddress.ip_address(hostname)
+            is_ip = True
+        except ValueError:
+            ip = None
+
+        if is_ip:
+            if _is_forbidden_ip_obj(ip):
+                raise ValueError(f"SSRF protection: IP destination '{hostname}' is private/forbidden")
+            pinned_ip = str(ip)
+        else:
+            import socket as _socket
+            try:
+                addr_infos = _socket.getaddrinfo(hostname, port, type=_socket.SOCK_STREAM)
+            except OSError as exc:
+                if require_dns:
+                    raise ValueError(f"SSRF protection: DNS resolution failed for '{hostname}': {exc}") from exc
+                addr_infos = []
+            valid_ips = []
+            for _fam, _stype, _proto, _canon, sockaddr in addr_infos:
+                raw_addr = sockaddr[0].split("%")[0] if sockaddr else ""
+                if not raw_addr:
+                    continue
+                try:
+                    resolved_ip = ipaddress.ip_address(raw_addr)
+                except ValueError:
+                    continue
+                if _is_forbidden_ip_obj(resolved_ip):
+                    raise ValueError(f"SSRF protection: resolved IP '{raw_addr}' for '{hostname}' is private/forbidden")
+                valid_ips.append(str(resolved_ip))
+            if require_dns and not valid_ips:
+                raise ValueError(f"SSRF protection: no permitted IP resolved for '{hostname}'")
+            if valid_ips:
+                pinned_ip = valid_ips[0]
+
+    return {
+        "scheme": parsed.scheme.lower(),
+        "netloc": parsed.netloc.lower(),
+        "hostname": hostname,
+        "port": port,
+        "pinned_ip": pinned_ip,
+    }
+
+
+def validate_outbound_url(url, host_allowlist=None, allow_insecure_for_test=False, require_dns=False):
+    """Enforce HTTPS, block private IP/SSRF, and verify against host allowlist."""
+    _resolve_pinned_target(url, host_allowlist=host_allowlist, allow_insecure_for_test=allow_insecure_for_test, require_dns=require_dns)
     return True
 
 
@@ -1479,12 +1522,57 @@ def _safe_outbound_urlopen(req, host_allowlist=None, allow_insecure=False, timeo
     if urllib.request.urlopen is not _ORIG_URLOPEN:
         return urllib.request.urlopen(req, timeout=timeout)
 
+    import http.client as _http_client
+    import socket as _socket
+    import ssl as _ssl
+
+    initial_target = _resolve_pinned_target(
+        req.full_url, host_allowlist=host_allowlist, allow_insecure_for_test=allow_insecure, require_dns=True,
+    )
+    pinned_state = {"target": initial_target}
+    origin = (initial_target["scheme"], initial_target["netloc"])
+    ssl_context = _ssl.create_default_context()
+
+    class _PinnedHTTPSConnection(_http_client.HTTPSConnection):
+        def connect(self):
+            tgt = pinned_state["target"]
+            raw_sock = _socket.create_connection((tgt["pinned_ip"], tgt["port"]), self.timeout, self.source_address)
+            self.sock = ssl_context.wrap_socket(raw_sock, server_hostname=tgt["hostname"])
+
+    class _PinnedHTTPConnection(_http_client.HTTPConnection):
+        def connect(self):
+            tgt = pinned_state["target"]
+            self.sock = _socket.create_connection((tgt["pinned_ip"], tgt["port"]), self.timeout, self.source_address)
+
+    class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, r):
+            return self.do_open(_PinnedHTTPSConnection, r)
+
+    class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, r):
+            return self.do_open(_PinnedHTTPConnection, r)
+
     class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req_inner, fp, code, msg, headers, newurl):
-            validate_outbound_url(newurl, host_allowlist=host_allowlist, allow_insecure_for_test=allow_insecure)
-            return super().redirect_request(req_inner, fp, code, msg, headers, newurl)
+            new_req = super().redirect_request(req_inner, fp, code, msg, headers, newurl)
+            if new_req is None:
+                return None
+            next_target = _resolve_pinned_target(
+                new_req.full_url, host_allowlist=host_allowlist, allow_insecure_for_test=allow_insecure, require_dns=True,
+            )
+            pinned_state["target"] = next_target
+            if (next_target["scheme"], next_target["netloc"]) != origin:
+                for hdr_name in ("Authorization", "Proxy-Authorization", "Cookie", "X-Hub-Signature-256"):
+                    for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                        for k in list(hdr_dict.keys()):
+                            if k.lower() == hdr_name.lower():
+                                hdr_dict.pop(k, None)
+            return new_req
 
-    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    handlers = [urllib.request.ProxyHandler({}), _SafeRedirectHandler(), _PinnedHTTPSHandler()]
+    if allow_insecure:
+        handlers.append(_PinnedHTTPHandler())
+    opener = urllib.request.build_opener(*handlers)
     return opener.open(req, timeout=timeout)
 
 
@@ -1499,19 +1587,25 @@ def export_minutes_markdown(hub_id, circle_id, group_id, session_id, rendered_ma
 
     target_dir = os.path.join(base_dir, safe_hub, safe_circle, safe_group)
     os.makedirs(target_dir, mode=0o700, exist_ok=True)
+    os.chmod(target_dir, 0o700)
 
     target_file = os.path.join(target_dir, f"{safe_session}.md")
     tmp_file = os.path.join(target_dir, f".{safe_session}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
 
     redacted_content = redact_secrets(rendered_markdown)
-    with open(tmp_file, "w", encoding="utf-8") as f:
-        f.write(redacted_content)
     try:
+        fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(redacted_content)
         os.chmod(tmp_file, 0o600)
-    except OSError:
-        pass
-
-    os.replace(tmp_file, target_file)
+        os.replace(tmp_file, target_file)
+    except Exception:
+        try:
+            if os.path.exists(tmp_file):
+                os.unlink(tmp_file)
+        except OSError:
+            pass
+        raise
     return target_file
 
 
@@ -1873,14 +1967,20 @@ def _synthesize_and_persist_minutes(
     if not saved:
         locked_existing = work_store.get_minutes(hub_id, circle_id, group_id, session_id)
         if locked_existing:
+            if expected_epoch is not None and int(locked_existing.get("epoch") or 0) != int(expected_epoch):
+                raise SecretaryDeliveryRetryError(
+                    f"Concurrent draft for epoch {locked_existing.get('epoch')} saved while synthesizing epoch {expected_epoch} of '{session_id}'"
+                )
             print(f"[*] [Secretary] Session '{session_id}' minutes already locked cleanly; using canonical stored synthesis.")
             return locked_existing
+        raise SecretaryDeliveryRetryError(f"Failed locking synthesized minutes for '{session_id}'; retrying")
     print(f"[✓] [Secretary] Persisted draft minutes to work.db (Decisions: {decisions_cnt}, Actions: {actions_cnt}).")
     return {
         "summary": summary_text,
         "rendered_markdown": rendered_md,
         "decisions_count": decisions_cnt,
         "actions_count": actions_cnt,
+        "epoch": int(expected_epoch or 0),
         "hub_concluded": False,
     }
 
@@ -1951,15 +2051,17 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
             except Exception:
                 pass
     if isinstance(raw_hub_id, str) and raw_hub_id.strip():
-        hub_id = raw_hub_id.strip()
+        verified_hub_id = raw_hub_id.strip()
     else:
         client_hub_id = getattr(hub_client, "hub_id", None)
-        hub_id = client_hub_id.strip() if isinstance(client_hub_id, str) and client_hub_id.strip() else "public"
+        verified_hub_id = client_hub_id.strip() if isinstance(client_hub_id, str) and client_hub_id.strip() else None
     if isinstance(raw_circle_id, str) and raw_circle_id.strip():
-        circle_id = raw_circle_id.strip()
+        verified_circle_id = raw_circle_id.strip()
     else:
         client_circle_id = getattr(hub_client, "circle_id", None)
-        circle_id = client_circle_id.strip() if isinstance(client_circle_id, str) and client_circle_id.strip() else "public"
+        verified_circle_id = client_circle_id.strip() if isinstance(client_circle_id, str) and client_circle_id.strip() else None
+    hub_id = verified_hub_id or "public"
+    circle_id = verified_circle_id or "public"
     expected_epoch = synth_req.get("epoch")
 
     if work_store is None:
@@ -1976,8 +2078,7 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
         old_epoch = int(existing_minutes.get("epoch") or 0)
         st_tag, live_sess = _fetch_hub_session_state(hub_client, group_id, session_id)
         if st_tag == "INDETERMINATE":
-            queue.finish(seq)
-            return
+            raise SecretaryDeliveryRetryError(f"Indeterminate session state (HTTP 403) reconciling '{session_id}'; retaining draft for retry")
         if st_tag == "CONCLUDED":
             if old_epoch > 0 and _session_won_by_self(live_sess, hub_client, old_epoch):
                 existing_minutes["hub_concluded"] = 1
@@ -2026,8 +2127,7 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
                 queue.finish(seq)
                 return
             elif rec == "INDETERMINATE":
-                queue.finish(seq)
-                return
+                raise SecretaryDeliveryRetryError(f"Indeterminate session state (HTTP 403) reconciling '{session_id}'; retaining draft for retry")
             elif not _verify_active_secretary_lease(hub_client, group_id, draft_epoch):
                 work_store.delete_minutes(hub_id, circle_id, group_id, session_id, expected_epoch=draft_epoch)
                 queue.finish(seq)
@@ -2055,8 +2155,7 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
                         queue.finish(seq)
                         return
                     elif rec_post == "INDETERMINATE":
-                        queue.finish(seq)
-                        return
+                        raise SecretaryDeliveryRetryError(f"Indeterminate session state (HTTP 403) reconciling '{session_id}'; retaining draft for retry")
                     else:
                         raise SecretaryDeliveryRetryError(f"Unconfirmed conclude response for '{session_id}': {conclude_res}")
             except urllib.error.HTTPError as he:
@@ -2071,29 +2170,36 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
                 elif he.code not in (404, 410):
                     raise SecretaryDeliveryRetryError(f"Transient HTTP {he.code} concluding session '{session_id}': {he}") from he
                 if not concluded_on_hub:
-                    if not reconcile_indeterminate:
-                        print(f"[!] [Secretary] Hub rejected session conclude for '{session_id}' (HTTP {he.code}); rolling back local draft minutes cleanly.")
-                        work_store.delete_minutes(hub_id, circle_id, group_id, session_id, expected_epoch=draft_epoch)
+                    if reconcile_indeterminate:
+                        raise SecretaryDeliveryRetryError(f"Indeterminate session state (HTTP 403) concluding '{session_id}'; retaining draft for retry")
+                    print(f"[!] [Secretary] Hub rejected session conclude for '{session_id}' (HTTP {he.code}); rolling back local draft minutes cleanly.")
+                    work_store.delete_minutes(hub_id, circle_id, group_id, session_id, expected_epoch=draft_epoch)
                     queue.finish(seq)
                     return
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 raise SecretaryDeliveryRetryError(f"Transient error concluding session '{session_id}': {exc}") from exc
 
-    work_store.finalize_concluded_minutes(hub_id, circle_id, group_id, session_id, summary_text, rendered_md)
+    finalized = work_store.finalize_concluded_minutes(
+        hub_id, circle_id, group_id, session_id, summary_text, rendered_md, expected_epoch=draft_epoch,
+    )
+    if not finalized:
+        raise SecretaryDeliveryRetryError(f"Minutes finalization CAS mismatch for session '{session_id}' (epoch={draft_epoch})")
     if not already_concluded:
         print(f"[✓] [Secretary] Concluded meeting session '{session_id}' on Hub and committed export outbox.")
 
-    try:
-        export_results = work_store.process_export_outbox(
-            hub_id=hub_id,
-            circle_id=circle_id,
-            enabled_providers=_secretary_enabled_providers(),
-            require_scope=True,
-        )
-        if export_results:
-            print(f"[✓] [Secretary] Processed {len(export_results)} export outbox jobs: {export_results}")
-    except Exception as e:
-        print(f"[!] Warning: failed to process export outbox: {e}", file=sys.stderr)
+    if verified_hub_id and verified_circle_id and isinstance(group_id, str) and group_id.strip():
+        try:
+            export_results = work_store.process_export_outbox(
+                hub_id=verified_hub_id,
+                circle_id=verified_circle_id,
+                group_id=group_id.strip(),
+                enabled_providers=_secretary_enabled_providers(),
+                require_scope=True,
+            )
+            if export_results:
+                print(f"[✓] [Secretary] Processed {len(export_results)} export outbox jobs: {export_results}")
+        except Exception as e:
+            print(f"[!] Warning: failed to process export outbox: {e}", file=sys.stderr)
 
     try:
         hub_client.send_group_message(group_id, rendered_md, idempotency_key=f"minutes-{group_id}-{session_id}")
@@ -4055,7 +4161,7 @@ def _retry_or_dead_letter(queue, seq, attempts_count, reason, max_attempts=MAX_W
     queue.retry(seq, attempt_count=attempts)
 
 
-def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, work_store=None):
+def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, work_store=None, secretary_mode=False, secretary_group_id=None):
     item = json.loads(row["item_json"])
     seq = item.get("sequence")
     task_id = item.get("taskId")
@@ -4100,6 +4206,10 @@ def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cac
     if synth_req:
         if item.get("trust") != "GOVERNANCE_COMMAND":
             print(f"[!] [Security Guard] Ignoring untrusted MEETING_SYNTHESIS payload on seq {seq} (trust={item.get('trust')!r}).")
+            queue.finish(seq)
+            return
+        if not secretary_mode or (isinstance(secretary_group_id, str) and secretary_group_id.strip() and synth_req.get("groupId") != secretary_group_id.strip()):
+            print(f"[!] [Security Guard] Ignoring MEETING_SYNTHESIS seq {seq} (secretary_mode={secretary_mode}, target_group={secretary_group_id!r}, req_group={synth_req.get('groupId')!r}).")
             queue.finish(seq)
             return
         process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req, charter_cache=charter_cache, work_store=work_store)
@@ -4266,7 +4376,7 @@ def _secretary_enabled_providers():
     return providers
 
 
-def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, stop_event=None, idle_event=None, worker_lock=None, worker_state=None, work_db_path=None, secretary_mode=False):
+def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, stop_event=None, idle_event=None, worker_lock=None, worker_state=None, work_db_path=None, secretary_mode=False, secretary_group_id=None):
     stranded_seq = None
     last_export_sweep = 0.0
     export_work_store = SecretaryWorkStore(db_path=work_db_path) if isinstance(work_db_path, str) and work_db_path.strip() else None
@@ -4329,10 +4439,11 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
                                 resolver()
                                 client_hub = getattr(hub_client, "hub_id", None)
                                 client_circle = getattr(hub_client, "circle_id", None)
-                        if isinstance(client_hub, str) and client_hub.strip() and isinstance(client_circle, str) and client_circle.strip():
+                        if isinstance(client_hub, str) and client_hub.strip() and isinstance(client_circle, str) and client_circle.strip() and isinstance(secretary_group_id, str) and secretary_group_id.strip():
                             export_work_store.process_export_outbox(
                                 hub_id=client_hub.strip(),
                                 circle_id=client_circle.strip(),
+                                group_id=secretary_group_id.strip(),
                                 enabled_providers=_secretary_enabled_providers(),
                                 require_scope=True,
                             )
@@ -4345,7 +4456,7 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
         b_before = 0
         try:
             b_before = queue.get_backend_attempts(row["sequence"])
-            process_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=charter_cache, notify_only=notify_only, skill_cache=skill_cache, resource_cache=resource_cache, work_store=export_work_store)
+            process_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=charter_cache, notify_only=notify_only, skill_cache=skill_cache, resource_cache=resource_cache, work_store=export_work_store, secretary_mode=secretary_mode, secretary_group_id=secretary_group_id)
         except Exception as exc:
             print(f"[!] Work seq {row['sequence']} failed; retrying: {exc}", file=sys.stderr)
             backoff_n = 1
@@ -4374,7 +4485,7 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
 # Outbound Resilient SSE Listener
 # ---------------------------------------------------------------------------
 
-def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, spec_cache=None, spec_sync_interval=86400, auto_update=False, process_lock=None, cred_file=None, upgrade_sha256="", restart_env_overrides=None, restart_secret_flags=None, secretary_mode=False):
+def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, spec_cache=None, spec_sync_interval=86400, auto_update=False, process_lock=None, cred_file=None, upgrade_sha256="", restart_env_overrides=None, restart_secret_flags=None, secretary_mode=False, secretary_group_id=None):
     """Maintain resilient outbound SSE connection to Hub."""
     print("=" * 65)
     print(f" 888a2a-lite Universal Agent Bridge: {agent_name}")
@@ -4435,7 +4546,7 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
                 notify_only, skill_cache, resource_cache,
                 worker_state["stop"], worker_state["idle"], worker_lock, worker_state,
             ),
-            kwargs={"secretary_mode": secretary_mode},
+            kwargs={"secretary_mode": secretary_mode, "secretary_group_id": secretary_group_id},
             daemon=True,
         )
         worker_state["thread"] = t
@@ -8534,6 +8645,7 @@ def main():
             restart_env_overrides=restart_env_overrides,
             restart_secret_flags=restart_secret_flags,
             secretary_mode=(args.role == "secretary"),
+            secretary_group_id=(args.secretary_group_id if args.role == "secretary" else None),
         )
     except KeyboardInterrupt:
         print("\n[*] Universal Agent Bridge shutdown gracefully.")

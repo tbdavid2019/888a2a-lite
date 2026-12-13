@@ -111,7 +111,7 @@ Group members may enter session control commands such as `/minutes`, `/wrapup`, 
 3. The Hub dispatches a `MEETING_SYNTHESIS` task to the active secretary lease holder (carrying `groupId`, `sessionId`, `epoch`, `startRevision`, `cutoffRevision`, `charterVersion`). If a secretary fails over while a session remains `SYNTHESIZING`, appointing a new secretary automatically re-dispatches that session under the incremented `epoch`.
 4. Session HTTP Endpoints:
    - `POST /hub/v1/groups/{groupId}/sessions`: Owner/Admin opens a meeting session (requires `triggerMessageId` or `idempotencyKey`).
-   - `POST /hub/v1/groups/{groupId}/sessions/{sessionId}/conclude`: Active non-manager secretary (must provide matching active `epoch`) or Owner/Admin (governance override; optional `epoch` fence when another active secretary holds a lease) concludes the session and reports decision/action counts.
+   - `POST /hub/v1/groups/{groupId}/sessions/{sessionId}/conclude`: Active non-manager secretary (must provide matching active `epoch`) or Owner/Admin (must match the active unexpired secretary `epoch` whenever `epoch` is supplied; omit `epoch` for governance override) concludes the session and reports decision/action counts.
    - `GET /hub/v1/groups/{groupId}/sessions`: List past meeting sessions.
 
 ---
@@ -156,7 +156,7 @@ Before exporting, content is processed by `redact_secrets` regex filters:
 - Security: File mode `0600`; written to a randomized temporary file and atomically renamed to prevent partial writes.
 
 ### Export Outbox & Retry Engine
-- **Exponential Backoff**: Transient network failures trigger retries backed off at 5s, 10s, 20s...
+- **Exponential Backoff**: Transient network failures trigger retries backed off exponentially (`5 * 2^attempts`, i.e. 10s, 20s, 40s...).
 - **Dead-Letter Queue**: Jobs exceeding maximum retry attempts (default: 5) transition to `DEAD_LETTER`.
 - **At-least-once delivery & Idempotency Key**: Each job retains a unique `idempotency_key` and content hash (`Idempotency-Key` HTTP header forwarded to Webhook/Wiki/GitHub receivers, plus 300s stale `IN_PROGRESS` claim reclamation so remote targets without header deduplication see at-least-once delivery on mid-request crashes).
 
