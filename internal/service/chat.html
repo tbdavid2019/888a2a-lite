@@ -1011,6 +1011,7 @@
         </div>
       </section>
 
+      <div id="storage-warn-banner" class="hidden" style="background:var(--warn-bg);color:var(--warn-fg);border-bottom:1px solid var(--warn-border);padding:8px 20px;font-size:13px;" role="status"></div>
       <div id="chat-header" class="chat-header hidden">
         <div class="chat-header-info">
           <div id="chat-title" class="chat-header-title">選擇對話對象</div>
@@ -1941,9 +1942,24 @@
     try { return store.getItem(key); } catch { return null; }
   }
 
+  function trySetItem(store, key, val) {
+    if (!store) return { ok: false, blocked: true };
+    try {
+      store.setItem(key, val);
+      return { ok: true, blocked: false };
+    } catch (err) {
+      const name = String(err?.name || "");
+      const isQuota = name === "QuotaExceededError" || name === "NS_ERROR_DOM_QUOTA_REACHED" || err?.code === 22 || err?.code === 1014;
+      let hasData = true;
+      if (isQuota) {
+        try { hasData = store.length > 0; } catch { hasData = false; }
+      }
+      return { ok: false, blocked: !isQuota || !hasData };
+    }
+  }
+
   function safeSetItem(store, key, val) {
-    if (!store) return false;
-    try { store.setItem(key, val); return true; } catch { return false; }
+    return trySetItem(store, key, val).ok;
   }
 
   function safeRemoveItem(store, key) {
@@ -2029,6 +2045,7 @@
   let lastSeq = 0;
   let maxAckedSeq = 0;
   let sseAbort = null;
+  let catchupAbort = null;
   let heartbeatTimer = null;
   let pollTimer = null;
   let reconnectTimer = null;
@@ -2178,7 +2195,7 @@
   function readAuthoritativeProfileState(allowLS = canUseSharedLS()) {
     const ls = allowLS ? getStorage("localStorage") : null;
     const ss = getStorage("sessionStorage");
-    const parseCandidate = (store, fallbackTs) => {
+    const parseCandidate = (store, fallbackTs, source) => {
       if (!store) return null;
       const raw = safeGetItem(store, PROFILE_KEY);
       if (raw == null) return null;
@@ -2186,35 +2203,36 @@
         const obj = JSON.parse(raw || "{}");
         if (!obj || typeof obj !== "object") return null;
         if (obj._v === 2 && obj.profiles && typeof obj.profiles === "object") {
-          return { raw: obj.profiles, activePid: typeof obj.activePid === "string" ? obj.activePid : "", ts: Number(obj.ts) || fallbackTs };
+          return { raw: obj.profiles, activePid: typeof obj.activePid === "string" ? obj.activePid : "", ts: Number(obj.ts) || fallbackTs, source };
         }
         const ts = Number(safeGetItem(store, PROFILE_TS_KEY) || "") || fallbackTs;
-        return { raw: obj, activePid: safeGetItem(store, ACTIVE_PROFILE_KEY) || "", ts };
+        return { raw: obj, activePid: safeGetItem(store, ACTIVE_PROFILE_KEY) || "", ts, source };
       } catch {}
       return null;
     };
     // Prefer legacy pre-ts localStorage (2) over stale legacy sessionStorage (1)
-    const lsCand = parseCandidate(ls, 2);
-    const ssCand = parseCandidate(ss, 1);
+    const lsCand = parseCandidate(ls, 2, "ls");
+    const ssCand = parseCandidate(ss, 1, "ss");
     const memCand = memoryFallbackUpdatedAt > 0
-      ? { raw: memoryFallbackProfiles, activePid: memoryFallbackActivePid, ts: memoryFallbackUpdatedAt }
+      ? { raw: memoryFallbackProfiles, activePid: memoryFallbackActivePid, ts: memoryFallbackUpdatedAt, source: "mem" }
       : null;
     let winner = memCand;
     for (const c of [lsCand, ssCand]) {
       if (!c) continue;
       if (!winner || c.ts > winner.ts) winner = c;
     }
-    return winner || { raw: {}, activePid: "", ts: 0 };
+    return winner || { raw: {}, activePid: "", ts: 0, source: "none" };
   }
 
   function loadProfiles(allowLS = canUseSharedLS()) {
     const state = readAuthoritativeProfileState(allowLS);
     const cleaned = {};
+    const durablyShared = allowLS && state.source === "ls";
     Object.entries(state.raw || {}).forEach(([k, v]) => {
       if (v && v.agentId && v.token) {
         const pid = profileIdFor(v.circleId, v.agentId);
         const { _persisted, _durablyShared, _allowLS, ...cleanVal } = v;
-        cleaned[pid] = { ...cleanVal, profileId: pid, _allowLS: allowLS };
+        cleaned[pid] = { ...cleanVal, profileId: pid, _durablyShared: durablyShared, _allowLS: allowLS };
       }
     });
     return cleaned;
@@ -2242,24 +2260,22 @@
     // Atomic single-key envelope prevents PROFILE_KEY / PROFILE_TS_KEY / ACTIVE_PROFILE_KEY partial mismatches
     const serialized = JSON.stringify({ _v: 2, ts, activePid: activePid || "", profiles: cleanAll });
     const persistTo = (store) => {
-      if (!store) return false;
-      const okEnvelope = safeSetItem(store, PROFILE_KEY, serialized);
-      if (okEnvelope) {
+      if (!store) return { ok: false, blocked: true };
+      const res = trySetItem(store, PROFILE_KEY, serialized);
+      if (res.ok) {
         if (activePid) safeSetItem(store, ACTIVE_PROFILE_KEY, activePid);
         else safeRemoveItem(store, ACTIVE_PROFILE_KEY);
         safeSetItem(store, PROFILE_TS_KEY, String(ts));
       }
-      return okEnvelope;
+      return res;
     };
-    const okLs = allowLS ? persistTo(ls) : false;
-    let lsWritable = false;
-    if (allowLS && !okLs && ls) {
-      lsWritable = safeSetItem(ls, "__a2a_ls_probe", "1");
-      if (lsWritable) safeRemoveItem(ls, "__a2a_ls_probe");
-    }
-    const okSs = persistTo(ss);
-    // Avoid splitting state across tabs in sessionStorage if shared localStorage is active/writable but rejected this key
-    const persisted = allowLS ? (okLs || (!lsWritable && okSs)) : okSs;
+    const lsRes = allowLS ? persistTo(ls) : { ok: false, blocked: true };
+    const okLs = lsRes.ok;
+    // Write ss only when mirroring a confirmed ls write, Web Locks unavailable, or ls itself is blocked
+    const shouldWriteSS = !allowLS || lsRes.blocked || okLs;
+    const ssRes = shouldWriteSS ? persistTo(ss) : { ok: false };
+    const okSs = ssRes.ok;
+    const persisted = allowLS ? (okLs || (lsRes.blocked && okSs)) : okSs;
     if (persisted) {
       memoryFallbackProfiles = cleanAll;
       memoryFallbackActivePid = activePid || "";
@@ -2371,19 +2387,18 @@
     // Atomic single-key envelope prevents k / k:ts mismatch
     const serialized = JSON.stringify({ _v: 2, ts, threads: store || {} });
     const persistHist = (st) => {
-      if (!st) return false;
-      const ok = safeSetItem(st, k, serialized);
-      if (ok) safeSetItem(st, `${k}:ts`, String(ts));
-      return ok;
+      if (!st) return { ok: false, blocked: true };
+      const res = trySetItem(st, k, serialized);
+      if (res.ok) safeSetItem(st, `${k}:ts`, String(ts));
+      return res;
     };
-    const okLs = allowLS ? persistHist(ls) : false;
-    let lsWritable = false;
-    if (allowLS && !okLs && ls) {
-      lsWritable = safeSetItem(ls, "__a2a_ls_probe", "1");
-      if (lsWritable) safeRemoveItem(ls, "__a2a_ls_probe");
-    }
-    const okSs = persistHist(ss);
-    const persisted = allowLS ? (okLs || (!lsWritable && okSs)) : okSs;
+    const lsRes = allowLS ? persistHist(ls) : { ok: false, blocked: true };
+    const okLs = lsRes.ok;
+    // Write ss only when mirroring confirmed ls write, Web Locks unavailable, or ls itself is blocked (never on ls QuotaExceededError)
+    const shouldWriteSS = !allowLS || lsRes.blocked || okLs;
+    const ssRes = shouldWriteSS ? persistHist(ss) : { ok: false };
+    const okSs = ssRes.ok;
+    const persisted = allowLS ? (okLs || (lsRes.blocked && okSs)) : okSs;
     if (persisted) {
       memoryFallbackHistory[k] = cloneHistoryObj(store);
       memoryFallbackHistoryTs[k] = ts;
@@ -2394,15 +2409,16 @@
 
   async function appendLocalMessage(threadKey, entry, targetSession = session) {
     const k = historyKey(targetSession);
-    if (!k) return false;
+    if (!k) return { persisted: false, inserted: false };
     return await withNamedLock(`a2a_history_lock_${k}`, (usedLock) => {
       const store = loadHistory(targetSession);
       const list = store[threadKey] || [];
-      if (entry.dedupKey && list.some((m) => m.dedupKey === entry.dedupKey)) return true;
+      if (entry.dedupKey && list.some((m) => m.dedupKey === entry.dedupKey)) return { persisted: true, inserted: false };
       list.push(entry);
       if (list.length > 200) list.splice(0, list.length - 200);
       store[threadKey] = list;
-      return saveHistoryUnlocked(store, targetSession, usedLock);
+      const saved = saveHistoryUnlocked(store, targetSession, usedLock);
+      return { persisted: saved, inserted: saved };
     });
   }
 
@@ -2477,6 +2493,9 @@
 
   function stopLoops() {
     if (sseAbort) { sseAbort.abort(); sseAbort = null; }
+    if (catchupAbort) { catchupAbort.abort(); catchupAbort = null; }
+    catchupInFlight = false;
+    catchupQueue = Promise.resolve();
     if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
@@ -2553,6 +2572,10 @@
     if ($("btn-manage-passkeys")) $("btn-manage-passkeys").classList.add("hidden");
     $("circle-pill").classList.add("hidden");
     $("connect-strip").classList.remove("hidden");
+    if ($("storage-warn-banner")) {
+      $("storage-warn-banner").textContent = "";
+      $("storage-warn-banner").classList.add("hidden");
+    }
     if (typeof initializePasskeyConditionalUI === "function") {
       initializePasskeyConditionalUI();
     }
@@ -2633,6 +2656,19 @@
     $("circle-pill").classList.remove("hidden");
     renderHubModePill();
     $("connect-strip").classList.add("hidden");
+    if ($("storage-warn-banner")) {
+      const swb = $("storage-warn-banner");
+      if (session._persisted === false) {
+        swb.textContent = "⚠️ 瀏覽器儲存空間無法寫入，重整或關閉後憑證將遺失，請立即點擊左側「複製憑證」備份。";
+        swb.classList.remove("hidden");
+      } else if (session._durablyShared === false) {
+        swb.textContent = "⚠️ 目前僅以分頁 sessionStorage 暫存憑證；關閉分頁前建議點擊左側「複製憑證」備份。";
+        swb.classList.remove("hidden");
+      } else {
+        swb.textContent = "";
+        swb.classList.add("hidden");
+      }
+    }
     $("chat-header").classList.remove("hidden");
 
     renderSavedProfilesPicker();
@@ -2942,9 +2978,7 @@
               if (prof._durablyShared) {
                 setStatus("connect-status", "已成功連線！", "ok");
               } else {
-                const warnMsg = "已連線（目前僅以分頁 sessionStorage 暫存憑證；關閉分頁前建議點擊左側「複製憑證」備份）。";
-                setStatus("connect-status", warnMsg, "warn");
-                setStatus("composer-status", warnMsg, "warn");
+                setStatus("connect-status", "已連線（目前僅以分頁 sessionStorage 暫存憑證；關閉分頁前建議點擊左側「複製憑證」備份）。", "warn");
               }
             });
           } catch (invErr) {
@@ -2984,12 +3018,12 @@
             note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
           }, { allowLS: regAllowLS });
           await connectWithSession(prof);
-          if (prof._persisted) {
+          if (prof._durablyShared) {
             setStatus("connect-status", "已成功連線！", "ok");
+          } else if (prof._persisted) {
+            setStatus("connect-status", "已連線（目前僅以分頁 sessionStorage 暫存憑證；關閉分頁前建議點擊左側「複製憑證」備份）。", "warn");
           } else {
-            const warnMsg = "已連線！但瀏覽器儲存空間無法寫入，重整後憑證將遺失，請立即點擊左側「複製憑證」備份。";
-            setStatus("connect-status", warnMsg, "warn");
-            setStatus("composer-status", warnMsg, "warn");
+            setStatus("connect-status", "已連線！但瀏覽器儲存空間無法寫入，重整後憑證將遺失，請立即點擊左側「複製憑證」備份。", "warn");
           }
         }
       } else {
@@ -3010,12 +3044,12 @@
           note,
         });
         await connectWithSession(prof);
-        if (prof._persisted) {
+        if (prof._durablyShared) {
           setStatus("connect-status", "憑證驗證成功！", "ok");
+        } else if (prof._persisted) {
+          setStatus("connect-status", "已連線（目前僅以分頁 sessionStorage 暫存憑證；關閉分頁前建議點擊左側「複製憑證」備份）。", "warn");
         } else {
-          const warnMsg = "已連線！但瀏覽器儲存空間無法寫入，重整後憑證將遺失，請立即點擊左側「複製憑證」備份。";
-          setStatus("connect-status", warnMsg, "warn");
-          setStatus("composer-status", warnMsg, "warn");
+          setStatus("connect-status", "已連線！但瀏覽器儲存空間無法寫入，重整後憑證將遺失，請立即點擊左側「複製憑證」備份。", "warn");
         }
       }
     } catch (err) {
@@ -3339,10 +3373,19 @@
         const merged = new Map(existing.map((m) => [m.dedupKey, m]));
         fetchedById.forEach((v, dk) => merged.set(dk, v));
         const sortChrono = (a, b) => {
-          const idA = typeof a.dedupKey === "string" && a.dedupKey.startsWith("gm:") ? Number(a.dedupKey.slice(3)) : NaN;
-          const idB = typeof b.dedupKey === "string" && b.dedupKey.startsWith("gm:") ? Number(b.dedupKey.slice(3)) : NaN;
+          const tA = Date.parse(a.createdAt || "") || 0;
+          const tB = Date.parse(b.createdAt || "") || 0;
+          if (tA !== tB) return tA - tB;
+          const parseGmNum = (m) => {
+            const dk = String(m.dedupKey || "");
+            if (!dk.startsWith("gm:") || dk.length <= 3) return NaN;
+            const n = Number(dk.slice(3));
+            return Number.isFinite(n) ? n : NaN;
+          };
+          const idA = parseGmNum(a);
+          const idB = parseGmNum(b);
           if (Number.isFinite(idA) && Number.isFinite(idB) && idA !== idB) return idA - idB;
-          return (Date.parse(a.createdAt || "") || 0) - (Date.parse(b.createdAt || "") || 0);
+          return String(a.dedupKey || "").localeCompare(String(b.dedupKey || ""));
         };
         const retained = Array.from(merged.values()).sort(sortChrono).slice(-200);
         const retainedClean = retained.map(({ _gmId, ...entry }) => entry);
@@ -3495,11 +3538,8 @@
     if (item.groupId) {
       targetThread = `group:${item.groupId}`;
       const gmId = item.groupMessageId;
-      const store = loadHistory(current);
-      const existing = store[targetThread] || [];
-      const dk = gmId ? `gm:${gmId}` : `seq:${seq}`;
-      shouldNotify = !existing.some((m) => m.dedupKey === dk);
-      persisted = await appendLocalMessage(targetThread, {
+      const dk = gmId != null ? `gm:${gmId}` : `seq:${seq}`;
+      const appRes = await appendLocalMessage(targetThread, {
         dedupKey: dk,
         fromSelf: item.requesterAgentId === current.agentId,
         senderId: item.requesterAgentId,
@@ -3508,14 +3548,13 @@
         createdAt: item.createdAt,
         state: `SEQ #${seq}`,
       }, current);
+      persisted = appRes.persisted;
+      shouldNotify = appRes.inserted;
     } else {
       const peerId = item.requesterAgentId;
       targetThread = `peer:${peerId}`;
-      const store = loadHistory(current);
-      const existing = store[targetThread] || [];
       const dk = `seq:${seq}`;
-      shouldNotify = !existing.some((m) => m.dedupKey === dk);
-      persisted = await appendLocalMessage(targetThread, {
+      const appRes = await appendLocalMessage(targetThread, {
         dedupKey: dk,
         fromSelf: false,
         senderId: peerId,
@@ -3524,6 +3563,8 @@
         createdAt: item.createdAt,
         state: `ACK #${seq}`,
       }, current);
+      persisted = appRes.persisted;
+      shouldNotify = appRes.inserted;
     }
 
     if (expectedEpoch !== sessionEpoch || session !== current) return;
@@ -3585,11 +3626,13 @@
       const preLoopFailedAckSeqs = new Set(failedAckSeqs);
       const returnedSeqs = new Set();
       let syncOk = true;
+      const myCatchupCtrl = new AbortController();
+      catchupAbort = myCatchupCtrl;
       catchupInFlight = true;
       try {
-        while (expectedEpoch === sessionEpoch && session === current) {
-          const data = await hubFetch(`/hub/v1/agents/${encodeURIComponent(current.agentId)}/inbox?afterSequence=${cursor}&limit=100`, {}, current);
-          if (expectedEpoch !== sessionEpoch || session !== current) return;
+        while (expectedEpoch === sessionEpoch && session === current && !myCatchupCtrl.signal.aborted) {
+          const data = await hubFetch(`/hub/v1/agents/${encodeURIComponent(current.agentId)}/inbox?afterSequence=${cursor}&limit=100`, { signal: myCatchupCtrl.signal }, current);
+          if (expectedEpoch !== sessionEpoch || session !== current || myCatchupCtrl.signal.aborted) return;
           const items = data.items || [];
           if (!items.length) break;
           let maxBatchSeq = cursor;
@@ -3604,9 +3647,11 @@
           cursor = maxBatchSeq;
         }
       } catch {
+        if (myCatchupCtrl.signal.aborted) return;
         syncOk = false;
         if (expectedEpoch === sessionEpoch && session === current) inboxSyncDegraded = true;
       } finally {
+        if (catchupAbort === myCatchupCtrl) catchupAbort = null;
         if (expectedEpoch === sessionEpoch && session === current) catchupInFlight = false;
       }
       if (syncOk && expectedEpoch === sessionEpoch && session === current) {
@@ -3768,7 +3813,7 @@
             message: text,
           }),
         }, current);
-        localSaved = await appendLocalMessage(tKey, {
+        const appRes = await appendLocalMessage(tKey, {
           dedupKey: `sent:${reqMeta.idempotencyKey}`,
           fromSelf: true,
           senderId: current.agentId,
@@ -3777,6 +3822,7 @@
           createdAt: new Date().toISOString(),
           state: res.state || "PENDING",
         }, current);
+        localSaved = appRes.persisted;
       } else {
         const res = await hubFetch(`/hub/v1/groups/${encodeURIComponent(targetChat.id)}/messages`, {
           method: "POST",
@@ -3788,7 +3834,7 @@
         }, current);
         const gm = res.message || {};
         const gmId = gm.groupMessageId ?? gm.id;
-        localSaved = await appendLocalMessage(tKey, {
+        const appRes = await appendLocalMessage(tKey, {
           dedupKey: gmId != null ? `gm:${gmId}` : `sent:${reqMeta.idempotencyKey}`,
           fromSelf: true,
           senderId: current.agentId,
@@ -3797,9 +3843,10 @@
           createdAt: gm.createdAt || new Date().toISOString(),
           state: "SENT",
         }, current);
+        localSaved = appRes.persisted;
       }
-      pendingSend = null;
       if (myEpoch === sessionEpoch && session === current) {
+        pendingSend = null;
         input.value = "";
         hideMentionPopover();
         if (localSaved) {
@@ -5196,12 +5243,12 @@
       note: ident.circleId && ident.circleId !== "public" ? "Passkey 私密圈" : "Passkey",
     });
     await connectWithSession(prof);
-    if (prof._persisted) {
+    if (prof._durablyShared) {
       setStatus("connect-status", "Passkey 登入成功！", "ok");
+    } else if (prof._persisted) {
+      setStatus("connect-status", "已連線（目前僅以分頁 sessionStorage 暫存憑證；關閉分頁前建議點擊左側「複製憑證」備份）。", "warn");
     } else {
-      const warnMsg = "Passkey 已登入！但瀏覽器儲存空間無法寫入，重整後憑證將遺失，請立即點擊左側「複製憑證」備份。";
-      setStatus("connect-status", warnMsg, "warn");
-      setStatus("composer-status", warnMsg, "warn");
+      setStatus("connect-status", "Passkey 已登入！但瀏覽器儲存空間無法寫入，重整後憑證將遺失，請立即點擊左側「複製憑證」備份。", "warn");
     }
   }
 
@@ -5576,10 +5623,10 @@
       detectPasskeyCapabilities().then(() => {
         if ($("btn-manage-passkeys") && session) $("btn-manage-passkeys").classList.toggle("hidden", !passkeySupported);
       });
-      connectWithSession(profiles[activePid]).catch((err) => {
+      connectWithSession(profiles[activePid]).catch(async (err) => {
         if (err && (err.status === 401 || err.status === 403)) {
-          void removeProfile(activePid);
-          resetDisconnectedUI("既有瀏覽器憑證已失效或被吊銷，請重新加入。", "error");
+          const removedOk = await removeProfile(activePid);
+          resetDisconnectedUI(removedOk ? "既有瀏覽器憑證已失效或被吊銷，請重新加入。" : "既有瀏覽器憑證已失效，但無法從儲存空間移除，請重新加入。", removedOk ? "error" : "warn");
           initializePasskeyConditionalUI();
         } else {
           resetDisconnectedUI(`暫時無法連線至 Hub（${err?.message || "網路錯誤"}），已保留本機憑證，可點「切換」重試。`, "error");
