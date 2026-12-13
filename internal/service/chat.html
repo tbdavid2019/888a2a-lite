@@ -2071,6 +2071,7 @@
   let mentionIndex = 0;
   let activeAuthAbort = null;
   let passkeyExplicitInFlight = false;
+  let passkeyExplicitSeq = 0;
   let pendingSendsByThread = new Map(); // threadKey -> { threadKey, text, idempotencyKey, taskId }
   let draftsByThread = new Map(); // threadKey -> draft text
   let threadStatusByThread = new Map(); // threadKey -> { text, kind }
@@ -2080,9 +2081,13 @@
   let circleSkillCollectionVersion = 0;
   let skillEditorMode = "doc";
   let circleSkillExpectedVer = 0;
+  let skillEditorEpoch = 0;
+  let skillFetchAbort = null;
+  let skillRefreshSeq = 0;
   let circleResources = [];
   let circleResourceProposals = [];
   let circleResourceCollectionVersion = 0;
+  let resourceRefreshSeq = 0;
   let resEditorMode = "doc";
   let circleResExpectedVer = 0;
   let circleResContentHash = "";
@@ -2525,9 +2530,8 @@
         const persistedNow = promoted.persisted || hasInList(meta.ssData, entry.dedupKey);
         return { persisted: persistedNow, inserted: false, durable: promoted.durable };
       }
-      list.push(entry);
-      if (list.length > 200) list.splice(0, list.length - 200);
-      store[threadKey] = list;
+      const sorted = [...list, entry].sort(compareHistoryEntries);
+      store[threadKey] = sorted.length > 200 ? sorted.slice(-200) : sorted;
       const sr = saveHistoryUnlocked(store, targetSession, usedLock);
       return { persisted: sr.persisted, inserted: sr.persisted, durable: sr.durable };
     });
@@ -2648,6 +2652,10 @@
   function clearSessionCircleState() {
     if (resFetchAbort) { resFetchAbort.abort(); resFetchAbort = null; }
     resEditorEpoch += 1;
+    if (skillFetchAbort) { skillFetchAbort.abort(); skillFetchAbort = null; }
+    skillEditorEpoch += 1;
+    skillRefreshSeq += 1;
+    resourceRefreshSeq += 1;
     clearResourceEditorForm();
     if ($("resource-editor-card")) $("resource-editor-card").classList.add("hidden");
     circleSkills = [];
@@ -3181,8 +3189,10 @@
               }
             });
           } catch (invErr) {
-            if (invErr?.name === "AbortError" || (isStaleConnect() && !invErr?._attemptEpoch)) return;
-            if (savedInviteProf && savedInviteProf._persisted && !isStaleConnect()) {
+            const isAttemptConnErr = Boolean(invErr?._attemptEpoch && sessionEpoch === invErr._attemptEpoch);
+            if (invErr?.name === "AbortError" && !isAttemptConnErr) return;
+            if (isStaleConnect() && !isAttemptConnErr) return;
+            if (savedInviteProf && savedInviteProf._persisted && (isAttemptConnErr || !isStaleConnect())) {
               const wrapped = new Error(`已取得並儲存本機憑證（${savedInviteProf.agentId}），但連線驗證逾時（${invErr.message || "網路錯誤"}）；請直接點上方「切換 / 已儲存憑證」連線，無需重用邀請碼。`);
               wrapped._attemptEpoch = invErr?._attemptEpoch;
               throw wrapped;
@@ -4273,24 +4283,26 @@
     if (!session || expectedEpoch !== sessionEpoch) return;
     const path = window.location.pathname;
     if (path.startsWith("/chat/")) {
-      const id = decodeURIComponent(path.slice("/chat/".length));
-      const p = peers.find((x) => x.agentId === id);
+      let id = "";
+      try { id = decodeURIComponent(path.slice("/chat/".length)); } catch {}
+      const p = id ? peers.find((x) => x.agentId === id) : null;
       if (p) {
         selectPeer(p, false);
       } else {
         clearActiveChatState(false);
         resetChatURL();
-        setStatus("composer-status", `找不到指定的對話對象 ${id}（可能已離線或屬於其他 Circle），請從左側點選在線 Agent。`, "error");
+        setStatus("composer-status", id ? `找不到指定的對話對象 ${id}（可能已離線或屬於其他 Circle），請從左側點選在線 Agent。` : "無效的對話路徑，已返回大廳。", "error");
       }
     } else if (path.startsWith("/group/")) {
-      const id = decodeURIComponent(path.slice("/group/".length));
-      const g = groups.find((x) => x.groupId === id);
+      let id = "";
+      try { id = decodeURIComponent(path.slice("/group/".length)); } catch {}
+      const g = id ? groups.find((x) => x.groupId === id) : null;
       if (g) {
         await selectGroup(g, false, expectedEpoch);
       } else {
         clearActiveChatState(false);
         resetChatURL();
-        setStatus("composer-status", `找不到指定的群組 ${id}（可能不屬於目前 Circle），請從左側點選或建立群組。`, "error");
+        setStatus("composer-status", id ? `找不到指定的群組 ${id}（可能不屬於目前 Circle），請從左側點選或建立群組。` : "無效的群組路徑，已返回大廳。", "error");
       }
     } else if (activeChat) {
       clearActiveChatState(false);
@@ -4564,11 +4576,12 @@
   async function refreshCircleSkills(expectedEpoch = sessionEpoch) {
     if (!session || expectedEpoch !== sessionEpoch) return;
     const current = session;
+    const myReqSeq = ++skillRefreshSeq;
     const [manifest, propResp] = await Promise.all([
       hubFetch("/hub/v1/circle/skills", {}, current),
       hubFetch("/hub/v1/circle/skills/proposals", {}, current),
     ]);
-    if (expectedEpoch !== sessionEpoch || session !== current) return;
+    if (expectedEpoch !== sessionEpoch || session !== current || myReqSeq !== skillRefreshSeq) return;
     circleSkills = manifest.skills || [];
     circleSkillCollectionVersion = manifest.collectionVersion || 0;
     circleSkillProposals = propResp.proposals || [];
@@ -4725,11 +4738,17 @@
           const myEpoch = sessionEpoch;
           const current = session;
           if (!current) return;
-          const full = await hubFetch(`/hub/v1/circle/skills/${encodeURIComponent(s.slug)}`, {}, current);
-          if (myEpoch !== sessionEpoch || session !== current) return;
-          bodyPre.textContent = full.content || "";
-          bodyPre.classList.remove("hidden");
-          btnView.textContent = t("btnHideContent");
+          try {
+            const full = await hubFetch(`/hub/v1/circle/skills/${encodeURIComponent(s.slug)}`, {}, current);
+            if (myEpoch !== sessionEpoch || session !== current) return;
+            bodyPre.textContent = full.content || "";
+            bodyPre.classList.remove("hidden");
+            btnView.textContent = t("btnHideContent");
+          } catch (err) {
+            if (myEpoch === sessionEpoch && session === current) {
+              $("chat-skill-status").textContent = err.message || t("skillMsgPublishFailed");
+            }
+          }
         });
 
         const btnInsert = document.createElement("button");
@@ -4751,14 +4770,26 @@
           const myEpoch = sessionEpoch;
           const current = session;
           if (!current) return;
-          const full = await hubFetch(`/hub/v1/circle/skills/${encodeURIComponent(s.slug)}`, {}, current);
-          if (myEpoch !== sessionEpoch || session !== current) return;
-          circleSkillExpectedVer = Number(full.version || s.version || 0);
-          $("chat-skill-slug").value = full.slug;
-          $("chat-skill-slug").readOnly = true;
-          $("chat-skill-ttl").value = full.ttlSeconds ? String(full.ttlSeconds) : "";
-          $("chat-skill-content").value = full.content || "";
-          $("skill-editor-card").classList.remove("hidden");
+          if (skillFetchAbort) skillFetchAbort.abort();
+          const mySkillEp = ++skillEditorEpoch;
+          const editCtrl = new AbortController();
+          skillFetchAbort = editCtrl;
+          try {
+            const full = await hubFetch(`/hub/v1/circle/skills/${encodeURIComponent(s.slug)}`, { signal: editCtrl.signal }, current);
+            if (myEpoch !== sessionEpoch || session !== current || mySkillEp !== skillEditorEpoch) return;
+            skillFetchAbort = null;
+            circleSkillExpectedVer = Number(full.version || s.version || 0);
+            $("chat-skill-slug").value = full.slug;
+            $("chat-skill-slug").readOnly = true;
+            $("chat-skill-ttl").value = full.ttlSeconds ? String(full.ttlSeconds) : "";
+            $("chat-skill-content").value = full.content || "";
+            $("skill-editor-card").classList.remove("hidden");
+          } catch (err) {
+            if (err && err.name === "AbortError") return;
+            if (myEpoch === sessionEpoch && session === current && mySkillEp === skillEditorEpoch) {
+              $("chat-skill-status").textContent = err.message || t("skillMsgPublishFailed");
+            }
+          }
         });
 
         const btnDel = document.createElement("button");
@@ -4769,13 +4800,19 @@
           const myEpoch = sessionEpoch;
           const current = session;
           if (!current || !confirm(`${t("skillConfirmDelete")} ${s.slug} (v${s.version})?`)) return;
-          await hubFetch(`/hub/v1/circle/skills/${encodeURIComponent(s.slug)}`, {
-            method: "DELETE",
-            body: JSON.stringify({ expectedVersion: Number(s.version), idempotencyKey: skillIdemKey("ui-del") }),
-          }, current);
-          if (myEpoch !== sessionEpoch || session !== current) return;
-          await refreshCircleSkills(myEpoch);
-          if (myEpoch === sessionEpoch && session === current) renderSkillsModal();
+          try {
+            await hubFetch(`/hub/v1/circle/skills/${encodeURIComponent(s.slug)}`, {
+              method: "DELETE",
+              body: JSON.stringify({ expectedVersion: Number(s.version), idempotencyKey: skillIdemKey("ui-del") }),
+            }, current);
+            if (myEpoch !== sessionEpoch || session !== current) return;
+            await refreshCircleSkills(myEpoch);
+            if (myEpoch === sessionEpoch && session === current) renderSkillsModal();
+          } catch (err) {
+            if (myEpoch === sessionEpoch && session === current) {
+              $("chat-skill-status").textContent = err.message || t("skillMsgPublishFailed");
+            }
+          }
         });
 
         btns.append(btnView, btnInsert, btnEdit, btnDel);
@@ -4791,6 +4828,10 @@
       if (dlg.id === "resources-modal-backdrop" && resFetchAbort) {
         resFetchAbort.abort();
         resFetchAbort = null;
+      }
+      if (dlg.id === "skills-modal-backdrop" && skillFetchAbort) {
+        skillFetchAbort.abort();
+        skillFetchAbort = null;
       }
       if (lastModalOpener && document.contains(lastModalOpener) && typeof lastModalOpener.focus === "function") {
         try { lastModalOpener.focus(); } catch {}
@@ -5077,11 +5118,12 @@
   async function refreshCircleResources(expectedEpoch = sessionEpoch) {
     if (!session || expectedEpoch !== sessionEpoch) return;
     const current = session;
+    const myReqSeq = ++resourceRefreshSeq;
     const [manifest, propResp] = await Promise.all([
       hubFetch("/hub/v1/circle/resources", {}, current),
       hubFetch("/hub/v1/circle/resources/proposals", {}, current),
     ]);
-    if (expectedEpoch !== sessionEpoch || session !== current) return;
+    if (expectedEpoch !== sessionEpoch || session !== current || myReqSeq !== resourceRefreshSeq) return;
     circleResources = manifest.resources || [];
     circleResourceCollectionVersion = manifest.collectionVersion || 0;
     circleResourceProposals = propResp.proposals || [];
@@ -5283,7 +5325,9 @@
             bodyPre.classList.remove("hidden");
             btnView.textContent = t("btnHideContent");
           } catch (err) {
-            if (session) alert(err.message || t("skillMsgPublishFailed"));
+            if (typeof myEpoch !== "undefined" && myEpoch === sessionEpoch && session === current) {
+              alert(err.message || t("skillMsgPublishFailed"));
+            }
           }
         });
 
@@ -5308,12 +5352,15 @@
         btnEdit.addEventListener("click", async () => {
           clearResourceEditorForm();
           const myEpoch = sessionEpoch;
+          const current = session;
+          if (!current) return;
+          if (resFetchAbort) resFetchAbort.abort();
           const myResEp = ++resEditorEpoch;
           const editController = new AbortController();
           resFetchAbort = editController;
           try {
-            const full = await hubFetch(`/hub/v1/circle/resources/${encodeURIComponent(r.slug)}`, { signal: editController.signal }, session);
-            if (myEpoch !== sessionEpoch || myResEp !== resEditorEpoch) return;
+            const full = await hubFetch(`/hub/v1/circle/resources/${encodeURIComponent(r.slug)}`, { signal: editController.signal }, current);
+            if (myEpoch !== sessionEpoch || session !== current || myResEp !== resEditorEpoch) return;
             resFetchAbort = null;
             circleResExpectedVer = Number(full.version || r.version || 0);
             circleResContentHash = full.contentHash || "";
@@ -5348,7 +5395,9 @@
             $("resource-editor-card").classList.remove("hidden");
           } catch (err) {
             if (err && err.name === "AbortError") return;
-            alert(err.message || t("skillMsgPublishFailed"));
+            if (myEpoch === sessionEpoch && session === current && myResEp === resEditorEpoch) {
+              alert(err.message || t("skillMsgPublishFailed"));
+            }
           }
         });
 
@@ -5661,7 +5710,7 @@
     const data = await res.json();
     const ident = data.identity || {};
     if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整 Passkey 憑證");
-    if (!isCurrentAttempt()) return;
+    // Hub already rotated agentToken on /login/verify commit; always save rotated credentials without hijacking activePid if superseded
     const prof = await saveProfile({
       agentId: ident.agentId,
       token: ident.agentToken,
@@ -5670,7 +5719,7 @@
       canInvite: Boolean(data.canInvite || ident.canInvite),
       note: ident.circleId && ident.circleId !== "public" ? "Passkey 私密圈" : "Passkey",
     }, {
-      shouldProceed: () => isCurrentAttempt(),
+      preserveActiveIf: () => !isCurrentAttempt(),
     });
     if (!prof || !isCurrentAttempt()) return;
     if (!(await connectInteractiveSession(prof))) return;
@@ -5687,13 +5736,14 @@
     if (session || passkeyExplicitInFlight) return;
     const preCapEpoch = sessionEpoch;
     const caps = await detectPasskeyCapabilities();
+    if (passkeyExplicitInFlight || session || sessionEpoch !== preCapEpoch) return;
     if ($("btn-passkey-login")) {
       $("btn-passkey-login").classList.toggle("hidden", !caps.supported);
     }
     if ($("btn-manage-passkeys") && session) {
       $("btn-manage-passkeys").classList.toggle("hidden", !caps.supported);
     }
-    if (!caps.conditionalGet || session || passkeyExplicitInFlight || sessionEpoch !== preCapEpoch) return;
+    if (!caps.conditionalGet) return;
     const startEpoch = sessionEpoch;
     passkeyAutofillController.abort();
     const myCtrl = new AbortController();
@@ -5724,6 +5774,7 @@
 
   async function triggerPasskeyLoginButton() {
     const startEpoch = sessionEpoch;
+    const myExplicitId = ++passkeyExplicitSeq;
     passkeyExplicitInFlight = true;
     passkeyAutofillController.abort();
     const myCtrl = new AbortController();
@@ -5748,8 +5799,6 @@
         if (startEpoch !== sessionEpoch || passkeyAutofillController !== myCtrl) return;
         if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) {
           setStatus("connect-status", "已取消 Passkey 驗證。");
-          passkeyExplicitInFlight = false;
-          initializePasskeyConditionalUI();
           return;
         }
         throw err;
@@ -5758,6 +5807,7 @@
       await completePasskeyLoginVerify(optData.challengeId, publicKey, serializeCredentialCompat(cred), startEpoch, myCtrl);
     } catch (err) {
       if (err?.name === "AbortError") return;
+      if (myExplicitId === passkeyExplicitSeq) passkeyExplicitInFlight = false;
       if (err?._attemptEpoch) {
         handleInteractiveConnectError(err, "Passkey 登入失敗");
         return;
@@ -5765,8 +5815,11 @@
       if (startEpoch !== sessionEpoch || passkeyAutofillController !== myCtrl || myCtrl.signal.aborted) return;
       handleInteractiveConnectError(err, "Passkey 登入失敗");
     } finally {
-      passkeyExplicitInFlight = false;
-      if (btn) btn.disabled = false;
+      if (myExplicitId === passkeyExplicitSeq) {
+        passkeyExplicitInFlight = false;
+        if (btn) btn.disabled = false;
+        if (!session) initializePasskeyConditionalUI();
+      }
     }
   }
 
