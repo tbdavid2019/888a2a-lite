@@ -2037,6 +2037,7 @@
   }
 
   let session = null; // { profileId, agentId, token, displayName, circleId, note }
+  let connectingPid = "";
   let sessionEpoch = 0;
   let connectMode = "register";
   let hubMode = "PUBLIC";
@@ -2052,11 +2053,13 @@
   let ackedSeqs = new Set();
   let failedSeqs = new Set();
   let failedAckSeqs = new Set();
+  let volatileUnackedSeqs = new Set();
   let inboxSyncDegraded = false;
   let catchupInFlight = false;
   let catchupQueue = Promise.resolve();
   let lastSeq = 0;
   let maxAckedSeq = 0;
+  let maxDeliveredSeq = 0;
   let sseAbort = null;
   let catchupAbort = null;
   let heartbeatTimer = null;
@@ -2065,7 +2068,8 @@
   let reconnectDelay = 1000;
   let mentionItems = [];
   let mentionIndex = 0;
-  let pendingSend = null; // { threadKey, text, idempotencyKey, taskId }
+  let pendingSendsByThread = new Map(); // threadKey -> { threadKey, text, idempotencyKey, taskId }
+  let draftsByThread = new Map(); // threadKey -> draft text
   let sendInFlight = false;
   let circleSkills = [];
   let circleSkillProposals = [];
@@ -2356,6 +2360,15 @@
     });
   }
 
+  async function setActiveProfile(pid, opts = {}) {
+    return await withNamedLock("a2a_profile_state_lock_v1", async (usedLock) => {
+      const allowLS = usedLock && canUseSharedLS() && opts.allowLS !== false;
+      const all = loadProfiles(allowLS);
+      if (!all[pid]) return false;
+      return writeProfileStateUnlocked(all, pid, allowLS).persisted;
+    });
+  }
+
   function historyKey(targetSession = session) {
     if (!targetSession) return "";
     return `${HISTORY_PREFIX}${targetSession.circleId || "public"}:${targetSession.agentId}`;
@@ -2367,11 +2380,11 @@
 
   function loadHistoryWithMeta(targetSession = session, includeMem = true) {
     const k = historyKey(targetSession);
-    if (!k) return { data: {}, ts: 0 };
+    if (!k) return { data: {}, ts: 0, durable: false };
     const allowLS = canUseSharedLS() && targetSession?._allowLS !== false;
     const ls = allowLS ? getStorage("localStorage") : null;
     const ss = getStorage("sessionStorage");
-    const parseHist = (store, fallbackTs) => {
+    const parseHist = (store, fallbackTs, source) => {
       if (!store) return null;
       const raw = safeGetItem(store, k);
       if (raw == null) return null;
@@ -2379,23 +2392,23 @@
         const parsed = JSON.parse(raw);
         if (!parsed || typeof parsed !== "object") return null;
         if (parsed._v === 2 && parsed.threads && typeof parsed.threads === "object") {
-          return { data: parsed.threads, ts: Number(parsed.ts) || fallbackTs };
+          return { data: parsed.threads, ts: Number(parsed.ts) || fallbackTs, source };
         }
         const ts = Number(safeGetItem(store, `${k}:ts`) || "") || fallbackTs;
-        return { data: parsed, ts };
+        return { data: parsed, ts, source };
       } catch {}
       return null;
     };
-    const lsCand = parseHist(ls, 2);
-    const ssCand = parseHist(ss, 1);
+    const lsCand = parseHist(ls, 2, "ls");
+    const ssCand = parseHist(ss, 1, "ss");
     const memTs = includeMem ? (memoryFallbackHistoryTs[k] || 0) : 0;
-    const memCand = memTs > 0 && memoryFallbackHistory[k] ? { data: memoryFallbackHistory[k], ts: memTs } : null;
+    const memCand = memTs > 0 && memoryFallbackHistory[k] ? { data: memoryFallbackHistory[k], ts: memTs, source: "mem" } : null;
     let winner = null;
     for (const c of [lsCand, ssCand, memCand]) {
       if (!c) continue;
       if (!winner || c.ts > winner.ts) winner = c;
     }
-    return winner ? { data: cloneHistoryObj(winner.data), ts: winner.ts } : { data: {}, ts: 0 };
+    return winner ? { data: cloneHistoryObj(winner.data), ts: winner.ts, durable: winner.source === "ls" } : { data: {}, ts: 0, durable: false };
   }
 
   function loadHistory(targetSession = session, includeMem = true) {
@@ -2404,7 +2417,7 @@
 
   function saveHistoryUnlocked(store, targetSession = session, usedLock = canUseSharedLS()) {
     const k = historyKey(targetSession);
-    if (!k) return false;
+    if (!k) return { persisted: false, durable: false };
     const allowLS = usedLock && canUseSharedLS() && targetSession?._allowLS !== false;
     const ls = allowLS ? getStorage("localStorage") : null;
     const ss = getStorage("sessionStorage");
@@ -2432,23 +2445,26 @@
     if (persisted) {
       memoryFallbackHistory[k] = cloneHistoryObj(store);
       memoryFallbackHistoryTs[k] = ts;
-      return true;
+      return { persisted: true, durable: okLs };
     }
-    return false;
+    return { persisted: false, durable: false };
   }
 
   async function appendLocalMessage(threadKey, entry, targetSession = session) {
     const k = historyKey(targetSession);
-    if (!k) return { persisted: false, inserted: false };
+    if (!k) return { persisted: false, inserted: false, durable: false };
     return await withNamedLock(`a2a_history_lock_${k}`, (usedLock) => {
-      const store = loadHistory(targetSession, false);
+      const meta = loadHistoryWithMeta(targetSession, false);
+      const store = meta.data;
       const list = store[threadKey] || [];
-      if (entry.dedupKey && list.some((m) => m.dedupKey === entry.dedupKey)) return { persisted: true, inserted: false };
+      if (entry.dedupKey && list.some((m) => m.dedupKey === entry.dedupKey)) {
+        return { persisted: true, inserted: false, durable: meta.durable };
+      }
       list.push(entry);
       if (list.length > 200) list.splice(0, list.length - 200);
       store[threadKey] = list;
-      const saved = saveHistoryUnlocked(store, targetSession, usedLock);
-      return { persisted: saved, inserted: saved };
+      const sr = saveHistoryUnlocked(store, targetSession, usedLock);
+      return { persisted: sr.persisted, inserted: sr.persisted, durable: sr.durable };
     });
   }
 
@@ -2581,6 +2597,7 @@
 
   function resetDisconnectedUI(message = "", kind = "") {
     sessionEpoch += 1;
+    connectingPid = "";
     stopLoops();
     session = null;
     if ($("app-root")) $("app-root").classList.add("is-disconnected");
@@ -2589,7 +2606,10 @@
     groups = [];
     invitations = [];
     groupRoster = [];
-    pendingSend = null;
+    pendingSendsByThread = new Map();
+    draftsByThread = new Map();
+    volatileUnackedSeqs = new Set();
+    maxDeliveredSeq = 0;
     clearSessionCircleState();
     Object.keys(unreadCounts).forEach((k) => delete unreadCounts[k]);
     $("self-name").textContent = t("disconnected");
@@ -2630,30 +2650,39 @@
     stopLoops();
 
     session = null;
+    connectingPid = newSession.profileId || "";
     activeChat = null;
     peers = [];
     groups = [];
     invitations = [];
     groupRoster = [];
-    pendingSend = null;
+    pendingSendsByThread = new Map();
+    draftsByThread = new Map();
     clearSessionCircleState();
     Object.keys(unreadCounts).forEach((k) => delete unreadCounts[k]);
     ackedSeqs = new Set();
     failedSeqs = new Set();
     failedAckSeqs = new Set();
+    volatileUnackedSeqs = new Set();
     inboxSyncDegraded = false;
     catchupInFlight = false;
     lastSeq = 0;
     maxAckedSeq = 0;
+    maxDeliveredSeq = 0;
 
     // Validate credentials and load initial roster before committing connected UI state
-    const [peersResp, groupsResp, invResp, meResp] = await Promise.all([
-      hubFetch("/hub/v1/agents", {}, newSession),
-      hubFetch("/hub/v1/groups", {}, newSession),
-      hubFetch("/hub/v1/groups/invitations", {}, newSession),
-      hubFetch("/hub/v1/agents/me", {}, newSession).catch(() => null),
-    ]);
-    if (myEpoch !== sessionEpoch) return;
+    let peersResp; let groupsResp; let invResp; let meResp;
+    try {
+      [peersResp, groupsResp, invResp, meResp] = await Promise.all([
+        hubFetch("/hub/v1/agents", {}, newSession),
+        hubFetch("/hub/v1/groups", {}, newSession),
+        hubFetch("/hub/v1/groups/invitations", {}, newSession),
+        hubFetch("/hub/v1/agents/me", {}, newSession).catch(() => null),
+      ]);
+    } finally {
+      if (myEpoch === sessionEpoch) connectingPid = "";
+    }
+    if (myEpoch !== sessionEpoch) return false;
 
     session = {
       ...newSession,
@@ -2708,7 +2737,7 @@
     refreshCircleSkills(myEpoch).catch(() => {});
     refreshCircleResources(myEpoch).catch(() => {});
     await catchupInbox(myEpoch);
-    if (myEpoch !== sessionEpoch) return;
+    if (myEpoch !== sessionEpoch) return false;
 
     startSSE(myEpoch);
     heartbeatTimer = setInterval(() => {
@@ -2728,13 +2757,17 @@
     }, 15000);
 
     await applyRouteFromURL(myEpoch);
-    if (myEpoch === sessionEpoch) renderChatArea();
+    if (myEpoch === sessionEpoch) {
+      renderChatArea();
+      return true;
+    }
+    return false;
   }
 
   async function connectInteractiveSession(prof) {
     const attemptEpoch = sessionEpoch + 1;
     try {
-      await connectWithSession(prof);
+      return await connectWithSession(prof);
     } catch (err) {
       if (err && typeof err === "object") err._attemptEpoch = attemptEpoch;
       throw err;
@@ -3025,7 +3058,7 @@
                 });
               } catch {}
               if (window.__a2aPendingReg && scopeHash) delete window.__a2aPendingReg[scopeHash];
-              await connectInteractiveSession(prof);
+              if (!(await connectInteractiveSession(prof))) return;
               if (prof._durablyShared) {
                 setStatus("connect-status", "已成功連線！", "ok");
               } else {
@@ -3070,7 +3103,7 @@
             canInvite: Boolean(ident.canInvite),
             note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
           }, { allowLS: regAllowLS });
-          await connectInteractiveSession(prof);
+          if (!(await connectInteractiveSession(prof))) return;
           if (prof._durablyShared) {
             setStatus("connect-status", "已成功連線！", "ok");
           } else if (prof._persisted) {
@@ -3096,7 +3129,7 @@
           circleId: agentObj.circleId || "public",
           note,
         });
-        await connectInteractiveSession(prof);
+        if (!(await connectInteractiveSession(prof))) return;
         if (prof._durablyShared) {
           setStatus("connect-status", "憑證驗證成功！", "ok");
         } else if (prof._persisted) {
@@ -3363,9 +3396,24 @@
     if (desktopMq.addEventListener) desktopMq.addEventListener("change", onMqChange);
   }
 
+  function switchComposerDraft(nextKey) {
+    const input = $("composer-input");
+    if (!input) return;
+    const prevKey = activeChat ? `${activeChat.type}:${activeChat.id}` : "";
+    if (prevKey && prevKey !== nextKey) {
+      draftsByThread.set(prevKey, input.value);
+    }
+    if (!prevKey || prevKey !== nextKey) {
+      input.value = draftsByThread.get(nextKey) || "";
+      hideMentionPopover();
+    }
+  }
+
   function selectPeer(peer, pushUrl = true) {
+    const nextKey = `peer:${peer.agentId}`;
+    switchComposerDraft(nextKey);
     activeChat = { type: "peer", id: peer.agentId, title: peer.displayName || peer.agentId, peer };
-    delete unreadCounts[`peer:${peer.agentId}`];
+    delete unreadCounts[nextKey];
     $("invite-panel").classList.add("hidden");
     setStatus("composer-status", "");
     if (pushUrl && window.history?.pushState) {
@@ -3378,8 +3426,10 @@
 
   async function selectGroup(group, pushUrl = true, expectedEpoch = sessionEpoch) {
     if (!session || expectedEpoch !== sessionEpoch) return;
+    const nextKey = `group:${group.groupId}`;
+    switchComposerDraft(nextKey);
     activeChat = { type: "group", id: group.groupId, title: group.name || group.groupId, group };
-    delete unreadCounts[`group:${group.groupId}`];
+    delete unreadCounts[nextKey];
     $("invite-panel").classList.add("hidden");
     setStatus("composer-status", "");
     if (pushUrl && window.history?.pushState) {
@@ -3451,7 +3501,7 @@
         const retained = Array.from(merged.values()).sort(sortChrono).slice(-200);
         const retainedClean = retained.map(({ _gmId, ...entry }) => entry);
         latestStore[tKey] = retainedClean;
-        if (!saveHistoryUnlocked(latestStore, current, usedLock)) {
+        if (!saveHistoryUnlocked(latestStore, current, usedLock).persisted) {
           if (activeChat?.type === "group" && activeChat.id === groupId) {
             setStatus("composer-status", "瀏覽器儲存空間寫入失敗，無法完整保存群組歷史紀錄。", "warn");
           }
@@ -3592,13 +3642,16 @@
     scroll.scrollTop = scroll.scrollHeight;
   }
 
-  async function handleIncomingItem(item, expectedEpoch = sessionEpoch, abortSignal = null) {
+  async function handleIncomingItem(item, expectedEpoch = sessionEpoch, abortSignal = null, fromSSE = false) {
     if (!session || expectedEpoch !== sessionEpoch || abortSignal?.aborted || !item || typeof item.sequence !== "number") return;
     const current = session;
     const seq = item.sequence;
+    const sseGap = fromSSE && seq > maxDeliveredSeq + 1;
+    if (sseGap) inboxSyncDegraded = true;
 
     // 1. Persist locally FIRST before acknowledging on Hub
     let persisted = false;
+    let durable = false;
     let shouldNotify = false;
     let targetThread = "";
 
@@ -3616,6 +3669,7 @@
         state: `SEQ #${seq}`,
       }, current);
       persisted = appRes.persisted;
+      durable = appRes.persisted; // Group history lives durably in Hub SQLite
       shouldNotify = appRes.inserted;
     } else {
       const peerId = item.requesterAgentId;
@@ -3631,6 +3685,7 @@
         state: `ACK #${seq}`,
       }, current);
       persisted = appRes.persisted;
+      durable = appRes.durable;
       shouldNotify = appRes.inserted;
     }
 
@@ -3651,17 +3706,34 @@
       }
     }
 
+    if (!sseGap && seq > maxDeliveredSeq) {
+      maxDeliveredSeq = seq;
+    }
+
+    if (!durable) {
+      trackBounded(volatileUnackedSeqs, seq);
+      if ((activeChat && targetThread === `${activeChat.type}:${activeChat.id}`) || !activeChat) {
+        setStatus("composer-status", "目前僅於分頁暫存（localStorage 停用或無 Web Locks），私訊暫不對 Hub 簽收以免關閉分頁後遺失。", "warn");
+      }
+      if (sseGap) void catchupInbox(expectedEpoch).catch(() => {});
+      return;
+    }
+
     const advanceContiguousSeq = (completedSeq) => {
       if (expectedEpoch !== sessionEpoch || session !== current) return;
       failedSeqs.delete(completedSeq);
       failedAckSeqs.delete(completedSeq);
+      volatileUnackedSeqs.delete(completedSeq);
       if (completedSeq > maxAckedSeq) maxAckedSeq = completedSeq;
       if (inboxSyncDegraded || catchupInFlight) return;
-      if (failedSeqs.size === 0) {
+      const blockers = [];
+      if (failedSeqs.size > 0) blockers.push(Math.min(...failedSeqs));
+      if (volatileUnackedSeqs.size > 0) blockers.push(Math.min(...volatileUnackedSeqs));
+      if (blockers.length === 0) {
         if (maxAckedSeq > lastSeq) lastSeq = maxAckedSeq;
       } else {
-        const minFailed = Math.min(...failedSeqs);
-        if (completedSeq < minFailed && completedSeq > lastSeq) lastSeq = completedSeq;
+        const minBlocked = Math.min(...blockers);
+        if (completedSeq < minBlocked && completedSeq > lastSeq) lastSeq = completedSeq;
       }
     };
 
@@ -3683,6 +3755,10 @@
     } else {
       advanceContiguousSeq(seq);
     }
+
+    if (sseGap && expectedEpoch === sessionEpoch && session === current && !abortSignal?.aborted) {
+      void catchupInbox(expectedEpoch).catch(() => {});
+    }
   }
 
   async function catchupInbox(expectedEpoch = sessionEpoch) {
@@ -3691,6 +3767,7 @@
       const current = session;
       const startCursor = lastSeq;
       let cursor = startCursor;
+      let highestBatchSeq = cursor;
       const preLoopFailedAckSeqs = new Set(failedAckSeqs);
       const returnedSeqs = new Set();
       let syncOk = true;
@@ -3708,8 +3785,9 @@
             if (typeof item.sequence === "number") {
               returnedSeqs.add(item.sequence);
               if (item.sequence > maxBatchSeq) maxBatchSeq = item.sequence;
+              if (item.sequence > highestBatchSeq) highestBatchSeq = item.sequence;
             }
-            await handleIncomingItem(item, expectedEpoch, myCatchupCtrl.signal);
+            await handleIncomingItem(item, expectedEpoch, myCatchupCtrl.signal, false);
             if (myCatchupCtrl.signal.aborted || expectedEpoch !== sessionEpoch || session !== current) return;
           }
           if (maxBatchSeq <= cursor) break;
@@ -3725,6 +3803,8 @@
       }
       if (syncOk && expectedEpoch === sessionEpoch && session === current) {
         inboxSyncDegraded = false;
+        const confirmedSeq = Math.max(highestBatchSeq, maxAckedSeq);
+        if (confirmedSeq > maxDeliveredSeq) maxDeliveredSeq = confirmedSeq;
         // Clear only ACKs that already existed before this sweep when omitted by a clean Poll from <= seq
         preLoopFailedAckSeqs.forEach((s) => {
           if (s > startCursor && !returnedSeqs.has(s)) {
@@ -3734,7 +3814,7 @@
             if (s > maxAckedSeq) maxAckedSeq = s;
           }
         });
-        if (failedSeqs.size === 0 && maxAckedSeq > lastSeq) {
+        if (failedSeqs.size === 0 && volatileUnackedSeqs.size === 0 && maxAckedSeq > lastSeq) {
           lastSeq = maxAckedSeq;
         }
       }
@@ -3755,7 +3835,7 @@
 
     const dispatchBufferedEvent = async (evtType, evtData) => {
       if (evtData.length > 0 && evtType === "task") {
-        try { await handleIncomingItem(JSON.parse(evtData.join("\n")), expectedEpoch, signal); } catch {}
+        try { await handleIncomingItem(JSON.parse(evtData.join("\n")), expectedEpoch, signal, true); } catch {}
       } else if (evtData.length > 0 && evtType === "circle_skill") {
         void handleCircleSkillSSE(JSON.parse(evtData.join("\n")), expectedEpoch).catch(() => {});
       } else if (evtData.length > 0 && evtType === "circle_resource") {
@@ -3860,11 +3940,12 @@
     const text = input.value.trim();
     if (!text) return;
 
-    if (!pendingSend || pendingSend.threadKey !== tKey || pendingSend.text !== text) {
+    let reqMeta = pendingSendsByThread.get(tKey);
+    if (!reqMeta || reqMeta.text !== text) {
       const uniq = (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
-      pendingSend = { threadKey: tKey, text, idempotencyKey: `web-${uniq}`, taskId: `web-task-${uniq}` };
+      reqMeta = { threadKey: tKey, text, idempotencyKey: `web-${uniq}`, taskId: `web-task-${uniq}` };
+      pendingSendsByThread.set(tKey, reqMeta);
     }
-    const reqMeta = pendingSend;
 
     sendInFlight = true;
     const btn = $("btn-send");
@@ -3916,15 +3997,19 @@
         localSaved = appRes.persisted;
       }
       if (myEpoch === sessionEpoch && session === current) {
-        pendingSend = null;
-        input.value = "";
-        hideMentionPopover();
+        pendingSendsByThread.delete(tKey);
+        draftsByThread.delete(tKey);
+        const onSameChat = activeChat && `${activeChat.type}:${activeChat.id}` === tKey;
+        if (onSameChat) {
+          input.value = "";
+          hideMentionPopover();
+        }
         if (localSaved) {
           setStatus("composer-status", "訊息已投遞至 Hub。", "ok");
         } else {
           setStatus("composer-status", "訊息已投遞至 Hub，但瀏覽器儲存空間寫入失敗（無法保存本機對話紀錄）。", "warn");
         }
-        if (activeChat && `${activeChat.type}:${activeChat.id}` === tKey) renderChatArea();
+        if (onSameChat) renderChatArea();
       }
     } catch (err) {
       if (myEpoch === sessionEpoch) {
@@ -4071,7 +4156,10 @@
     const prof = loadProfiles()[pid];
     if (!prof) return;
     try {
-      await connectInteractiveSession(prof);
+      const ok = await connectInteractiveSession(prof);
+      if (ok && session?.profileId === pid) {
+        await setActiveProfile(pid);
+      }
     } catch (err) {
       handleInteractiveConnectError(err, "切換失敗");
     }
@@ -4079,10 +4167,9 @@
   $("btn-forget-saved").addEventListener("click", async () => {
     const pid = $("saved-profile-select").value;
     if (!pid) return;
-    const wasCurrent = Boolean(session && session.profileId === pid);
     const rmRes = await removeProfile(pid);
     const removedOk = rmRes.removed;
-    const isCurrentAfter = session ? session.profileId === pid : wasCurrent;
+    const isCurrentAfter = session ? session.profileId === pid : connectingPid === pid;
     if (isCurrentAfter) {
       resetChatURL();
       if (removedOk) {
@@ -5294,6 +5381,7 @@
   }
 
   async function completePasskeyLoginVerify(challengeId, publicKey, encoded) {
+    const verifyEpoch = sessionEpoch;
     const res = await fetch("/hub/v1/passkeys/login/verify", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -5312,6 +5400,7 @@
     const data = await res.json();
     const ident = data.identity || {};
     if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整 Passkey 憑證");
+    if (sessionEpoch !== verifyEpoch || session) return;
     const prof = await saveProfile({
       agentId: ident.agentId,
       token: ident.agentToken,
@@ -5320,7 +5409,8 @@
       canInvite: Boolean(data.canInvite || ident.canInvite),
       note: ident.circleId && ident.circleId !== "public" ? "Passkey 私密圈" : "Passkey",
     });
-    await connectInteractiveSession(prof);
+    if (sessionEpoch !== verifyEpoch || session) return;
+    if (!(await connectInteractiveSession(prof))) return;
     if (prof._durablyShared) {
       setStatus("connect-status", "Passkey 登入成功！", "ok");
     } else if (prof._persisted) {
@@ -5340,22 +5430,25 @@
       $("btn-manage-passkeys").classList.toggle("hidden", !caps.supported);
     }
     if (!caps.conditionalGet || session) return;
+    passkeyAutofillController.abort();
+    const myCtrl = new AbortController();
+    passkeyAutofillController = myCtrl;
     try {
-      passkeyAutofillController.abort();
-      passkeyAutofillController = new AbortController();
-      const optRes = await fetch("/hub/v1/passkeys/login/options", { method: "POST" });
-      if (!optRes.ok) return;
+      const optRes = await fetch("/hub/v1/passkeys/login/options", { method: "POST", signal: myCtrl.signal });
+      if (!optRes.ok || passkeyAutofillController !== myCtrl || myCtrl.signal.aborted || session) return;
       const optData = await optRes.json();
+      if (passkeyAutofillController !== myCtrl || myCtrl.signal.aborted || session) return;
       const publicKey = parseRequestOptionsCompat(optData.publicKey);
       const cred = await navigator.credentials.get({
         publicKey,
-        signal: passkeyAutofillController.signal,
+        signal: myCtrl.signal,
         mediation: "conditional",
       });
-      if (!cred || session) return;
+      if (!cred || session || passkeyAutofillController !== myCtrl || myCtrl.signal.aborted) return;
       await completePasskeyLoginVerify(optData.challengeId, publicKey, serializeCredentialCompat(cred));
     } catch (err) {
       if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) return;
+      if (passkeyAutofillController !== myCtrl || myCtrl.signal.aborted || session) return;
       handleInteractiveConnectError(err, "Passkey 登入失敗");
     }
   }
@@ -5394,7 +5487,7 @@
     }
   }
 
-  async function refreshPasskeysList() {
+  async function refreshPasskeysList(throwOnAuth = false) {
     if (!session) return;
     const listEl = $("passkey-list");
     const countEl = $("passkey-count");
@@ -5425,7 +5518,7 @@
             await hubFetch(`/hub/v1/passkeys/${encodeURIComponent(pk.credentialId)}`, { method: "DELETE" }, session);
             $("passkey-modal-status").textContent = "已移除 Passkey。";
             try {
-              await refreshPasskeysList();
+              await refreshPasskeysList(true);
             } catch (refreshErr) {
               if (refreshErr && refreshErr.status === 401) {
                 $("passkey-modal").close();
@@ -5443,6 +5536,7 @@
         listEl.appendChild(row);
       });
     } catch (err) {
+      if (throwOnAuth && err && err.status === 401) throw err;
       listEl.innerHTML = `<div class="mono-sub">${escapeHtml(err.message || "無法載入 Passkey 清單")}</div>`;
     }
   }
@@ -5487,28 +5581,25 @@
           }).catch(() => {});
         }
       };
-      try {
-        const res = await fetch("/hub/v1/passkeys/register/verify", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Agent-ID": session.agentId,
-            "Authorization": `Bearer ${session.token}`,
-          },
-          body: JSON.stringify({ challengeId: optData.challengeId, label, credential: encoded }),
-        });
-        if (!res.ok) {
+      const res = await fetch("/hub/v1/passkeys/register/verify", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Agent-ID": session.agentId,
+          "Authorization": `Bearer ${session.token}`,
+        },
+        body: JSON.stringify({ challengeId: optData.challengeId, label, credential: encoded }),
+      });
+      if (!res.ok) {
+        if (res.status >= 400 && res.status < 500) {
           await signalOrphaned();
-          const errData = await res.json().catch(() => ({}));
-          throw new Error((errData.error && errData.error.message) || `HTTP ${res.status}`);
         }
-        $("passkey-label-input").value = "";
-        setModalFeedback("passkey-modal-status", "✓ Passkey 綁定成功！已列入下方清單，日後不需 Circle Key 即可一鍵登入。", "ok");
-        await refreshPasskeysList();
-      } catch (serverErr) {
-        await signalOrphaned();
-        throw serverErr;
+        const errData = await res.json().catch(() => ({}));
+        throw new Error((errData.error && errData.error.message) || `HTTP ${res.status}`);
       }
+      $("passkey-label-input").value = "";
+      setModalFeedback("passkey-modal-status", "✓ Passkey 綁定成功！已列入下方清單，日後不需 Circle Key 即可一鍵登入。", "ok");
+      await refreshPasskeysList();
     } catch (err) {
       setModalFeedback("passkey-modal-status", err.message || "Passkey 綁定失敗", "error");
     } finally {
@@ -5706,7 +5797,7 @@
       const bootEpoch = sessionEpoch + 1;
       connectWithSession(bootProf).catch(async (err) => {
         if (sessionEpoch !== bootEpoch || session) return;
-        if (err && err.status === 401 && (!err.code || err.code === "UNAUTHENTICATED")) {
+        if (err && err.status === 401 && err.code === "UNAUTHENTICATED") {
           const rmRes = await removeProfile(activePid, {
             expectedToken: bootProf.token,
             shouldProceed: () => sessionEpoch === bootEpoch && !session,
@@ -5717,13 +5808,8 @@
           } else {
             resetDisconnectedUI(rmRes.removed ? "既有瀏覽器憑證已失效或被吊銷，請重新加入。" : "既有瀏覽器憑證已失效，但無法從儲存空間移除，請重新加入。", rmRes.removed ? "error" : "warn");
           }
-          initializePasskeyConditionalUI();
-        } else if (err && err.status === 403 && err.code === "CIRCLE_DISABLED") {
-          resetDisconnectedUI("所屬 Circle 目前已停用（已保留本機憑證，恢復啟用後可點「切換」重試）。", "warn");
-          initializePasskeyConditionalUI();
         } else {
           resetDisconnectedUI(`暫時無法連線至 Hub（${err?.message || "網路錯誤"}），已保留本機憑證，可點「切換」重試。`, "error");
-          initializePasskeyConditionalUI();
         }
       });
     } else {
