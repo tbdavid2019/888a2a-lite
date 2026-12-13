@@ -2407,6 +2407,52 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 self.assertEqual(state, "dead_letter")
                 self.assertEqual(attempts, bridge.MAX_WORK_ATTEMPTS)
 
+    def test_command_notify_only_empty_stdout_and_check_readonly_and_redirect_guard(self):
+        # 1. CommandBackend in notify_only mode treats empty stdout + exit 0 as notified
+        cmd_backend = bridge.CommandBackend(command_cmd="true", notify_only=True)
+        with mock.patch("subprocess.run") as mock_run:
+            mock_run.return_value = mock.Mock(returncode=0, stdout="", stderr="")
+            self.assertEqual(cmd_backend.execute("hello", "peer-1", {}), "[[A2A_NOTIFIED]]")
+
+        # 2. HubSpecCache.check() is read-only and does not create files
+        with tempfile.TemporaryDirectory() as directory:
+            spec_root = os.path.join(directory, "readonly_specs")
+            with mock.patch.object(bridge, "_fetch_bounded_bytes", side_effect=[b"# llms", b'{"ok":true}']):
+                chk = bridge.HubSpecCache("https://a2a.example.com", root=spec_root).check()
+                self.assertTrue(chk["changed"])
+                self.assertFalse(os.path.exists(spec_root))
+
+        # 3. _SafeHTTPSRedirectHandler blocks downgrade redirect to plain HTTP
+        handler = bridge._SafeHTTPSRedirectHandler()
+        with self.assertRaises(bridge.urllib.error.URLError):
+            handler.redirect_request(None, None, 302, "Found", {}, "http://evil.example.com/a2a_bridge.py")
+
+        # 4. Persisted reply delivery outage keeps retrying (not dead-lettered)
+        class FlakyHub:
+            agent_id = "a"
+            def ack_task(self, sequence): return True
+            def auto_accept_pending_invitations(self, **kwargs): return 0
+            def send_task(self, *args, **kwargs): return None
+
+        class GoodBackend:
+            calls = 0
+            def execute(self, *args):
+                self.calls += 1
+                return "important reply"
+
+        with tempfile.TemporaryDirectory() as directory:
+            queue = bridge.DurableWorkQueue(os.path.join(directory, "q.db"), scope="hub/a")
+            queue.enqueue({"sequence": 100, "taskId": "outage", "requesterAgentId": "b", "contextId": "c", "message": "hi"})
+            backend = GoodBackend()
+            for _ in range(bridge.MAX_WORK_ATTEMPTS + 1):
+                with queue._db() as db:
+                    db.execute("UPDATE work SET retry_after=0 WHERE sequence=100")
+                bridge.process_queued_task(FlakyHub(), backend, queue, queue.next(), "A")
+            self.assertEqual(backend.calls, 1)
+            with queue._db() as db:
+                state = db.execute("SELECT state FROM work WHERE sequence=100").fetchone()[0]
+                self.assertEqual(state, "pending")
+
 
 def json_item(row):
     import json

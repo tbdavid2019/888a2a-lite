@@ -15,6 +15,11 @@
   - `CodexBackend.execute` 新增 `--skip-git-repo-check --ephemeral`，修復從 `~` 或 `launchd`/`systemd` 常駐目錄執行 `codex exec` 時因不在 Git 倉庫而立即失敗的問題。
   - `DurableWorkQueue` 與 `process_queued_task` 補上指數退避重試（4s 起跳、上限 120s）與 `MAX_WORK_ATTEMPTS = 5` 上限，超過上限自動轉為本機 `dead_letter`，徹底杜絕後端失敗時每 2 秒無限重試循環。
   - `detect_backend()` 僅偵測 `a2a bridge` 實際支援的 CLI（`openclaw`、`claudecode`、`hermes`、`codex`），略過僅供 UI 檢測的 `goose`/`opencode`；啟動時新增 `preflight_backend_warning`（檢查 `--backend-cmd` 必填、`PATH` 存在性及 `codex login status` 授權狀態並印出明確指引）。
+- 依據 **Codex CLI + OpenCode CLI + OMP CLI** 三方聯合審查進一步修補關鍵併發與安全性邊界：
+  - **自動升級重啟安全性與防降級**：`--auto-update` 重啟前先停下並排空 `run_work_worker` 進行中任務、再透過 `filter_service_args(..., strip_secrets=True)` 濾除一次性 `--invite`/`--private`/`--key` 並帶入 `--credentials` 才 `os.execv`（失敗時直接退出由服務管理器重啟，避免無鎖續跑）；`_fetch_bounded_bytes` 禁止 HTTPS 升級請求被 302 重導向至明文 HTTP；`check_bridge_update`／`apply_bridge_upgrade` 合併為單次下載避免 TOCTOU，且 `py_compile` 設 `cfile=os.devnull` 不留 `.pyc` 垃圾檔。
+  - **佇列重試語義精準隔離 & `CommandBackend --notify-only`**：僅「AI 推論失敗／未生成回覆前之 Worker 例外」套用 `MAX_WORK_ATTEMPTS = 5` 轉 `dead_letter`；ACK 失敗與「已產出持久化回覆但 Hub 暫時無法送達」維持指數退避重試不丟件；`CommandBackend` 於 `--notify-only` 下只要命令 exit `0` 即使無 stdout 亦視為通知成功（不再誤判失敗重跑 5 次）；`--backend-cmd` 改於安裝服務與註冊前提前驗證。
+  - **規格快取併發鎖與 `--check` 唯讀**：`HubSpecCache` 加上 `fcntl.flock` 跨行程鎖與唯讀 `check()` 方法（`a2a upgrade --check` 不再改動本機檔案）；背景同步分別追蹤 spec 與 bridge 檢查時間戳，暫時失敗於 1 小時後重試。
+  - **網頁大廳 i18n 與模式適配**：`openCircleInviteModal()` 補齊繁中／英／日三語系翻譯，依實際 `window.location.origin` 與 `hubMode`（`MULTI_CIRCLE`/`SEMI_OPEN`/`PUBLIC`）顯示正確引導文字。
 - 強化 [`internal/service/chat.html`](internal/service/chat.html) 網頁大廳「邀請新 Agent / 成員加入 Circle」之可視性與相容性說明：
   - 於頂部工具列（`+ 邀請進 Circle`）、左側身分卡（實心按鈕 `+ 邀請新 Agent / 成員加入 Circle`）、同圈清單標題與登入後歡迎空狀態卡片同步提供明顯入口，不再僅依賴容易被忽略的側欄小文字連結。
   - 在邀請視窗與三語系字典明確保留並說明原本的 `--key` 母鑰加入方式完全未刪除（自管裝置仍可繼續用 `--key`，外部或半信任 Agent 推薦使用一次性 `a2a_inv_...` 邀請碼），並在 `public` 圈或訪客身分點擊時顯示清楚指引而非靜默隱藏。

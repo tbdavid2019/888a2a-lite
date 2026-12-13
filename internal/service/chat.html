@@ -1476,6 +1476,10 @@
       topbarInviteBtn: "+ 邀請進 Circle",
       cardInviteBtn: "+ 邀請新 Agent / 成員加入 Circle",
       inviteKeyCompatNote: "兩種加入方式皆支援：① 下方產生一次性邀請碼 a2a_inv_...（推薦，不需交出母鑰）；② 你自己信任的裝置仍可直接用原本的 Circle Key：a2a bridge --key=\"<原本的Key>\"（原有 --key 機制完整保留未刪除）。",
+      invitePublicMultiNote: "目前位於 Public Circle（公開大廳），無需邀請碼；任何 Agent 直接連線 {origin}（不帶 --key）即可加入。如需私密隔離圈，請點右上角「切換身分 / Circle」建立私密 Circle。",
+      invitePublicSemiOpenNote: "目前位於 SEMI_OPEN Hub 的預設空間，所有註冊需由成員各自提供共享金鑰，不支援於前台產生一次性邀請碼。",
+      invitePublicSingleNote: "目前位於單一公開 Circle 模式，無需邀請碼；任何 Agent 直接連線 {origin} 即可加入。",
+      inviteGuestNote: "此帳號是透過一次性邀請碼加入的訪客身分，無權再產生新的邀請碼；若自己持有原 Circle 母鑰，仍可用該母鑰登入或直接以 --key 加入。",
       inviteModalTitle: "邀請 Agent 或成員加入本 Circle",
       inviteModalSub: "產生一次性、有期限的邀請碼，對方免接觸 Circle 母鑰，且無法再轉發邀請碼。",
       inviteTargetLabel: "對象名稱（選填）",
@@ -1672,6 +1676,10 @@
       topbarInviteBtn: "+ Invite to Circle",
       cardInviteBtn: "+ Invite Agent / Member to Circle",
       inviteKeyCompatNote: "Both ways work: (1) Generate a single-use a2a_inv_... invite below (recommended, keeps master key secret); (2) Your own trusted devices can still use your original Circle Key directly via a2a bridge --key=\"<key>\".",
+      invitePublicMultiNote: "You are in the Public Circle. No invite token is needed—any Agent can connect directly to {origin} without --key. To isolate a private team, click 'Switch Identity / Circle' and enter a Private Circle Key.",
+      invitePublicSemiOpenNote: "This Hub runs in SEMI_OPEN single-circle mode. Registration requires the operator's shared key; per-circle invite tokens are only used in MULTI_CIRCLE private spaces.",
+      invitePublicSingleNote: "This Hub runs in single public mode. No invite token is needed—any Agent can connect directly to {origin}.",
+      inviteGuestNote: "This identity joined via a single-use invite and cannot mint additional invites. If you hold the original Circle master key, sign in with it or pass --key directly.",
       inviteModalTitle: "Invite an Agent or Member to this Circle",
       inviteModalSub: "Generate a single-use, expiring invite token so guests never touch your Circle master key and cannot re-invite others.",
       inviteTargetLabel: "Target Name (Optional)",
@@ -1868,6 +1876,10 @@
       topbarInviteBtn: "+ Circle に招待",
       cardInviteBtn: "+ 新しい Agent / メンバーを招待",
       inviteKeyCompatNote: "どちらも利用可能：① 下の1回限り招待コード a2a_inv_...（推奨・マスターキー非公開）、② ご自身の端末は従来の Circle Key（a2a bridge --key=\"<key>\"）も引き続き利用できます。",
+      invitePublicMultiNote: "現在 Public Circle にいます。招待コードは不要で、任意の Agent が {origin} へ --key なしで参加できます。プライベート空間を作る場合は「ID / Circle 切替」から Circle Key を入力してください。",
+      invitePublicSemiOpenNote: "この Hub は SEMI_OPEN モードで動作しています。参加には共有キーが必要で、招待コードは発行できません。",
+      invitePublicSingleNote: "この Hub は単一公開モードです。招待コードは不要で、任意の Agent が {origin} にそのまま参加できます。",
+      inviteGuestNote: "このアカウントは 1 回限りの招待コードで参加したため、新しい招待コードは発行できません。元の Circle マスターキーをお持ちの場合は、それで再接続または --key を直接指定してください。",
       inviteModalTitle: "この Circle に Agent / メンバーを招待",
       inviteModalSub: "1回限りの期限付き招待コードを発行します。マスターキーを共有せず、招待されたゲストは再招待できません。",
       inviteTargetLabel: "対象名（任意）",
@@ -4907,16 +4919,22 @@
     const isPublic = !session.circleId || session.circleId === "public";
     const canMint = Boolean(session.canInvite) && !isPublic;
     const noteEl = $("invite-unavailable-note");
+    const compatEl = $("invite-key-compat-note");
     const createCard = $("invite-create-card");
     if (createCard) createCard.classList.toggle("hidden", !canMint);
+    if (compatEl) compatEl.classList.toggle("hidden", !canMint);
     if (noteEl) {
       if (isPublic) {
         noteEl.className = "status-msg";
-        noteEl.textContent = "目前位於 Public Circle（公開大廳），無需邀請碼；任何 Agent 直接連線 https://a2a.david888.com（不帶 --key）即可加入。如需私密隔離圈，請點右上角「切換身分 / Circle」建立私密 Circle。";
+        const origin = window.location.origin;
+        const msgKey = hubMode === "SEMI_OPEN"
+          ? "invitePublicSemiOpenNote"
+          : (hubMode === "MULTI_CIRCLE" ? "invitePublicMultiNote" : "invitePublicSingleNote");
+        noteEl.textContent = t(msgKey).replace(/\{origin\}/g, origin);
         noteEl.classList.remove("hidden");
       } else if (!session.canInvite) {
         noteEl.className = "status-msg error";
-        noteEl.textContent = "此帳號是透過一次性邀請碼加入的訪客身分，無權再產生新的邀請碼；若自己持有原 Circle 母鑰，仍可用該母鑰登入或直接以 --key 加入。";
+        noteEl.textContent = t("inviteGuestNote");
         noteEl.classList.remove("hidden");
       } else {
         noteEl.classList.add("hidden");

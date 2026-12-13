@@ -1963,6 +1963,8 @@ class CodexBackend(AIBackend):
         )
         if self.system_prompt:
             full_instruction = f"{self.system_prompt}\n\n{full_instruction}"
+        if full_instruction.startswith("-"):
+            full_instruction = " " + full_instruction
 
         cmd = ["codex", "exec", full_instruction, "--skip-git-repo-check", "--ephemeral"]
         try:
@@ -1986,9 +1988,10 @@ class CodexBackend(AIBackend):
 
 
 class CommandBackend(AIBackend):
-    def __init__(self, command_cmd, system_prompt=""):
+    def __init__(self, command_cmd, system_prompt="", notify_only=False):
         self.command_cmd = command_cmd
         self.system_prompt = system_prompt
+        self.notify_only = bool(notify_only)
         self.env = get_enhanced_env()
 
     def execute(self, message, sender_id, context):
@@ -2032,7 +2035,10 @@ class CommandBackend(AIBackend):
             if proc.returncode != 0:
                 print(f"[!] Custom command returned error (code {proc.returncode}): {proc.stderr}", file=sys.stderr)
                 return None
-            return proc.stdout.strip()
+            out = proc.stdout.strip()
+            if not out and self.notify_only:
+                return "[[A2A_NOTIFIED]]"
+            return out
         except subprocess.TimeoutExpired:
             print("[!] Custom command timed out after 120s.", file=sys.stderr)
             return None
@@ -3395,7 +3401,7 @@ def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cac
                 queue.finish(seq)
                 return
         else:
-            _retry_or_dead_letter(queue, seq, row, "ack failed")
+            queue.retry(seq)
             return
 
     if item.get("protocol") == "A2A/1.0":
@@ -3497,7 +3503,7 @@ def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cac
         print(f"[✓] Response delivered to {sender_id} (status={res.get('state')}).")
         queue.finish(seq)
     else:
-        _retry_or_dead_letter(queue, seq, row, "reply delivery failed")
+        queue.retry(seq)
 
 
 def process_standard_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None):
@@ -3567,8 +3573,12 @@ def process_standard_queued_task(hub_client, backend, queue, row, agent_name, ch
         queue.retry(seq)
 
 
-def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None):
+def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, stop_event=None, idle_event=None):
     while True:
+        if stop_event is not None and stop_event.is_set():
+            if idle_event is not None:
+                idle_event.set()
+            return
         try:
             row = queue.next()
         except Exception as exc:
@@ -3576,21 +3586,32 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
             time.sleep(2)
             continue
         if row is None:
+            if idle_event is not None and stop_event is not None and stop_event.is_set():
+                idle_event.set()
+                return
             time.sleep(0.25)
             continue
+        if idle_event is not None:
+            idle_event.clear()
         try:
             process_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=charter_cache, notify_only=notify_only, skill_cache=skill_cache, resource_cache=resource_cache)
         except Exception as exc:
             print(f"[!] Work seq {row['sequence']} failed; retrying: {exc}", file=sys.stderr)
-            queue.retry(row["sequence"])
+            if row.get("reply_json"):
+                queue.retry(row["sequence"])
+            else:
+                _retry_or_dead_letter(queue, row["sequence"], row, f"worker exception: {exc}")
             time.sleep(min(30, 2 ** min(row["attempts"], 4)))
+        finally:
+            if idle_event is not None and (stop_event is None or stop_event.is_set()):
+                idle_event.set()
 
 
 # ---------------------------------------------------------------------------
 # Outbound Resilient SSE Listener
 # ---------------------------------------------------------------------------
 
-def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, spec_cache=None, spec_sync_interval=86400, auto_update=False, process_lock=None):
+def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, spec_cache=None, spec_sync_interval=86400, auto_update=False, process_lock=None, cred_file=None):
     """Maintain resilient outbound SSE connection to Hub."""
     print("=" * 65)
     print(f" 888a2a-lite Universal Agent Bridge: {agent_name}")
@@ -3628,13 +3649,22 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
             print(f"[!] Initial Circle resource sync failed: {exc}", file=sys.stderr)
 
     backoff = 1
+    worker_stop = threading.Event()
+    worker_idle = threading.Event()
+    worker_idle.set()
 
-    threading.Thread(target=run_work_worker, args=(hub_client, backend, queue, agent_name, charter_cache, notify_only, skill_cache, resource_cache), daemon=True).start()
+    threading.Thread(
+        target=run_work_worker,
+        args=(hub_client, backend, queue, agent_name, charter_cache, notify_only, skill_cache, resource_cache, worker_stop, worker_idle),
+        daemon=True,
+    ).start()
 
     def reconcile_pending():
         last_skill_sync = 0.0
         last_spec_sync = 0.0
+        last_update_check = 0.0
         last_notified_bridge_hash = ""
+        retry_defer = max(60.0, float(spec_sync_interval) - 3600.0) if spec_sync_interval > 3600 else 0.0
         while True:
             try:
                 after = 0
@@ -3662,33 +3692,53 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
                     except Exception as exc:
                         print(f"[!] Periodic Circle resource sync failed: {exc}", file=sys.stderr)
                 last_skill_sync = time.time()
-            if spec_cache and spec_sync_interval > 0 and (time.time() - last_spec_sync) >= float(spec_sync_interval):
-                last_spec_sync = time.time()
-                try:
-                    spec_res = spec_cache.sync()
-                    if spec_res.get("llmsChanged") or spec_res.get("systemCardChanged"):
-                        print(f"[*] [Hub Spec Sync] Updated llms.txt/system-card.json cached in {spec_res.get('dir')} (llms={str(spec_res.get('llmsSha256', ''))[:12]})")
-                except Exception as exc:
-                    print(f"[!] Daily Hub spec sync failed: {exc}", file=sys.stderr)
-                try:
-                    upd = check_bridge_update(hub_client.hub_url)
-                    remote_hash = upd.get("remoteSha256") or ""
-                    if upd.get("updateAvailable"):
-                        if auto_update and upd.get("autoUpdateEligible"):
-                            print(f"[*] [Auto-Update] Verified newer bridge ({remote_hash[:12]}). Applying atomic upgrade...")
-                            apply_bridge_upgrade(hub_client.hub_url)
-                            print("[✓] [Auto-Update] Upgraded a2a_bridge.py cleanly. Restarting bridge...")
-                            if process_lock is not None:
+            if spec_cache and spec_sync_interval > 0:
+                now_ts = time.time()
+                if (now_ts - last_spec_sync) >= float(spec_sync_interval):
+                    try:
+                        spec_res = spec_cache.sync()
+                        last_spec_sync = now_ts
+                        if spec_res.get("llmsChanged") or spec_res.get("systemCardChanged"):
+                            print(f"[*] [Hub Spec Sync] Updated llms.txt/system-card.json cached in {spec_res.get('dir')} (llms={str(spec_res.get('llmsSha256', ''))[:12]})")
+                    except Exception as exc:
+                        last_spec_sync = now_ts - retry_defer if retry_defer else now_ts
+                        print(f"[!] Daily Hub spec sync failed: {exc}", file=sys.stderr)
+                if (now_ts - last_update_check) >= float(spec_sync_interval):
+                    try:
+                        upd = check_bridge_update(hub_client.hub_url)
+                        last_update_check = now_ts
+                        remote_hash = upd.get("remoteSha256") or ""
+                        if upd.get("updateAvailable"):
+                            if auto_update and upd.get("autoUpdateEligible"):
+                                print(f"[*] [Auto-Update] Verified newer bridge ({remote_hash[:12]}). Applying atomic upgrade...")
+                                apply_bridge_upgrade(
+                                    hub_client.hub_url,
+                                    preloaded_bytes=upd.get("_remoteBytes"),
+                                    expected_sha256=remote_hash,
+                                )
+                                print("[✓] [Auto-Update] Draining active work before restart...")
+                                worker_stop.set()
+                                worker_idle.wait(timeout=30)
+                                restart_args = filter_service_args(list(sys.argv[1:]), strip_secrets=True)
+                                if cred_file and not any(a == "--credentials" or a.startswith("--credentials=") for a in restart_args):
+                                    restart_args.extend(["--credentials", os.path.abspath(cred_file)])
+                                if process_lock is not None:
+                                    try:
+                                        process_lock.close()
+                                    except Exception:
+                                        pass
+                                print("[✓] [Auto-Update] Upgraded a2a_bridge.py cleanly. Restarting bridge...")
                                 try:
-                                    process_lock.close()
-                                except Exception:
-                                    pass
-                            os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
-                        elif remote_hash != last_notified_bridge_hash:
-                            last_notified_bridge_hash = remote_hash
-                            print(f"[!] [Update Available] Hub has newer a2a_bridge.py ({remote_hash[:12]}). Run: a2a upgrade --hub {hub_client.hub_url}")
-                except Exception as exc:
-                    print(f"[!] Periodic bridge update check failed: {exc}", file=sys.stderr)
+                                    os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *restart_args])
+                                except Exception as exec_exc:
+                                    print(f"[!] [Auto-Update] os.execv failed ({exec_exc}); exiting for service restart.", file=sys.stderr)
+                                    os._exit(1)
+                            elif remote_hash != last_notified_bridge_hash:
+                                last_notified_bridge_hash = remote_hash
+                                print(f"[!] [Update Available] Hub has newer a2a_bridge.py ({remote_hash[:12]}). Run: a2a upgrade --hub {hub_client.hub_url}")
+                    except Exception as exc:
+                        last_update_check = now_ts - retry_defer if retry_defer else now_ts
+                        print(f"[!] Periodic bridge update check failed: {exc}", file=sys.stderr)
             time.sleep(5)
 
     threading.Thread(target=reconcile_pending, daemon=True).start()
@@ -6348,7 +6398,7 @@ def preflight_backend_warning(backend_name, backend):
         if not shutil.which(cli_bin, path=env.get("PATH")):
             print(f"[!] Warning: Backend '{backend_name}' selected, but '{cli_bin}' was not found in PATH.", file=sys.stderr)
             return
-        if backend_name == "codex" and not (os.getenv("OPENAI_API_KEY") or os.getenv("CODEX_API_KEY")):
+        if backend_name == "codex" and not (env.get("OPENAI_API_KEY") or env.get("CODEX_API_KEY")):
             try:
                 probe = subprocess.run([cli_bin, "login", "status"], capture_output=True, text=True, timeout=3, env=env)
                 if probe.returncode != 0:
@@ -6839,9 +6889,26 @@ def is_safe_upgrade_url(hub_url):
     return scheme == "http" and host in ("127.0.0.1", "localhost", "::1")
 
 
-def _fetch_bounded_bytes(url, max_bytes):
+class _SafeHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_safe_upgrade_url(newurl):
+            raise urllib.error.URLError(f"refusing insecure redirect target: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch_bounded_bytes(url, max_bytes, require_https=False):
     req = urllib.request.Request(url, headers={"Accept": "*/*"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    if require_https:
+        if not is_safe_upgrade_url(url):
+            raise RuntimeError(f"refusing insecure upgrade URL: {url}")
+        opener = urllib.request.build_opener(_SafeHTTPSRedirectHandler())
+        resp_ctx = opener.open(req, timeout=20)
+    else:
+        resp_ctx = urllib.request.urlopen(req, timeout=20)
+    with resp_ctx as resp:
+        final_url = resp.geturl() if hasattr(resp, "geturl") else url
+        if require_https and final_url and not is_safe_upgrade_url(final_url):
+            raise RuntimeError(f"refusing insecure redirected upgrade URL: {final_url}")
         chunks = []
         total = 0
         while True:
@@ -6898,7 +6965,24 @@ class HubSpecCache:
         except Exception:
             return {}
 
-    def sync(self, include_content=False):
+    @contextlib.contextmanager
+    def _locked(self, create_dir=True):
+        if not create_dir and not os.path.isdir(self.dir):
+            yield
+            return
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        lock_path = os.path.join(self.dir, ".sync.lock")
+        handle = open(lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                handle.close()
+
+    def _inspect_remote(self):
         prev = self._load_meta()
         llms_bytes = _fetch_bounded_bytes(f"{self.hub_url}/llms.txt", self.MAX_SPEC_BYTES)
         card_bytes = _fetch_bounded_bytes(f"{self.hub_url}/hub/v1/system-card.json", self.MAX_SPEC_BYTES)
@@ -6906,39 +6990,63 @@ class HubSpecCache:
         card_sha = hashlib.sha256(card_bytes).hexdigest()
         llms_changed = prev.get("llmsSha256") != llms_sha or not os.path.isfile(self.llms_path)
         card_changed = prev.get("systemCardSha256") != card_sha or not os.path.isfile(self.card_path)
-        if llms_changed:
-            _atomic_write_file(self.llms_path, llms_bytes, mode=0o600)
-        if card_changed:
-            _atomic_write_file(self.card_path, card_bytes, mode=0o600)
-        now_iso = datetime.now(timezone.utc).isoformat()
-        _atomic_write_file(self.meta_path, json.dumps({
-            "hubUrl": self.hub_url,
-            "llmsSha256": llms_sha,
-            "systemCardSha256": card_sha,
-            "lastCheckedAt": now_iso,
-        }, indent=2).encode("utf-8"), mode=0o600)
-        res = {
-            "hubUrl": self.hub_url,
-            "dir": self.dir,
-            "llmsPath": self.llms_path,
-            "systemCardPath": self.card_path,
-            "llmsSha256": llms_sha,
-            "systemCardSha256": card_sha,
-            "llmsChanged": llms_changed,
-            "systemCardChanged": card_changed,
-            "changed": llms_changed or card_changed,
-            "lastCheckedAt": now_iso,
-        }
-        if include_content:
-            res["llmsText"] = llms_bytes.decode("utf-8", errors="replace")
-        return res
+        return prev, llms_bytes, card_bytes, llms_sha, card_sha, llms_changed, card_changed
+
+    def check(self):
+        with self._locked(create_dir=False):
+            _, _, _, llms_sha, card_sha, llms_changed, card_changed = self._inspect_remote()
+            return {
+                "hubUrl": self.hub_url,
+                "dir": self.dir,
+                "llmsPath": self.llms_path,
+                "systemCardPath": self.card_path,
+                "llmsSha256": llms_sha,
+                "systemCardSha256": card_sha,
+                "llmsChanged": llms_changed,
+                "systemCardChanged": card_changed,
+                "changed": llms_changed or card_changed,
+            }
+
+    def sync(self, include_content=False):
+        with self._locked(create_dir=True):
+            _, llms_bytes, card_bytes, llms_sha, card_sha, llms_changed, card_changed = self._inspect_remote()
+            if llms_changed:
+                _atomic_write_file(self.llms_path, llms_bytes, mode=0o600)
+            if card_changed:
+                _atomic_write_file(self.card_path, card_bytes, mode=0o600)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            _atomic_write_file(self.meta_path, json.dumps({
+                "hubUrl": self.hub_url,
+                "llmsSha256": llms_sha,
+                "systemCardSha256": card_sha,
+                "lastCheckedAt": now_iso,
+            }, indent=2).encode("utf-8"), mode=0o600)
+            res = {
+                "hubUrl": self.hub_url,
+                "dir": self.dir,
+                "llmsPath": self.llms_path,
+                "systemCardPath": self.card_path,
+                "llmsSha256": llms_sha,
+                "systemCardSha256": card_sha,
+                "llmsChanged": llms_changed,
+                "systemCardChanged": card_changed,
+                "changed": llms_changed or card_changed,
+                "lastCheckedAt": now_iso,
+            }
+            if include_content:
+                res["llmsText"] = llms_bytes.decode("utf-8", errors="replace")
+            return res
 
 
 def check_bridge_update(hub_url, script_path=None):
     target = os.path.abspath(script_path or __file__)
     with open(target, "rb") as f:
         local_sha = hashlib.sha256(f.read()).hexdigest()
-    remote_bytes = _fetch_bounded_bytes(f"{hub_url.rstrip('/')}/a2a_bridge.py", 4 << 20)
+    remote_bytes = _fetch_bounded_bytes(
+        f"{hub_url.rstrip('/')}/a2a_bridge.py",
+        4 << 20,
+        require_https=is_safe_upgrade_url(hub_url),
+    )
     if b"Universal Agent Bridge" not in remote_bytes:
         raise RuntimeError("downloaded bridge payload failed validation marker check")
     remote_sha = hashlib.sha256(remote_bytes).hexdigest()
@@ -6948,19 +7056,24 @@ def check_bridge_update(hub_url, script_path=None):
         "remoteSha256": remote_sha,
         "updateAvailable": local_sha != remote_sha,
         "autoUpdateEligible": is_safe_upgrade_url(hub_url) and os.access(target, os.W_OK),
+        "_remoteBytes": remote_bytes,
     }
 
 
-def apply_bridge_upgrade(hub_url, script_path=None):
+def apply_bridge_upgrade(hub_url, script_path=None, preloaded_bytes=None, expected_sha256=None):
     if not is_safe_upgrade_url(hub_url):
         raise RuntimeError("refusing bridge upgrade over non-HTTPS remote URL")
     target = os.path.abspath(script_path or __file__)
     if not os.access(target, os.W_OK):
         raise RuntimeError(f"bridge script is not writable: {target}")
-    remote_bytes = _fetch_bounded_bytes(f"{hub_url.rstrip('/')}/a2a_bridge.py", 4 << 20)
+    remote_bytes = preloaded_bytes if preloaded_bytes is not None else _fetch_bounded_bytes(
+        f"{hub_url.rstrip('/')}/a2a_bridge.py", 4 << 20, require_https=True
+    )
     if b"Universal Agent Bridge" not in remote_bytes or b"def main(" not in remote_bytes:
         raise RuntimeError("downloaded bridge payload failed integrity marker check")
     remote_sha = hashlib.sha256(remote_bytes).hexdigest()
+    if expected_sha256 and remote_sha != expected_sha256:
+        raise RuntimeError("downloaded bridge payload SHA-256 mismatch")
     parent = os.path.dirname(target)
     fd, tmp_path = tempfile.mkstemp(prefix=".upgrade.", suffix=".py", dir=parent)
     try:
@@ -6968,7 +7081,7 @@ def apply_bridge_upgrade(hub_url, script_path=None):
             handle.write(remote_bytes)
             handle.flush()
             os.fsync(handle.fileno())
-        py_compile.compile(tmp_path, doraise=True)
+        py_compile.compile(tmp_path, cfile=os.devnull, doraise=True)
         os.chmod(tmp_path, 0o755)
         os.replace(tmp_path, target)
     except Exception:
@@ -6988,20 +7101,29 @@ def run_upgrade_cli(argv):
     p.add_argument("--json", action="store_true", help="Output raw JSON")
     uargs = p.parse_args(argv)
     try:
-        spec_res = HubSpecCache(uargs.hub).sync()
+        spec_cache = HubSpecCache(uargs.hub)
+        spec_res = spec_cache.check() if uargs.check else spec_cache.sync()
         upd = check_bridge_update(uargs.hub)
+        remote_bytes = upd.pop("_remoteBytes", None)
         upgraded = False
         if not uargs.check and upd.get("updateAvailable"):
-            apply_res = apply_bridge_upgrade(uargs.hub)
+            apply_res = apply_bridge_upgrade(
+                uargs.hub,
+                preloaded_bytes=remote_bytes,
+                expected_sha256=upd.get("remoteSha256"),
+            )
             upd["upgradedTo"] = apply_res["sha256"]
             upgraded = True
         result = {"spec": spec_res, "bridge": upd, "upgraded": upgraded}
         if uargs.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
-        print(f"[✓] Hub specs synced: {spec_res['dir']} (changed={spec_res['changed']})")
+        if uargs.check:
+            print(f"[✓] Hub specs checked: {spec_res['dir']} (updateNeeded={spec_res['changed']})")
+        else:
+            print(f"[✓] Hub specs synced: {spec_res['dir']} (changed={spec_res['changed']})")
         if upgraded:
-            print(f"[✓] Upgraded {upd['scriptPath']} -> {upd['remoteSha256'][:12]}")
+            print(f"[✓] Upgraded {upd['scriptPath']} -> {upd['upgradedTo'][:12]}")
         elif upd["updateAvailable"]:
             print(f"[!] Update available ({upd['localSha256'][:12]} -> {upd['remoteSha256'][:12]}). Run without --check to upgrade.")
         else:
@@ -7156,6 +7278,9 @@ def main():
             )
         except Exception as exc:
             parser.error(f"invalid openclaw-hook configuration: {exc}")
+
+    if args.backend == "command" and not (args.backend_cmd or "").strip():
+        parser.error("--backend command requires --backend-cmd")
 
     # Auto-detect name if not specified
     if not args.name:
@@ -7327,7 +7452,7 @@ def main():
     elif args.backend == "command":
         if not (args.backend_cmd or "").strip():
             parser.error("--backend command requires --backend-cmd")
-        backend = CommandBackend(command_cmd=args.backend_cmd, system_prompt=args.system_prompt)
+        backend = CommandBackend(command_cmd=args.backend_cmd, system_prompt=args.system_prompt, notify_only=args.notify_only)
     elif args.backend == "openai":
         backend = OpenAIBackend(args.api_base, args.api_key, args.model, system_prompt=args.system_prompt)
     else:
@@ -7379,6 +7504,7 @@ def main():
             skill_cache=skill_cache, resource_cache=resource_cache,
             spec_cache=spec_cache, spec_sync_interval=args.spec_sync_interval,
             auto_update=args.auto_update, process_lock=process_lock,
+            cred_file=cred_file,
         )
     except KeyboardInterrupt:
         print("\n[*] Universal Agent Bridge shutdown gracefully.")
