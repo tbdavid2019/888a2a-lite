@@ -361,6 +361,9 @@ func (service *Service) AdminRevokeCircleInvite(ctx context.Context, operatorTok
 }
 
 func (service *Service) revokeCircleInviteForCircle(ctx context.Context, hubID, circleID, inviteID, actor string) error {
+	service.circleMu.Lock()
+	defer service.circleMu.Unlock()
+
 	inviteID = strings.TrimSpace(inviteID)
 	if inviteID == "" {
 		return fmt.Errorf("%w: inviteId is required", ErrValidation)

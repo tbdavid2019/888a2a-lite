@@ -2470,78 +2470,101 @@
           if (sharedKey.startsWith("a2a_inv_")) headers["X-Invite-Token"] = sharedKey;
           else headers["X-Hub-Key"] = sharedKey;
         }
-        const pendingScope = `${displayName}\0${sharedKey}`;
+        const isInvite = sharedKey.startsWith("a2a_inv_");
+        let idem = "";
+        let scopeHash = "";
+        let unsaltedHash = "";
         const pendingStoreKey = "a2a_pending_reg_v1";
         const pendingPepperKey = "a2a_pending_salt_v1";
-        window.__a2aPendingReg = window.__a2aPendingReg || {};
-        let storeMap = {};
-        try {
-          const parsed = JSON.parse(localStorage.getItem(pendingStoreKey) || "{}");
-          if (parsed && typeof parsed === "object") {
-            if (parsed.byScopeHash && typeof parsed.byScopeHash === "object") {
-              storeMap = { ...parsed.byScopeHash };
-            }
-            if (typeof parsed.scopeHash === "string" && parsed.scopeHash && typeof parsed.idem === "string" && parsed.idem) {
-              storeMap[parsed.scopeHash] = parsed.idem;
-            }
+        const fnv64Hex = (txt) => {
+          let h1 = 0x811c9dc5, h2 = 0x811c9dc5 ^ 0x9e3779b9;
+          for (let i = 0; i < txt.length; i++) {
+            const c = txt.charCodeAt(i);
+            h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+            h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
           }
-        } catch {}
-        let legacyMatchedIdem = "";
-        try {
-          const parsed = JSON.parse(localStorage.getItem(pendingStoreKey) || "{}");
-          if (parsed && typeof parsed.scope === "string" && typeof parsed.idem === "string" && parsed.idem) {
-            if (parsed.scope === pendingScope) legacyMatchedIdem = parsed.idem;
-            // Always purge legacy plaintext scope entry from persistent localStorage
-            localStorage.setItem(pendingStoreKey, JSON.stringify({ byScopeHash: storeMap }));
-          }
-        } catch {}
-        let scopeHash = "";
-        if (window.crypto && window.crypto.subtle && window.TextEncoder) {
-          try {
-            let salt = "";
+          return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+        };
+        const digestHex = async (txt) => {
+          if (window.crypto && window.crypto.subtle && window.TextEncoder) {
             try {
-              salt = localStorage.getItem(pendingPepperKey) || "";
-              if (!salt) {
-                const buf = new Uint8Array(16);
-                window.crypto.getRandomValues(buf);
-                salt = Array.from(buf).map(b => b.toString(16).padStart(2, "0")).join("");
-                localStorage.setItem(pendingPepperKey, salt);
-              }
+              const digest = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(txt));
+              return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, "0")).join("");
             } catch {}
-            const digest = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${salt}\0${pendingScope}`));
-            scopeHash = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, "0")).join("");
-          } catch {}
-        }
-        let idem = legacyMatchedIdem || "";
-        if (!idem && scopeHash && typeof storeMap[scopeHash] === "string" && storeMap[scopeHash]) {
-          idem = storeMap[scopeHash];
-        } else if (!idem && !scopeHash) {
+          }
+          return "";
+        };
+        const getStorage = () => (window.crypto && window.crypto.subtle ? localStorage : sessionStorage);
+        const mutatePending = (fn) => {
+          const store = getStorage();
+          let map = {};
+          let parsed = null;
           try {
-            const ss = JSON.parse(sessionStorage.getItem(pendingStoreKey) || "{}");
-            if (ss && typeof ss[pendingScope] === "string" && ss[pendingScope]) idem = ss[pendingScope];
+            parsed = JSON.parse(localStorage.getItem(pendingStoreKey) || "null");
+            if (parsed && typeof parsed === "object" && parsed.byScopeHash && typeof parsed.byScopeHash === "object") {
+              map = { ...parsed.byScopeHash };
+            } else if (store === sessionStorage) {
+              const ssParsed = JSON.parse(sessionStorage.getItem(pendingStoreKey) || "null");
+              if (ssParsed && typeof ssParsed === "object" && ssParsed.byScopeHash) map = { ...ssParsed.byScopeHash };
+            }
           } catch {}
-        }
-        if (!idem && window.__a2aPendingReg[pendingScope]) {
-          idem = window.__a2aPendingReg[pendingScope];
-        }
-        if (!idem) {
-          idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
-        }
-        window.__a2aPendingReg[pendingScope] = idem;
-        if (scopeHash) {
-          storeMap[scopeHash] = idem;
-          const trimmedKeys = Object.keys(storeMap).slice(-16);
-          const bounded = {};
-          for (const k of trimmedKeys) bounded[k] = storeMap[k];
+          const result = fn(map, parsed);
           try {
-            localStorage.setItem(pendingStoreKey, JSON.stringify({ byScopeHash: bounded }));
+            if (Object.keys(map).length === 0) store.removeItem(pendingStoreKey);
+            else {
+              const trimmed = Object.keys(map).slice(-16);
+              const bounded = {};
+              for (const k of trimmed) bounded[k] = map[k];
+              store.setItem(pendingStoreKey, JSON.stringify({ byScopeHash: bounded }));
+            }
+            if (store === sessionStorage && parsed) localStorage.removeItem(pendingStoreKey);
           } catch {}
+          return result;
+        };
+        const pendingScope = `${displayName}\0${sharedKey}`;
+        if (isInvite) {
+          window.__a2aPendingReg = window.__a2aPendingReg || {};
+          let salt = "";
+          try {
+            salt = localStorage.getItem(pendingPepperKey) || "";
+            if (!salt && window.crypto && window.crypto.getRandomValues) {
+              const buf = new Uint8Array(16);
+              window.crypto.getRandomValues(buf);
+              salt = Array.from(buf).map(b => b.toString(16).padStart(2, "0")).join("");
+              localStorage.setItem(pendingPepperKey, salt);
+            }
+          } catch {}
+          const rawSalted = `${salt}\0${pendingScope}`;
+          scopeHash = await digestHex(rawSalted);
+          if (scopeHash) {
+            unsaltedHash = await digestHex(pendingScope);
+          } else {
+            scopeHash = `fnv_${fnv64Hex(rawSalted)}`;
+          }
+          idem = mutatePending((map, parsed) => {
+            let found = "";
+            if (parsed && typeof parsed === "object") {
+              if (typeof parsed.scope === "string" && typeof parsed.idem === "string" && parsed.idem) {
+                if (parsed.scope === pendingScope) found = parsed.idem;
+              } else if (typeof parsed.scopeHash === "string" && parsed.scopeHash && typeof parsed.idem === "string" && parsed.idem) {
+                if (parsed.scopeHash === unsaltedHash || parsed.scopeHash === scopeHash) found = parsed.idem;
+              }
+            }
+            if (!found && typeof map[scopeHash] === "string" && map[scopeHash]) found = map[scopeHash];
+            if (!found && unsaltedHash && typeof map[unsaltedHash] === "string" && map[unsaltedHash]) {
+              found = map[unsaltedHash];
+              delete map[unsaltedHash];
+            }
+            if (!found && window.__a2aPendingReg[scopeHash]) found = window.__a2aPendingReg[scopeHash];
+            if (!found) {
+              found = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+            }
+            window.__a2aPendingReg[scopeHash] = found;
+            map[scopeHash] = found;
+            return found;
+          });
         } else {
-          try {
-            const ss = JSON.parse(sessionStorage.getItem(pendingStoreKey) || "{}");
-            ss[pendingScope] = idem;
-            sessionStorage.setItem(pendingStoreKey, JSON.stringify(ss));
-          } catch {}
+          idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
         }
         setStatus("connect-status", "正在向 Hub 註冊瀏覽器工作台身分...");
         const data = await hubFetch("/hub/v1/agents/register", {
@@ -2563,23 +2586,15 @@
           displayName: ident.displayName || displayName,
           circleId: ident.circleId || "public",
           canInvite: Boolean(ident.canInvite),
-          note: sharedKey ? (sharedKey.startsWith("a2a_inv_") ? "受邀私密圈" : "私密圈") : "",
+          note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
         });
-        try {
-          if (scopeHash) {
-            delete storeMap[scopeHash];
-            if (Object.keys(storeMap).length === 0) localStorage.removeItem(pendingStoreKey);
-            else localStorage.setItem(pendingStoreKey, JSON.stringify({ byScopeHash: storeMap }));
-          } else {
-            try {
-              const ss = JSON.parse(sessionStorage.getItem(pendingStoreKey) || "{}");
-              delete ss[pendingScope];
-              if (Object.keys(ss).length === 0) sessionStorage.removeItem(pendingStoreKey);
-              else sessionStorage.setItem(pendingStoreKey, JSON.stringify(ss));
-            } catch {}
-          }
-          delete window.__a2aPendingReg[pendingScope];
-        } catch {}
+        if (isInvite && scopeHash) {
+          mutatePending((map) => {
+            delete map[scopeHash];
+            if (unsaltedHash) delete map[unsaltedHash];
+          });
+          if (window.__a2aPendingReg) delete window.__a2aPendingReg[scopeHash];
+        }
         resetChatURL();
         setStatus("connect-status", "已成功連線！", "ok");
         await connectWithSession(prof);

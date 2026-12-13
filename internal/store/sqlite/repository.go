@@ -329,7 +329,11 @@ WHERE agent_id = ?
   AND revoked_at IS NULL
   AND expires_at > ?
   AND has_authenticated = 0
-  AND created_at >= ?`,
+  AND created_at >= ?
+  AND NOT EXISTS (
+    SELECT 1 FROM circle_invite ci
+    WHERE ci.hub_id = agent.hub_id AND ci.used_by_agent_id = agent.agent_id AND ci.revoked_at IS NOT NULL
+  )`,
 		newTokenHash, agentID, circleID, regKeyHash, expectedTokenHash, formatTime(now), formatTime(minCreatedAt))
 	if err != nil {
 		return hub.RegisteredAgent{}, err

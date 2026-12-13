@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -2646,6 +2647,38 @@ class CircleSharedSkillsTests(unittest.TestCase):
             with queue._db() as db:
                 state = db.execute("SELECT state FROM work WHERE sequence=202").fetchone()[0]
                 self.assertEqual(state, "pending")
+
+        # 13. run_queue_cli handles legacy pre-split queue schemas without ack_attempts column
+        with tempfile.TemporaryDirectory() as directory:
+            legacy_db = os.path.join(directory, "queue_legacy.db")
+            conn = sqlite3.connect(legacy_db)
+            conn.executescript("""
+                CREATE TABLE work (
+                    sequence INTEGER PRIMARY KEY, item_json TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'pending', acked INTEGER NOT NULL DEFAULT 0,
+                    reply_json TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL, retry_after REAL NOT NULL DEFAULT 0
+                );
+                INSERT INTO work(sequence, item_json, state, attempts, updated_at)
+                VALUES (301, '{"sequence":301,"taskId":"legacy-1"}', 'dead_letter', 5, 1.0);
+            """)
+            conn.commit()
+            conn.close()
+            with mock.patch("sys.stdout", io.StringIO()):
+                rc = bridge.run_queue_cli(["--queue-db", legacy_db, "--requeue", "--seq", "301"])
+            self.assertEqual(rc, 0)
+            conn = sqlite3.connect(legacy_db)
+            state, attempts = conn.execute("SELECT state, attempts FROM work WHERE sequence=301").fetchone()
+            conn.close()
+            self.assertEqual((state, attempts), ("pending", 0))
+
+        # 14. filter_service_args strips extra_value_flags shadowed by inline secrets
+        stripped = bridge.filter_service_args(
+            ["--api-key", "sk-inline", "--api-key-file", "/tmp/other.key", "--name", "A"],
+            strip_secrets=True,
+            extra_value_flags={"--api-key-file"},
+        )
+        self.assertEqual(stripped, ["--name", "A"])
 
 
 def json_item(row):

@@ -2186,6 +2186,11 @@ class DurableWorkQueue:
             rows = db.execute("SELECT * FROM work WHERE state='dead_letter' ORDER BY sequence").fetchall()
             return [dict(r) for r in rows]
 
+    def requeue_inflight(self):
+        with self.lock, self._db() as db:
+            cur = db.execute("UPDATE work SET state='pending',retry_after=0,updated_at=? WHERE state='inflight'", (time.time(),))
+            return int(cur.rowcount or 0)
+
     def requeue_dead_letters(self, sequence=None):
         with self.lock, self._db() as db:
             now_ts = time.time()
@@ -3722,7 +3727,7 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
 # Outbound Resilient SSE Listener
 # ---------------------------------------------------------------------------
 
-def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, spec_cache=None, spec_sync_interval=86400, auto_update=False, process_lock=None, cred_file=None, upgrade_sha256="", restart_env_overrides=None):
+def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, spec_cache=None, spec_sync_interval=86400, auto_update=False, process_lock=None, cred_file=None, upgrade_sha256="", restart_env_overrides=None, restart_secret_flags=None):
     """Maintain resilient outbound SSE connection to Hub."""
     print("=" * 65)
     print(f" 888a2a-lite Universal Agent Bridge: {agent_name}")
@@ -3770,6 +3775,10 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
     worker_state["idle"].set()
 
     def _start_worker():
+        try:
+            queue.requeue_inflight()
+        except Exception as exc:
+            print(f"[!] Failed recovering inflight queue items on worker start: {exc}", file=sys.stderr)
         worker_state["stop"].clear()
         worker_state["exited"] = False
         t = threading.Thread(
@@ -3861,7 +3870,7 @@ def run_bridge_listener(hub_client, backend, agent_name, queue, charter_cache=No
                                         with worker_lock:
                                             _start_worker()
                                         raise apply_exc
-                                    restart_args = filter_service_args(list(sys.argv[1:]), strip_secrets=True)
+                                    restart_args = filter_service_args(list(sys.argv[1:]), strip_secrets=True, extra_value_flags=restart_secret_flags)
                                     if cred_file and not any(a == "--credentials" or a.startswith("--credentials=") for a in restart_args):
                                         restart_args.extend(["--credentials", os.path.abspath(cred_file)])
                                     restart_env = os.environ.copy()
@@ -6677,10 +6686,12 @@ def get_default_service_type():
     return None
 
 
-def filter_service_args(args, strip_secrets=False):
+def filter_service_args(args, strip_secrets=False, extra_value_flags=None):
     """Cleanly strip --install-service (and optionally one-time/master secret flags) from args."""
     clean = []
     secret_value_flags = {"--invite", "--invite-file", "--key", "-k", "--shared-key", "--token", "--agent-id", "--api-key", "--resend-api-key", "--openclaw-hook-token"}
+    if extra_value_flags:
+        secret_value_flags.update(extra_value_flags)
     secret_bool_flags = {"--private", "--new-key"}
     i = 0
     while i < len(args):
@@ -7392,14 +7403,19 @@ def run_queue_cli(argv):
             requeued = 0
             if qargs.requeue and dead_items:
                 now_ts = time.time()
+                set_parts = ["state='pending'", "attempts=0", "retry_after=0", "updated_at=?"]
+                for col in ("ack_attempts", "backend_attempts", "delivery_attempts"):
+                    if col in cols:
+                        set_parts.insert(-1, f"{col}=0")
+                set_clause = ",".join(set_parts)
                 if qargs.seq is not None:
                     cur = conn.execute(
-                        "UPDATE work SET state='pending',ack_attempts=0,backend_attempts=0,delivery_attempts=0,attempts=0,retry_after=0,updated_at=? WHERE state='dead_letter' AND sequence=?",
+                        f"UPDATE work SET {set_clause} WHERE state='dead_letter' AND sequence=?",
                         (now_ts, int(qargs.seq)),
                     )
                 else:
                     cur = conn.execute(
-                        "UPDATE work SET state='pending',ack_attempts=0,backend_attempts=0,delivery_attempts=0,attempts=0,retry_after=0,updated_at=? WHERE state='dead_letter'",
+                        f"UPDATE work SET {set_clause} WHERE state='dead_letter'",
                         (now_ts,),
                     )
                 conn.commit()
@@ -7840,12 +7856,16 @@ def main():
 
     spec_cache = HubSpecCache(args.hub)
     restart_env_overrides = {}
-    if cli_api_key and args.api_key and args.api_key != "sk-dummy" and not (args.api_key_file or "").strip():
+    restart_secret_flags = set()
+    if cli_api_key and args.api_key and args.api_key != "sk-dummy":
         restart_env_overrides["OPENAI_API_KEY"] = args.api_key
-    if cli_resend_key and args.resend_api_key and not (args.resend_api_key_file or "").strip():
+        restart_secret_flags.add("--api-key-file")
+    if cli_resend_key and args.resend_api_key:
         restart_env_overrides["RESEND_API_KEY"] = args.resend_api_key
-    if cli_hook_token and args.openclaw_hook_token and not (args.openclaw_hook_token_file or "").strip():
+        restart_secret_flags.add("--resend-api-key-file")
+    if cli_hook_token and args.openclaw_hook_token:
         restart_env_overrides["OPENCLAW_HOOK_TOKEN"] = args.openclaw_hook_token
+        restart_secret_flags.add("--openclaw-hook-token-file")
     # Run the resilient listener
     try:
         run_bridge_listener(
@@ -7856,6 +7876,7 @@ def main():
             auto_update=args.auto_update, process_lock=process_lock,
             cred_file=cred_file, upgrade_sha256=args.upgrade_sha256,
             restart_env_overrides=restart_env_overrides,
+            restart_secret_flags=restart_secret_flags,
         )
     except KeyboardInterrupt:
         print("\n[*] Universal Agent Bridge shutdown gracefully.")

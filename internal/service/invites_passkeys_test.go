@@ -230,7 +230,7 @@ func TestOneTimeCircleInvitesLifecycle(t *testing.T) {
 		"displayName":                "Honeydew",
 		"providerFamily":             "generic",
 		"transportId":                "http-json",
-		"capabilities":               []string{"text/plain"},
+		"capabilities":               []string{"text/plain", "a2a-executor/v1"},
 		"registrationIdempotencyKey": "honeydew-key-1",
 	})
 	if regStd.Code != http.StatusCreated {
@@ -252,11 +252,54 @@ func TestOneTimeCircleInvitesLifecycle(t *testing.T) {
 		"displayName":                "Honeydew",
 		"providerFamily":             "generic",
 		"transportId":                "http-json",
-		"capabilities":               []string{"text/plain"},
+		"capabilities":               []string{"text/plain", "a2a-executor/v1"},
 		"registrationIdempotencyKey": "honeydew-key-1",
 	})
 	if stdReplay.Code != http.StatusConflict {
 		t.Fatalf("expected 409 on replay after /a2a/v1 standard auth, got %d body=%s", stdReplay.Code, stdReplay.Body.String())
+	}
+
+	// 4d. Revoking a used invite locks out subsequent recovery immediately.
+	invRev := doJSONReq(t, handler, http.MethodPost, "/hub/v1/circle/invites", ownerHeaders, map[string]any{
+		"label": "RevokedBeforeRecovery",
+	})
+	if invRev.Code != http.StatusCreated {
+		t.Fatalf("create invRev status=%d", invRev.Code)
+	}
+	var invRevResp struct {
+		Invite struct {
+			InviteID string `json:"inviteId"`
+		} `json:"invite"`
+		InviteToken string `json:"inviteToken"`
+	}
+	_ = json.Unmarshal(invRev.Body.Bytes(), &invRevResp)
+	regRev := doJSONReq(t, handler, http.MethodPost, "/hub/v1/agents/register", map[string]string{
+		"X-Invite-Token": invRevResp.InviteToken,
+	}, map[string]any{
+		"displayName":                "Papaya",
+		"providerFamily":             "generic",
+		"transportId":                "http-json",
+		"capabilities":               []string{"text/plain"},
+		"registrationIdempotencyKey": "papaya-key-1",
+	})
+	if regRev.Code != http.StatusCreated {
+		t.Fatalf("regRev status=%d body=%s", regRev.Code, regRev.Body.String())
+	}
+	revokeUsed := doJSONReq(t, handler, http.MethodPost, "/hub/v1/circle/invites/"+invRevResp.Invite.InviteID+"/revoke", ownerHeaders, nil)
+	if revokeUsed.Code != http.StatusOK {
+		t.Fatalf("revokeUsed status=%d body=%s", revokeUsed.Code, revokeUsed.Body.String())
+	}
+	revReplay := doJSONReq(t, handler, http.MethodPost, "/hub/v1/agents/register", map[string]string{
+		"X-Invite-Token": invRevResp.InviteToken,
+	}, map[string]any{
+		"displayName":                "Papaya",
+		"providerFamily":             "generic",
+		"transportId":                "http-json",
+		"capabilities":               []string{"text/plain"},
+		"registrationIdempotencyKey": "papaya-key-1",
+	})
+	if revReplay.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on replay after invite revocation, got %d body=%s", revReplay.Code, revReplay.Body.String())
 	}
 	reuse := doJSONReq(t, handler, http.MethodPost, "/hub/v1/agents/register", map[string]string{
 		"X-Invite-Token": invResp.InviteToken,
