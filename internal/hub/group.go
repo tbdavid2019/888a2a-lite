@@ -114,10 +114,11 @@ type GroupMessage struct {
 	SenderAgentID  string                 `json:"senderAgentId"`
 	ContextID      string                 `json:"contextId"`
 	IdempotencyKey string                 `json:"idempotencyKey"`
-	Message        string                 `json:"message"`
-	Trust          string                 `json:"trust"`
-	CreatedAt      time.Time              `json:"createdAt"`
-	Deliveries     []GroupDeliverySummary `json:"deliveries,omitempty"`
+	Message           string                 `json:"message"`
+	Trust             string                 `json:"trust"`
+	TriggerAuthorized bool                   `json:"-"`
+	CreatedAt         time.Time              `json:"createdAt"`
+	Deliveries        []GroupDeliverySummary `json:"deliveries,omitempty"`
 }
 
 type GroupHistoryItem struct {

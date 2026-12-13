@@ -599,10 +599,14 @@ func (repository *Repository) SendGroupMessage(ctx context.Context, message hub.
 		if message.CircleID != group.CircleID {
 			return store.ErrNotFound
 		}
+		trigAuth := 0
+		if message.TriggerAuthorized {
+			trigAuth = 1
+		}
 		result, err := tx.executor().ExecContext(ctx, `
-INSERT INTO group_message (hub_id, group_id, circle_id, sender_agent_id, context_id, idempotency_key, message, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, message.HubID, message.GroupID, message.CircleID, message.SenderAgentID, message.ContextID,
-			message.IdempotencyKey, message.Message, formatTime(message.CreatedAt))
+INSERT INTO group_message (hub_id, group_id, circle_id, sender_agent_id, context_id, idempotency_key, message, created_at, trigger_authorized)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, message.HubID, message.GroupID, message.CircleID, message.SenderAgentID, message.ContextID,
+			message.IdempotencyKey, message.Message, formatTime(message.CreatedAt), trigAuth)
 		if err != nil {
 			return err
 		}
@@ -647,7 +651,7 @@ VALUES (?, ?, ?, ?, ?, ?, 'PENDING')`, sequence, message.HubID, message.CircleID
 func (repository *Repository) ListGroupMessages(ctx context.Context, groupID, agentID string, afterID uint64, limit int) ([]hub.GroupMessage, error) {
 	rows, err := repository.executor().QueryContext(ctx, `
 SELECT m.id, m.hub_id, m.group_id, m.circle_id, m.sender_agent_id, m.context_id,
-       m.idempotency_key, m.message, m.created_at
+       m.idempotency_key, m.message, m.created_at, m.trigger_authorized
 FROM group_message m
 JOIN group_member member ON member.hub_id = m.hub_id AND member.group_id = m.group_id
 WHERE m.group_id = ? AND member.agent_id = ? AND member.state = 'ACTIVE' AND member.circle_id = m.circle_id
@@ -725,7 +729,7 @@ WHERE group_id = ? AND target_agent_id = ? AND state = 'PENDING' AND polled_at I
 
 func (repository *Repository) findGroupMessageByIdempotency(ctx context.Context, groupID, senderID, key string) (hub.GroupMessage, error) {
 	return scanGroupMessage(repository.executor().QueryRowContext(ctx, `
-SELECT id, hub_id, group_id, circle_id, sender_agent_id, context_id, idempotency_key, message, created_at
+SELECT id, hub_id, group_id, circle_id, sender_agent_id, context_id, idempotency_key, message, created_at, trigger_authorized
 FROM group_message WHERE group_id = ? AND sender_agent_id = ? AND idempotency_key = ?`, groupID, senderID, key))
 }
 
@@ -740,7 +744,7 @@ func (repository *Repository) ListGroupMessagesAdminInCircle(ctx context.Context
 	groupID = strings.TrimSpace(groupID)
 	agentID = strings.TrimSpace(agentID)
 	query := `
-SELECT id, hub_id, group_id, circle_id, sender_agent_id, context_id, idempotency_key, message, created_at
+SELECT id, hub_id, group_id, circle_id, sender_agent_id, context_id, idempotency_key, message, created_at, trigger_authorized
 FROM group_message
 WHERE (? = 0 OR id < ?)
   AND (? = '' OR group_id = ?)
@@ -907,13 +911,15 @@ func scanInvitation(row scanner) (hub.GroupInvitation, error) {
 func scanGroupMessage(row scanner) (hub.GroupMessage, error) {
 	var message hub.GroupMessage
 	var created string
+	var trigAuth sql.NullInt64
 	if err := row.Scan(&message.ID, &message.HubID, &message.GroupID, &message.CircleID, &message.SenderAgentID,
-		&message.ContextID, &message.IdempotencyKey, &message.Message, &created); err != nil {
+		&message.ContextID, &message.IdempotencyKey, &message.Message, &created, &trigAuth); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return hub.GroupMessage{}, ErrNotFound
 		}
 		return hub.GroupMessage{}, err
 	}
+	message.TriggerAuthorized = trigAuth.Int64 != 0
 	var err error
 	if message.CreatedAt, err = time.Parse(time.RFC3339Nano, created); err != nil {
 		return hub.GroupMessage{}, fmt.Errorf("parse group message created_at: %w", err)

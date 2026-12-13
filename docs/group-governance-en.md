@@ -111,7 +111,7 @@ Group members may enter session control commands such as `/minutes`, `/wrapup`, 
 3. The Hub dispatches a `MEETING_SYNTHESIS` task to the active secretary lease holder (carrying `groupId`, `sessionId`, `epoch`, `startRevision`, `cutoffRevision`, `charterVersion`). If a secretary fails over while a session remains `SYNTHESIZING`, appointing a new secretary automatically re-dispatches that session under the incremented `epoch`.
 4. Session HTTP Endpoints:
    - `POST /hub/v1/groups/{groupId}/sessions`: Owner/Admin opens a meeting session (requires `triggerMessageId` or `idempotencyKey`).
-   - `POST /hub/v1/groups/{groupId}/sessions/{sessionId}/conclude`: Active secretary (must provide matching active `epoch`) or Owner/Admin (governance override; optional `epoch` fence) concludes the session and reports decision/action counts.
+   - `POST /hub/v1/groups/{groupId}/sessions/{sessionId}/conclude`: Active non-manager secretary (must provide matching active `epoch`) or Owner/Admin (governance override; optional `epoch` fence when another active secretary holds a lease) concludes the session and reports decision/action counts.
    - `GET /hub/v1/groups/{groupId}/sessions`: List past meeting sessions.
 
 ---
@@ -176,7 +176,7 @@ Before exporting, content is processed by `redact_secrets` regex filters:
 
 | Component | File Path | Scope & Responsibility |
 | :--- | :--- | :--- |
-| **Hub Domain Core** | `internal/hub/group.go` | Data structs: `Group`, `GroupMember`, `Charter`, `SecretaryLease`, `MeetingSession` |
+| **Hub Domain Core** | `internal/hub/group.go`<br/>`internal/hub/charter.go`<br/>`internal/hub/secretary.go`<br/>`internal/hub/session.go` | Data structs: `Group`, `GroupMember`, `GroupCharter`, `GroupSecretary`, and `MeetingSession` |
 | **Hub Group Service** | `internal/service/groups.go` | Member rosters, broadcasting, charter CAS, secretary appointment, session control |
 | **Hub HTTP Router** | `internal/service/http.go` | `/hub/v1/groups/...` RESTful API routing and auth validation |
 | **Hub SQLite WAL Store** | `internal/store/sqlite/sqlite.go` | SQLite migrations v1–v17 with charter history, secretary leases, passkeys, and session tables |

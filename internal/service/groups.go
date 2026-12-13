@@ -176,41 +176,77 @@ func (service *Service) AppointGroupSecretary(ctx context.Context, agentID, toke
 	if err != nil || agent.CircleID != actor.CircleID || agent.StateAt(service.now().UTC()) == hub.AgentStateExpired || agent.StateAt(service.now().UTC()) == hub.AgentStateRevoked {
 		return hub.GroupSecretary{}, ErrAgentUnavailable
 	}
-	now := service.now().UTC()
 	var (
 		secretary      hub.GroupSecretary
-		resumedItem    hub.InboxItem
-		hasResumedItem bool
+		resumedItems   []hub.InboxItem
+		now            time.Time
 	)
 	txErr := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		now = service.now().UTC()
+		curActor, actorErr := tx.Groups().FindMember(ctx, groupID, agentID)
+		if actorErr != nil {
+			if errors.Is(actorErr, store.ErrNotFound) {
+				return ErrForbidden
+			}
+			return actorErr
+		}
+		curActorAgent, aErr := tx.Agents().FindAgent(ctx, agentID)
+		if aErr != nil {
+			if errors.Is(aErr, store.ErrNotFound) {
+				return ErrForbidden
+			}
+			return aErr
+		}
+		if !curActor.IsActive() || !curActor.CanManageMembers() || curActorAgent.RevokedAt != nil || !curActorAgent.ExpiresAt.After(now) {
+			return ErrForbidden
+		}
+		grp, grpErr := tx.Groups().FindGroup(ctx, groupID)
+		if grpErr != nil {
+			return grpErr
+		}
+		if !grp.IsActive() {
+			return ErrGroupArchived
+		}
+		curTarget, tErr := tx.Groups().FindMember(ctx, groupID, target.AgentID)
+		if tErr != nil || !curTarget.IsActive() || curTarget.CircleID != curActor.CircleID {
+			if tErr != nil && !errors.Is(tErr, store.ErrNotFound) {
+				return tErr
+			}
+			return ErrAgentUnavailable
+		}
+		curTargetAgent, taErr := tx.Agents().FindAgent(ctx, target.AgentID)
+		if taErr != nil || curTargetAgent.CircleID != curActor.CircleID || curTargetAgent.StateAt(now) == hub.AgentStateExpired || curTargetAgent.StateAt(now) == hub.AgentStateRevoked {
+			if taErr != nil && !errors.Is(taErr, store.ErrNotFound) {
+				return taErr
+			}
+			return ErrAgentUnavailable
+		}
 		var appErr error
-		secretary, appErr = tx.GroupSecretaries().AppointGroupSecretary(ctx, hub.GroupSecretary{HubID: service.config.HubID, CircleID: actor.CircleID, GroupID: groupID, AgentID: target.AgentID, LeaseExpiresAt: now.Add(time.Duration(leaseSeconds) * time.Second), AppointedBy: agentID}, expectedEpoch)
+		secretary, appErr = tx.GroupSecretaries().AppointGroupSecretary(ctx, hub.GroupSecretary{HubID: service.config.HubID, CircleID: curActor.CircleID, GroupID: groupID, AgentID: curTarget.AgentID, LeaseExpiresAt: now.Add(time.Duration(leaseSeconds) * time.Second), AppointedBy: agentID}, expectedEpoch)
 		if appErr != nil {
 			return appErr
 		}
-		lastSession, errLast := tx.MeetingSessions().FindLatestMeetingSession(ctx, service.config.HubID, actor.CircleID, groupID)
-		if errLast != nil {
-			if errors.Is(errLast, store.ErrNotFound) {
-				return nil
-			}
-			return errLast
+		openSessions, errList := tx.MeetingSessions().ListSynthesizingMeetingSessions(ctx, service.config.HubID, curActor.CircleID, groupID)
+		if errList != nil {
+			return errList
 		}
-		if lastSession.State == hub.MeetingSessionSynthesizing {
-			inboxItem := buildMeetingSynthesisInboxItem(service.config.HubID, actor.CircleID, groupID, secretary.AgentID, agentID, "/summary", secretary.Epoch, lastSession, now)
+		for _, openSess := range openSessions {
+			inboxItem := buildMeetingSynthesisInboxItem(service.config.HubID, curActor.CircleID, groupID, secretary.AgentID, agentID, "/summary", secretary.Epoch, openSess, now)
 			stored, dupEnqueue, enqErr := tx.Inbox().Enqueue(ctx, inboxItem)
 			if enqErr != nil {
 				return enqErr
 			}
 			if !dupEnqueue {
-				resumedItem = stored
-				hasResumedItem = true
+				resumedItems = append(resumedItems, stored)
 			}
 		}
 		return nil
 	})
 	if txErr == nil {
-		if hasResumedItem && service.broker != nil {
-			service.broker.Publish(resumedItem)
+		if service.broker != nil {
+			for _, item := range resumedItems {
+				service.broker.Publish(item)
+			}
 		}
 		service.audit(ctx, hub.Event{Type: hub.EventGroupSecretaryAppointed, CircleID: actor.CircleID, ActorAgentID: agentID, TargetAgentID: target.AgentID, Details: map[string]any{"groupId": groupID, "epoch": secretary.Epoch, "appointedBy": agentID}})
 	}
@@ -294,17 +330,48 @@ func (service *Service) InviteMember(ctx context.Context, agentID, token, groupI
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return hub.GroupInvitation{}, err
 	}
-	now := service.now().UTC()
-	invitation, err := service.store.Groups().CreateInvitation(ctx, hub.GroupInvitation{
-		HubID: service.config.HubID, CircleID: actor.CircleID, GroupID: groupID, InviterAgentID: agentID, InviteeAgentID: invitee.AgentID,
-		State: hub.InvitationPending, CreatedAt: now, ExpiresAt: now.Add(24 * time.Hour),
-	})
-	if err == nil {
-		service.audit(ctx, hub.Event{Type: hub.EventGroupInvitationCreated, ActorAgentID: agentID, TargetAgentID: invitee.AgentID, Details: map[string]any{"groupId": groupID, "invitationId": invitation.ID}})
-
-		// Push group invitation to invitee's inbox and real-time SSE stream
+	var (
+		invitation   hub.GroupInvitation
+		storedNotice hub.InboxItem
+		hasNotice    bool
+	)
+	txErr := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		now := service.now().UTC()
+		curGroup, grpErr := tx.Groups().FindGroup(ctx, groupID)
+		if grpErr != nil {
+			return grpErr
+		}
+		if !curGroup.IsActive() {
+			return ErrGroupArchived
+		}
+		if existing, fErr := tx.Groups().FindMember(ctx, groupID, invitee.AgentID); fErr == nil && existing.IsActive() {
+			return ErrGroupUnavailable
+		} else if fErr != nil && !errors.Is(fErr, store.ErrNotFound) {
+			return fErr
+		}
+		curMembers, listErr := tx.Groups().ListMembers(ctx, groupID)
+		if listErr != nil {
+			return listErr
+		}
+		if len(curMembers) >= service.maxGroupMembers() {
+			return ErrGroupLimit
+		}
+		if existingInv, pErr := tx.Groups().FindPendingInvitation(ctx, groupID, invitee.AgentID); pErr == nil {
+			invitation = existingInv
+			return nil
+		} else if !errors.Is(pErr, store.ErrNotFound) {
+			return pErr
+		}
+		var createErr error
+		invitation, createErr = tx.Groups().CreateInvitation(ctx, hub.GroupInvitation{
+			HubID: service.config.HubID, CircleID: actor.CircleID, GroupID: groupID, InviterAgentID: agentID, InviteeAgentID: invitee.AgentID,
+			State: hub.InvitationPending, CreatedAt: now, ExpiresAt: now.Add(24 * time.Hour),
+		})
+		if createErr != nil {
+			return createErr
+		}
 		inviteMsg := fmt.Sprintf("[群組邀請] Agent %s 邀請你加入群組「%s」(群組ID: %s, 邀請序號: %d)。若要接受邀請，請發送 POST /hub/v1/groups/invitations/%d/accept（或呼叫 POST /hub/v1/groups/%s/accept）確認加入。",
-			agentID, group.Name, groupID, invitation.ID, invitation.ID, groupID)
+			agentID, curGroup.Name, groupID, invitation.ID, invitation.ID, groupID)
 		inboxItem := hub.InboxItem{
 			HubID:            service.config.HubID,
 			CircleID:         actor.CircleID,
@@ -319,13 +386,25 @@ func (service *Service) InviteMember(ctx context.Context, agentID, token, groupI
 			State:            hub.DeliveryStatePending,
 			CreatedAt:        now,
 		}
-		if stored, _, enqueueErr := service.store.Inbox().Enqueue(ctx, inboxItem); enqueueErr == nil {
+		stored, dupEnq, enqueueErr := tx.Inbox().Enqueue(ctx, inboxItem)
+		if enqueueErr != nil {
+			return enqueueErr
+		}
+		if !dupEnq {
+			storedNotice = stored
+			hasNotice = true
+		}
+		return nil
+	})
+	if txErr == nil {
+		if hasNotice {
+			service.audit(ctx, hub.Event{Type: hub.EventGroupInvitationCreated, ActorAgentID: agentID, TargetAgentID: invitee.AgentID, Details: map[string]any{"groupId": groupID, "invitationId": invitation.ID}})
 			if service.broker != nil {
-				service.broker.Publish(stored)
+				service.broker.Publish(storedNotice)
 			}
 		}
 	}
-	return invitation, err
+	return invitation, txErr
 }
 
 func (service *Service) ListInvitations(ctx context.Context, agentID, token string) ([]hub.GroupInvitation, error) {
@@ -381,11 +460,18 @@ func (service *Service) AcceptInvitation(ctx context.Context, agentID, token str
 				if gErr == nil && !grp.IsActive() {
 					return acceptErr
 				}
+				effectiveMax := service.maxGroupMembers()
+				if effectiveMax <= 0 {
+					effectiveMax = 32
+				}
+				if pol, polErr := tx.Policy().GetPolicy(ctx); polErr == nil && pol.MaxGroupMembers > 0 {
+					effectiveMax = pol.MaxGroupMembers
+				}
 				members, listErr := tx.Groups().ListMembers(ctx, inv.GroupID)
 				if listErr != nil {
 					return listErr
 				}
-				if len(members) >= service.maxGroupMembers() {
+				if len(members) >= effectiveMax {
 					return ErrGroupLimit
 				}
 			}
@@ -565,10 +651,12 @@ func (service *Service) SendGroupMessage(ctx context.Context, agentID, token, gr
 	if err != nil {
 		return hub.GroupMessage{}, false, err
 	}
+	senderAgent, agErr := service.store.Agents().FindAgent(ctx, agentID)
+	triggerAuthorized := agErr == nil && isAuthorizedMeetingTrigger(member, senderAgent)
 	message, duplicate, err := service.store.Groups().SendGroupMessage(ctx, hub.GroupMessage{
 		HubID: service.config.HubID, CircleID: member.CircleID, GroupID: groupID, SenderAgentID: agentID,
 		ContextID: strings.TrimSpace(input.ContextID), IdempotencyKey: input.IdempotencyKey,
-		Message: input.Message, Trust: "UNTRUSTED_DATA", CreatedAt: service.now().UTC(),
+		Message: input.Message, Trust: "UNTRUSTED_DATA", TriggerAuthorized: triggerAuthorized, CreatedAt: service.now().UTC(),
 	}, service.maxGroupFanout())
 	if err == nil {
 		eventType := hub.EventGroupMessageQueued
@@ -596,7 +684,7 @@ func (service *Service) SendGroupMessage(ctx context.Context, agentID, token, gr
 				})
 			}
 		}
-		if !duplicate {
+		if !duplicate || message.TriggerAuthorized {
 			text := strings.TrimSpace(message.Message)
 			cmd := strings.ToLower(text)
 			if cmd == "/minutes" || cmd == "/wrapup" || cmd == "/summary" || strings.HasPrefix(cmd, "/minutes ") || strings.HasPrefix(cmd, "/wrapup ") || strings.HasPrefix(cmd, "/summary ") {
@@ -716,7 +804,7 @@ func buildMeetingSynthesisInboxItem(hubID, circleID, groupID, secAgentID, trigge
 		HubID:            hubID,
 		CircleID:         circleID,
 		TargetAgentID:    secAgentID,
-		RequesterAgentID: triggeredBy,
+		RequesterAgentID: groupID,
 		TaskID:           fmt.Sprintf("synthesis-%s-ep%d", session.SessionID, epoch),
 		ContextID:        fmt.Sprintf("group-%s", groupID),
 		IdempotencyKey:   fmt.Sprintf("synthesis-%s-ep%d", session.SessionID, epoch),
@@ -784,6 +872,13 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 			return ErrForbidden
 		}
 		actor = curActor
+		group, err := tx.Groups().FindGroup(ctx, groupID)
+		if err != nil {
+			return err
+		}
+		if !group.IsActive() {
+			return ErrGroupArchived
+		}
 		var matchedExisting *hub.MeetingSession
 		if triggerMessageID != "" {
 			if existing, findErr := tx.MeetingSessions().FindMeetingSessionByTrigger(ctx, service.config.HubID, actor.CircleID, groupID, triggerMessageID); findErr == nil {
@@ -820,14 +915,6 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 				}
 			}
 			return nil
-		}
-
-		group, err := tx.Groups().FindGroup(ctx, groupID)
-		if err != nil {
-			return err
-		}
-		if !group.IsActive() {
-			return ErrGroupArchived
 		}
 
 		sec, err := tx.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, actor.CircleID, groupID)
@@ -945,6 +1032,7 @@ func (service *Service) ConcludeMeetingSession(ctx context.Context, agentID, tok
 		session          hub.MeetingSession
 		now              time.Time
 		alreadyConcluded bool
+		concludedEpoch   int64
 	)
 	txErr := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
 		now = service.now().UTC()
@@ -998,16 +1086,19 @@ func (service *Service) ConcludeMeetingSession(ctx context.Context, agentID, tok
 			if input.Epoch == nil || *input.Epoch != sec.Epoch {
 				return ErrForbidden
 			}
-		} else if input.Epoch != nil {
+			concludedEpoch = sec.Epoch
+		} else {
 			sec, secErr := tx.GroupSecretaries().GetGroupSecretary(ctx, service.config.HubID, member.CircleID, groupID)
-			if secErr != nil {
-				if errors.Is(secErr, store.ErrNotFound) {
-					return ErrForbidden
-				}
+			if secErr != nil && !errors.Is(secErr, store.ErrNotFound) {
 				return secErr
 			}
-			if sec.State != hub.SecretaryActive || !sec.LeaseExpiresAt.After(now) || *input.Epoch != sec.Epoch {
-				return ErrForbidden
+			if secErr == nil && sec.State == hub.SecretaryActive && sec.LeaseExpiresAt.After(now) {
+				if input.Epoch != nil && *input.Epoch != sec.Epoch {
+					return ErrForbidden
+				}
+				concludedEpoch = sec.Epoch
+			} else if input.Epoch != nil {
+				concludedEpoch = *input.Epoch
 			}
 		}
 		if session.State == hub.MeetingSessionConcluded {
@@ -1017,7 +1108,7 @@ func (service *Service) ConcludeMeetingSession(ctx context.Context, agentID, tok
 		if session.State != hub.MeetingSessionOpen && session.State != hub.MeetingSessionSynthesizing {
 			return fmt.Errorf("%w: meeting session in state %s cannot be concluded", store.ErrInvalidState, session.State)
 		}
-		return tx.MeetingSessions().UpdateMeetingSessionState(ctx, service.config.HubID, member.CircleID, sessionID, session.State, hub.MeetingSessionConcluded, &now)
+		return tx.MeetingSessions().UpdateMeetingSessionState(ctx, service.config.HubID, member.CircleID, sessionID, session.State, hub.MeetingSessionConcluded, &now, agentID, concludedEpoch)
 	})
 	if txErr != nil {
 		return hub.MeetingSession{}, txErr
@@ -1027,6 +1118,8 @@ func (service *Service) ConcludeMeetingSession(ctx context.Context, agentID, tok
 	}
 	session.State = hub.MeetingSessionConcluded
 	session.ConcludedAt = &now
+	session.ConcludedByAgentID = agentID
+	session.ConcludedEpoch = concludedEpoch
 
 	service.audit(ctx, hub.Event{
 		Type:          hub.EventMeetingSessionConcluded,

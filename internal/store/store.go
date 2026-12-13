@@ -154,7 +154,8 @@ type MeetingSessionStore interface {
 	FindMeetingSessionByTrigger(context.Context, string, string, string, string) (hub.MeetingSession, error)
 	FindMeetingSessionByJob(context.Context, string, string, string) (hub.MeetingSession, error)
 	FindLatestMeetingSession(context.Context, string, string, string) (hub.MeetingSession, error)
-	UpdateMeetingSessionState(context.Context, string, string, string, hub.MeetingSessionState, hub.MeetingSessionState, *time.Time) error
+	ListSynthesizingMeetingSessions(context.Context, string, string, string) ([]hub.MeetingSession, error)
+	UpdateMeetingSessionState(context.Context, string, string, string, hub.MeetingSessionState, hub.MeetingSessionState, *time.Time, string, int64) error
 	ListMeetingSessions(context.Context, string, string, string, int) ([]hub.MeetingSession, error)
 }
 

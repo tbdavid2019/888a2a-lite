@@ -47,11 +47,11 @@ func (repository *Repository) CreateMeetingSession(ctx context.Context, session 
 
 		_, err := tx.executor().ExecContext(ctx, `
 INSERT INTO meeting_session (hub_id, circle_id, group_id, session_id, start_revision, cutoff_revision,
-    trigger_message_id, triggered_by, charter_version, state, synthesis_job_id, created_at, concluded_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    trigger_message_id, triggered_by, charter_version, state, synthesis_job_id, created_at, concluded_at, concluded_by_agent_id, concluded_epoch)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			session.HubID, session.CircleID, session.GroupID, session.SessionID, session.StartRevision, session.CutoffRevision,
 			session.TriggerMessageID, session.TriggeredBy, session.CharterVersion, string(session.State),
-			session.SynthesisJobID, formatTime(session.CreatedAt), nullTimePtr(session.ConcludedAt))
+			session.SynthesisJobID, formatTime(session.CreatedAt), nullTimePtr(session.ConcludedAt), session.ConcludedByAgentID, session.ConcludedEpoch)
 		if err != nil {
 			return err
 		}
@@ -64,37 +64,63 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 func (repository *Repository) GetMeetingSession(ctx context.Context, hubID, circleID, sessionID string) (hub.MeetingSession, error) {
 	return scanMeetingSession(repository.executor().QueryRowContext(ctx, `
 SELECT hub_id, circle_id, group_id, session_id, start_revision, cutoff_revision,
-       trigger_message_id, triggered_by, charter_version, state, synthesis_job_id, created_at, concluded_at
+       trigger_message_id, triggered_by, charter_version, state, synthesis_job_id, created_at, concluded_at,
+       concluded_by_agent_id, concluded_epoch
 FROM meeting_session WHERE hub_id = ? AND circle_id = ? AND session_id = ?`, hubID, circleID, sessionID))
 }
 
 func (repository *Repository) FindMeetingSessionByTrigger(ctx context.Context, hubID, circleID, groupID, triggerMessageID string) (hub.MeetingSession, error) {
 	return scanMeetingSession(repository.executor().QueryRowContext(ctx, `
 SELECT hub_id, circle_id, group_id, session_id, start_revision, cutoff_revision,
-       trigger_message_id, triggered_by, charter_version, state, synthesis_job_id, created_at, concluded_at
+       trigger_message_id, triggered_by, charter_version, state, synthesis_job_id, created_at, concluded_at,
+       concluded_by_agent_id, concluded_epoch
 FROM meeting_session WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND trigger_message_id = ?`, hubID, circleID, groupID, triggerMessageID))
 }
 
 func (repository *Repository) FindMeetingSessionByJob(ctx context.Context, hubID, circleID, jobID string) (hub.MeetingSession, error) {
 	return scanMeetingSession(repository.executor().QueryRowContext(ctx, `
 SELECT hub_id, circle_id, group_id, session_id, start_revision, cutoff_revision,
-       trigger_message_id, triggered_by, charter_version, state, synthesis_job_id, created_at, concluded_at
+       trigger_message_id, triggered_by, charter_version, state, synthesis_job_id, created_at, concluded_at,
+       concluded_by_agent_id, concluded_epoch
 FROM meeting_session WHERE hub_id = ? AND circle_id = ? AND synthesis_job_id = ?`, hubID, circleID, jobID))
 }
 
 func (repository *Repository) FindLatestMeetingSession(ctx context.Context, hubID, circleID, groupID string) (hub.MeetingSession, error) {
 	return scanMeetingSession(repository.executor().QueryRowContext(ctx, `
 SELECT hub_id, circle_id, group_id, session_id, start_revision, cutoff_revision,
-       trigger_message_id, triggered_by, charter_version, state, synthesis_job_id, created_at, concluded_at
+       trigger_message_id, triggered_by, charter_version, state, synthesis_job_id, created_at, concluded_at,
+       concluded_by_agent_id, concluded_epoch
 FROM meeting_session WHERE hub_id = ? AND circle_id = ? AND group_id = ?
 ORDER BY created_at DESC, cutoff_revision DESC LIMIT 1`, hubID, circleID, groupID))
 }
 
-func (repository *Repository) UpdateMeetingSessionState(ctx context.Context, hubID, circleID, sessionID string, expectedState, newState hub.MeetingSessionState, concludedAt *time.Time) error {
+func (repository *Repository) ListSynthesizingMeetingSessions(ctx context.Context, hubID, circleID, groupID string) ([]hub.MeetingSession, error) {
+	rows, err := repository.executor().QueryContext(ctx, `
+SELECT hub_id, circle_id, group_id, session_id, start_revision, cutoff_revision,
+       trigger_message_id, triggered_by, charter_version, state, synthesis_job_id, created_at, concluded_at,
+       concluded_by_agent_id, concluded_epoch
+FROM meeting_session WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND state = 'SYNTHESIZING'
+ORDER BY created_at ASC, cutoff_revision ASC`, hubID, circleID, groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var sessions []hub.MeetingSession
+	for rows.Next() {
+		session, err := scanMeetingSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		sessions = append(sessions, session)
+	}
+	return sessions, rows.Err()
+}
+
+func (repository *Repository) UpdateMeetingSessionState(ctx context.Context, hubID, circleID, sessionID string, expectedState, newState hub.MeetingSessionState, concludedAt *time.Time, concludedByAgentID string, concludedEpoch int64) error {
 	result, err := repository.executor().ExecContext(ctx, `
-UPDATE meeting_session SET state = ?, concluded_at = ?
+UPDATE meeting_session SET state = ?, concluded_at = ?, concluded_by_agent_id = ?, concluded_epoch = ?
 WHERE hub_id = ? AND circle_id = ? AND session_id = ? AND state = ?`,
-		string(newState), nullTimePtr(concludedAt), hubID, circleID, sessionID, string(expectedState))
+		string(newState), nullTimePtr(concludedAt), concludedByAgentID, concludedEpoch, hubID, circleID, sessionID, string(expectedState))
 	if err != nil {
 		return err
 	}
@@ -114,7 +140,8 @@ func (repository *Repository) ListMeetingSessions(ctx context.Context, hubID, ci
 	}
 	rows, err := repository.executor().QueryContext(ctx, `
 SELECT hub_id, circle_id, group_id, session_id, start_revision, cutoff_revision,
-       trigger_message_id, triggered_by, charter_version, state, synthesis_job_id, created_at, concluded_at
+       trigger_message_id, triggered_by, charter_version, state, synthesis_job_id, created_at, concluded_at,
+       concluded_by_agent_id, concluded_epoch
 FROM meeting_session WHERE hub_id = ? AND circle_id = ? AND group_id = ?
 ORDER BY created_at DESC LIMIT ?`, hubID, circleID, groupID, limit)
 	if err != nil {
@@ -135,10 +162,11 @@ ORDER BY created_at DESC LIMIT ?`, hubID, circleID, groupID, limit)
 func scanMeetingSession(row scanner) (hub.MeetingSession, error) {
 	var session hub.MeetingSession
 	var state, created string
-	var triggerMsg, triggeredBy, synthJob, concluded sql.NullString
+	var triggerMsg, triggeredBy, synthJob, concluded, concludedBy sql.NullString
+	var concludedEpoch sql.NullInt64
 	if err := row.Scan(&session.HubID, &session.CircleID, &session.GroupID, &session.SessionID,
 		&session.StartRevision, &session.CutoffRevision, &triggerMsg, &triggeredBy,
-		&session.CharterVersion, &state, &synthJob, &created, &concluded); err != nil {
+		&session.CharterVersion, &state, &synthJob, &created, &concluded, &concludedBy, &concludedEpoch); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return hub.MeetingSession{}, ErrNotFound
 		}
@@ -148,6 +176,8 @@ func scanMeetingSession(row scanner) (hub.MeetingSession, error) {
 	session.TriggeredBy = triggeredBy.String
 	session.SynthesisJobID = synthJob.String
 	session.State = hub.MeetingSessionState(state)
+	session.ConcludedByAgentID = concludedBy.String
+	session.ConcludedEpoch = concludedEpoch.Int64
 	var err error
 	if session.CreatedAt, err = parseRequiredTime(sql.NullString{String: created, Valid: true}); err != nil {
 		return hub.MeetingSession{}, fmt.Errorf("parse meeting session created_at: %w", err)

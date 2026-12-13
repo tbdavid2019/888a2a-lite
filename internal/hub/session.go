@@ -21,10 +21,12 @@ type MeetingSession struct {
 	TriggerMessageID string              `json:"triggerMessageId"`
 	TriggeredBy      string              `json:"triggeredBy"`
 	CharterVersion   int64               `json:"charterVersion"`
-	State            MeetingSessionState `json:"state"`
-	SynthesisJobID   string              `json:"synthesisJobId"`
-	CreatedAt        time.Time           `json:"createdAt"`
-	ConcludedAt      *time.Time          `json:"concludedAt,omitempty"`
+	State              MeetingSessionState `json:"state"`
+	SynthesisJobID     string              `json:"synthesisJobId"`
+	CreatedAt          time.Time           `json:"createdAt"`
+	ConcludedAt        *time.Time          `json:"concludedAt,omitempty"`
+	ConcludedByAgentID string              `json:"concludedByAgentId,omitempty"`
+	ConcludedEpoch     int64               `json:"concludedEpoch,omitempty"`
 }
 
 type TriggerMeetingSessionInput struct {

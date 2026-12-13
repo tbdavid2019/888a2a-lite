@@ -985,6 +985,12 @@ class SecretaryWorkStore:
 
     def delete_minutes(self, hub_id, circle_id, group_id, session_id):
         with self._get_conn() as conn:
+            cur = conn.execute("""
+                DELETE FROM group_minutes
+                WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND hub_concluded = 0
+            """, (hub_id, circle_id, group_id, session_id))
+            if cur.rowcount == 0:
+                return False
             conn.execute("""
                 DELETE FROM export_outbox
                 WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND state IN ('PENDING', 'DEAD_LETTER')
@@ -997,10 +1003,7 @@ class SecretaryWorkStore:
                 DELETE FROM group_action_items
                 WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND status = 'DRAFT'
             """, (hub_id, circle_id, group_id, session_id))
-            conn.execute("""
-                DELETE FROM group_minutes
-                WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND hub_concluded = 0
-            """, (hub_id, circle_id, group_id, session_id))
+            return True
 
     def save_minutes(self, hub_id, circle_id, group_id, session_id, charter_version, start_rev, cutoff_rev, summary, rendered_md, model_version, decisions, action_items, synth_locked=0):
         now = datetime.now(timezone.utc).isoformat()
@@ -1100,7 +1103,7 @@ class SecretaryWorkStore:
     def dispatch_action_item(self, hub_id, circle_id, group_id, session_id, action_id, hub_client):
         now_dt = datetime.now(timezone.utc)
         now_iso = now_dt.isoformat(timespec="microseconds")
-        claim_expires_iso = (now_dt + timedelta(seconds=600)).isoformat(timespec="microseconds")
+        claim_expires_iso = (now_dt + timedelta(seconds=1800)).isoformat(timespec="microseconds")
         with self._get_conn() as conn:
             row = conn.execute("""
                 SELECT * FROM group_action_items
@@ -1216,13 +1219,15 @@ class SecretaryWorkStore:
     def process_export_outbox(self, export_handler=None, max_jobs=10):
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
+        stale_in_progress = (now_dt - timedelta(seconds=300)).isoformat()
         processed = []
         with self._get_conn() as conn:
             rows = conn.execute("""
                 SELECT * FROM export_outbox
-                WHERE state = 'PENDING' AND next_retry_at <= ?
+                WHERE (state = 'PENDING' AND next_retry_at <= ?)
+                   OR (state = 'IN_PROGRESS' AND updated_at <= ?)
                 ORDER BY created_at ASC LIMIT ?
-            """, (now, max_jobs)).fetchall()
+            """, (now, stale_in_progress, max_jobs)).fetchall()
 
             for row in rows:
                 job_id = row["job_id"]
@@ -1799,10 +1804,16 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
     already_concluded = bool(synth_state.get("hub_concluded"))
 
     if not already_concluded:
+        if existing_minutes and existing_minutes.get("synth_locked"):
+            if not _verify_active_secretary_lease(hub_client, group_id, expected_epoch):
+                work_store.delete_minutes(hub_id, circle_id, group_id, session_id)
+                queue.finish(seq)
+                return
         conclude_kwargs = {"summary": summary_text, "decisions": decisions_cnt, "actions": actions_cnt}
         if expected_epoch is not None:
             conclude_kwargs["epoch"] = int(expected_epoch)
         concluded_on_hub = False
+        reconcile_indeterminate = False
         try:
             hub_client.conclude_meeting_session(group_id, session_id, **conclude_kwargs)
             concluded_on_hub = True
@@ -1811,18 +1822,30 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
                 try:
                     live_sess = hub_client.get_meeting_session(group_id, session_id)
                     if isinstance(live_sess, dict) and live_sess.get("state") == "CONCLUDED":
-                        concluded_on_hub = True
-                        print(f"[*] [Secretary] Reconciled session '{session_id}' as CONCLUDED on Hub after HTTP {he.code}; preserving local minutes.")
+                        self_agent = getattr(hub_client, "agent_id", None)
+                        live_by = live_sess.get("concludedByAgentId")
+                        live_ep = live_sess.get("concludedEpoch")
+                        agent_matches = (not self_agent) or (live_by == self_agent)
+                        epoch_matches = (expected_epoch is None) or (live_ep is not None and int(live_ep) == int(expected_epoch))
+                        if agent_matches and epoch_matches:
+                            concluded_on_hub = True
+                            print(f"[*] [Secretary] Reconciled own session '{session_id}' conclusion (epoch={live_ep}) on Hub after HTTP {he.code}; preserving local minutes.")
+                        else:
+                            print(f"[!] [Secretary] Session '{session_id}' was concluded by another secretary/epoch (by={live_by}, epoch={live_ep}); discarding stale draft.")
                 except urllib.error.HTTPError as ghe:
-                    if ghe.code not in (403, 404, 410):
+                    if ghe.code == 403:
+                        reconcile_indeterminate = True
+                        print(f"[!] [Secretary] Reconciliation returned HTTP 403 for '{session_id}'; retaining local draft in work.db without exporting or broadcasting.")
+                    elif ghe.code not in (404, 410):
                         raise SecretaryDeliveryRetryError(f"Transient HTTP {ghe.code} reconciling session '{session_id}': {ghe}") from ghe
                 except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as gexc:
                     raise SecretaryDeliveryRetryError(f"Transient error reconciling session '{session_id}': {gexc}") from gexc
             elif he.code not in (404, 410):
                 raise SecretaryDeliveryRetryError(f"Transient HTTP {he.code} concluding session '{session_id}': {he}") from he
             if not concluded_on_hub:
-                print(f"[!] [Secretary] Hub rejected session conclude for '{session_id}' (HTTP {he.code}); rolling back local draft minutes cleanly.")
-                work_store.delete_minutes(hub_id, circle_id, group_id, session_id)
+                if not reconcile_indeterminate:
+                    print(f"[!] [Secretary] Hub rejected session conclude for '{session_id}' (HTTP {he.code}); rolling back local draft minutes cleanly.")
+                    work_store.delete_minutes(hub_id, circle_id, group_id, session_id)
                 queue.finish(seq)
                 return
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -4001,6 +4024,8 @@ def process_standard_queued_task(hub_client, backend, queue, row, agent_name, ch
 
 def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, stop_event=None, idle_event=None, worker_lock=None, worker_state=None):
     stranded_seq = None
+    last_export_sweep = 0.0
+    export_work_store = None
 
     def _heal_stranded(delay=10):
         nonlocal stranded_seq
@@ -4043,6 +4068,18 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
         if row is None:
             if _should_stop_and_exit():
                 return
+            now_mono = time.monotonic()
+            if now_mono - last_export_sweep >= 15.0:
+                last_export_sweep = now_mono
+                raw_work_db = getattr(backend, "work_db_path", None)
+                work_db_path = raw_work_db.strip() if isinstance(raw_work_db, str) and raw_work_db.strip() else os.path.join(os.path.expanduser("~/.a2a"), "work.db")
+                if os.path.exists(work_db_path):
+                    try:
+                        if export_work_store is None:
+                            export_work_store = SecretaryWorkStore(db_path=work_db_path)
+                        export_work_store.process_export_outbox()
+                    except Exception as exp_exc:
+                        print(f"[!] [WorkWorker] Background export_outbox sweep failed: {exp_exc}", file=sys.stderr)
             time.sleep(0.25)
             continue
         if idle_event is not None:

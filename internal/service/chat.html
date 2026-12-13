@@ -2566,20 +2566,24 @@
         const gmNum = Number(gmSelf[1]);
         const ownTs = Number.isFinite(incomingEntry._sortTs) ? incomingEntry._sortTs : (Date.parse(incomingEntry?.createdAt || "") || 0);
         let maxLowerGmTs = 0;
-        let minHigherGmTs = Infinity;
         list.forEach((m) => {
           const mm = /^gm:(\d+)$/.exec(String(m?.dedupKey || ""));
           if (!mm) return;
           const mNum = Number(mm[1]);
           const mTs = Number.isFinite(m._sortTs) ? m._sortTs : (Date.parse(m?.createdAt || "") || 0);
           if (mNum < gmNum && mTs > maxLowerGmTs) maxLowerGmTs = mTs;
-          if (mNum > gmNum && mTs < minHigherGmTs) minHigherGmTs = mTs;
         });
-        let targetTs = Math.max(ownTs, maxLowerGmTs);
-        if (Number.isFinite(minHigherGmTs) && targetTs > minHigherGmTs) {
-          targetTs = Math.max(maxLowerGmTs, minHigherGmTs);
-        }
+        const targetTs = Math.max(ownTs, maxLowerGmTs);
         if (targetTs !== ownTs) incomingEntry = { ...incomingEntry, _sortTs: targetTs };
+        list = list.map((m) => {
+          const mm = /^gm:(\d+)$/.exec(String(m?.dedupKey || ""));
+          if (!mm) return m;
+          const mNum = Number(mm[1]);
+          if (mNum <= gmNum) return m;
+          const mTs = Number.isFinite(m._sortTs) ? m._sortTs : (Date.parse(m?.createdAt || "") || 0);
+          if (mTs < targetTs) return { ...m, _sortTs: targetTs };
+          return m;
+        });
       }
       const sorted = [...list, incomingEntry].sort(compareHistoryEntries);
       let retained = sorted.length > 200 ? sorted.slice(-200) : sorted;

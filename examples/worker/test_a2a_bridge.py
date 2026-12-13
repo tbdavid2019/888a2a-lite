@@ -2997,7 +2997,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 pre_exp = conn.execute("SELECT * FROM export_outbox WHERE session_id='s-unconcluded'").fetchall()
             self.assertEqual(pre_exp, [])
 
-            # Lost conclude response recovered via get_meeting_session(state='CONCLUDED') preserves minutes & finalizes exports.
+            # Lost conclude response recovered via get_meeting_session(state='CONCLUDED') preserves minutes & finalizes exports ONLY when concludedBy/Epoch match.
             hub_reconcile = mock.Mock()
             hub_reconcile.hub_id = "hub-1"
             hub_reconcile.agent_id = "agent-sec"
@@ -3005,7 +3005,9 @@ class CircleSharedSkillsTests(unittest.TestCase):
             hub_reconcile.conclude_meeting_session.side_effect = bridge.urllib.error.HTTPError(
                 "https://hub.example/conclude", 403, "Forbidden", {}, io.BytesIO(b'{"error":"rotated"}')
             )
-            hub_reconcile.get_meeting_session.return_value = {"sessionId": "s-reconcile", "state": "CONCLUDED"}
+            hub_reconcile.get_meeting_session.return_value = {
+                "sessionId": "s-reconcile", "state": "CONCLUDED", "concludedByAgentId": "agent-sec", "concludedEpoch": 1,
+            }
             backend_rec = mock.Mock()
             backend_rec.agent_name = "mock"
             backend_rec.execute.return_value = json.dumps({"summary": "Reconciled", "decisions": [], "actionItems": []})
@@ -3020,6 +3022,79 @@ class CircleSharedSkillsTests(unittest.TestCase):
             rec_row = wstore.get_minutes("hub-1", "pub", "grp-1", "s-reconcile")
             self.assertIsNotNone(rec_row)
             self.assertEqual(rec_row["hub_concluded"], 1)
+
+            # Concluded by ANOTHER secretary/epoch rolls back stale draft instead of broadcasting conflicting minutes.
+            hub_other_won = mock.Mock()
+            hub_other_won.hub_id = "hub-1"
+            hub_other_won.agent_id = "agent-sec"
+            hub_other_won.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_other_won.conclude_meeting_session.side_effect = bridge.urllib.error.HTTPError(
+                "https://hub.example/conclude", 403, "Forbidden", {}, io.BytesIO(b'{"error":"rotated"}')
+            )
+            hub_other_won.get_meeting_session.return_value = {
+                "sessionId": "s-other-won", "state": "CONCLUDED", "concludedByAgentId": "agent-sec-2", "concludedEpoch": 2,
+            }
+            q_other = _Q()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_other_won, backend_rec, q_other, 4092,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-other-won", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(q_other.finished, [4092])
+            self.assertIsNone(wstore.get_minutes("hub-1", "pub", "grp-1", "s-other-won"))
+            hub_other_won.send_group_message.assert_not_called()
+
+            # Indeterminate 403 on get_meeting_session retains local draft without exporting/broadcasting; delete_minutes refuses once hub_concluded=1.
+            hub_indet = mock.Mock()
+            hub_indet.hub_id = "hub-1"
+            hub_indet.agent_id = "agent-sec"
+            hub_indet.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_indet.conclude_meeting_session.side_effect = bridge.urllib.error.HTTPError(
+                "https://hub.example/conclude", 403, "Forbidden", {}, io.BytesIO(b'{"error":"removed"}')
+            )
+            hub_indet.get_meeting_session.side_effect = bridge.urllib.error.HTTPError(
+                "https://hub.example/session", 403, "Forbidden", {}, io.BytesIO(b'{"error":"removed"}')
+            )
+            q_indet = _Q()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_indet, backend_rec, q_indet, 4093,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-indet", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(q_indet.finished, [4093])
+            indet_row = wstore.get_minutes("hub-1", "pub", "grp-1", "s-indet")
+            self.assertIsNotNone(indet_row)
+            self.assertEqual(indet_row["hub_concluded"], 0)
+            self.assertFalse(wstore.delete_minutes("hub-1", "pub", "grp-1", "s-reconcile"))
+            self.assertIsNotNone(wstore.get_minutes("hub-1", "pub", "grp-1", "s-reconcile"))
+
+            # Retry of unconcluded synth_locked=1 minutes re-verifies active secretary lease before concluding,
+            # and process_export_outbox reclaims stale IN_PROGRESS exports (>300s).
+            self.assertTrue(wstore.save_minutes(
+                "hub-1", "pub", "grp-1", "s-resume-revoked", 1, 1, 1, "Old Draft", "# Old", "mock",
+                [], [], synth_locked=1,
+            ))
+            hub_res_rev = mock.Mock()
+            hub_res_rev.hub_id = "hub-1"
+            hub_res_rev.agent_id = "agent-sec"
+            hub_res_rev.get_group_secretary.return_value = {"state": "REVOKED", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            q_res_rev = _Q()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_res_rev, backend_never, q_res_rev, 4094,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-resume-revoked", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            hub_res_rev.conclude_meeting_session.assert_not_called()
+            self.assertIsNone(wstore.get_minutes("hub-1", "pub", "grp-1", "s-resume-revoked"))
+
+            stale_job = wstore.enqueue_export("hub-1", "pub", "grp-1", "s-stale-exp", "MARKDOWN", "# Retry Me")
+            with wstore._get_conn() as conn:
+                conn.execute("UPDATE export_outbox SET state='IN_PROGRESS', updated_at='2000-01-01T00:00:00+00:00' WHERE job_id=?", (stale_job["job_id"],))
+            rec_exports = wstore.process_export_outbox(export_handler=lambda job: {"remote_id": "ok-1"})
+            self.assertTrue(any(r["job_id"] == stale_job["job_id"] and r["status"] == "COMPLETED" for r in rec_exports))
 
             # Malformed lease dict raises retryable error instead of dropping task, and retry after conclude skips LLM even if lease later revokes.
             hub_bad_dict = mock.Mock()

@@ -224,8 +224,8 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 	if concludedSession.State != hub.MeetingSessionConcluded {
 		t.Fatalf("expected state CONCLUDED, got %s", concludedSession.State)
 	}
-	if concludedSession.ConcludedAt == nil {
-		t.Fatalf("expected non-nil ConcludedAt")
+	if concludedSession.ConcludedByAgentID != secAgent.ID || concludedSession.ConcludedEpoch != 1 {
+		t.Fatalf("expected ConcludedByAgentID=%s ConcludedEpoch=1, got by=%s ep=%d", secAgent.ID, concludedSession.ConcludedByAgentID, concludedSession.ConcludedEpoch)
 	}
 
 	// 9. IdempotencyKey-only trigger deduplicates retries and rejects missing both TriggerMessageID & IdempotencyKey
@@ -312,7 +312,7 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 		"expectedEpoch": 1,
 		"leaseSeconds":  3600,
 	})
-	if reappoint.Code != http.StatusOK {
+	if reappoint.Code != http.StatusCreated {
 		t.Fatalf("reappoint secretary failed: %d/%s", reappoint.Code, reappoint.Body.String())
 	}
 	origMsg := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/messages", owner.ID, owner.Token, map[string]string{
@@ -352,26 +352,36 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 		}
 	}
 
-	// 14. Triggered SYNTHESIZING session automatically re-dispatches with incremented epoch on secretary failover
-	failoverTrig := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions", owner.ID, owner.Token, map[string]string{
+	// 14. Multiple concurrent SYNTHESIZING sessions ALL re-dispatch with incremented epoch on secretary failover
+	failoverTrigA := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions", owner.ID, owner.Token, map[string]string{
 		"command":        "/summary",
-		"idempotencyKey": "failover-sess-1",
+		"idempotencyKey": "failover-sess-a",
 	})
-	if failoverTrig.Code != http.StatusAccepted {
-		t.Fatalf("failoverTrig: %d/%s", failoverTrig.Code, failoverTrig.Body.String())
+	if failoverTrigA.Code != http.StatusAccepted {
+		t.Fatalf("failoverTrigA: %d/%s", failoverTrigA.Code, failoverTrigA.Body.String())
 	}
 	var failoverSess hub.MeetingSession
-	decodeResponse(t, failoverTrig, &failoverSess)
+	decodeResponse(t, failoverTrigA, &failoverSess)
+	failoverTrigB := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions", owner.ID, owner.Token, map[string]string{
+		"command":        "/summary",
+		"idempotencyKey": "failover-sess-b",
+	})
+	if failoverTrigB.Code != http.StatusAccepted {
+		t.Fatalf("failoverTrigB: %d/%s", failoverTrigB.Code, failoverTrigB.Body.String())
+	}
+	var failoverSessB hub.MeetingSession
+	decodeResponse(t, failoverTrigB, &failoverSessB)
 	yield2 := doJSON(t, handler, http.MethodPost, secPath+"/revoke", owner.ID, owner.Token, map[string]any{"epoch": 2})
 	if yield2.Code != http.StatusOK {
 		t.Fatalf("yield2: %d/%s", yield2.Code, yield2.Body.String())
 	}
+	// OWNER override succeeds even if an optional epoch is passed while no active secretary exists
 	reappoint3 := doJSON(t, handler, http.MethodPut, secPath, owner.ID, owner.Token, map[string]any{
 		"agentId":       secAgent.ID,
 		"expectedEpoch": 2,
 		"leaseSeconds":  3600,
 	})
-	if reappoint3.Code != http.StatusOK {
+	if reappoint3.Code != http.StatusCreated {
 		t.Fatalf("reappoint3: %d/%s", reappoint3.Code, reappoint3.Body.String())
 	}
 	secInbox3 := doJSON(t, handler, http.MethodGet, "/hub/v1/agents/"+secAgent.ID+"/inbox?afterSequence=0", secAgent.ID, secAgent.Token, nil)
@@ -382,15 +392,17 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 		Items []hub.InboxItem `json:"items"`
 	}
 	decodeResponse(t, secInbox3, &inbox3Body)
-	foundEp3 := false
+	var foundEp3A, foundEp3B bool
 	for _, it := range inbox3Body.Items {
 		if strings.Contains(it.Message, failoverSess.SessionID) && strings.Contains(it.Message, `"epoch":3`) {
-			foundEp3 = true
-			break
+			foundEp3A = true
+		}
+		if strings.Contains(it.Message, failoverSessB.SessionID) && strings.Contains(it.Message, `"epoch":3`) {
+			foundEp3B = true
 		}
 	}
-	if !foundEp3 {
-		t.Fatalf("expected failover synthesis re-dispatch with epoch 3 for session %s", failoverSess.SessionID)
+	if !foundEp3A || !foundEp3B {
+		t.Fatalf("expected failover synthesis re-dispatch with epoch 3 for BOTH sessions (A=%v B=%v)", foundEp3A, foundEp3B)
 	}
 	oldEpConclude := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions/"+failoverSess.SessionID+"/conclude", secAgent.ID, secAgent.Token, map[string]any{"decisions": 0, "actions": 0, "epoch": 2})
 	if oldEpConclude.Code != http.StatusForbidden {
@@ -399,5 +411,14 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 	newEpConclude := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions/"+failoverSess.SessionID+"/conclude", secAgent.ID, secAgent.Token, map[string]any{"decisions": 0, "actions": 0, "epoch": 3})
 	if newEpConclude.Code != http.StatusOK {
 		t.Fatalf("expected 200 for new epoch=3 conclude, got %d/%s", newEpConclude.Code, newEpConclude.Body.String())
+	}
+	// OWNER governance override works for session B even after secretary revoke
+	yield3 := doJSON(t, handler, http.MethodPost, secPath+"/revoke", owner.ID, owner.Token, map[string]any{"epoch": 3})
+	if yield3.Code != http.StatusOK {
+		t.Fatalf("yield3: %d/%s", yield3.Code, yield3.Body.String())
+	}
+	ownerOverrideB := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions/"+failoverSessB.SessionID+"/conclude", owner.ID, owner.Token, map[string]any{"decisions": 0, "actions": 0, "epoch": 3})
+	if ownerOverrideB.Code != http.StatusOK {
+		t.Fatalf("expected OWNER governance override to succeed even after revoke, got %d/%s", ownerOverrideB.Code, ownerOverrideB.Body.String())
 	}
 }

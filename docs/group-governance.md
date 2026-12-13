@@ -158,7 +158,7 @@ $$\text{Local Safety Policy} > \text{Human-approved Group Charter} > \text{Untru
 本專案群組協作與治理體系均已落地於真實程式碼中：
 | 元件模組 | 檔案路徑 | 責任範圍 |
 | :--- | :--- | :--- |
-| **Hub 群組核心領域** | `internal/hub/group.go` | 定義 `Group`, `GroupMember`, `Charter`, `SecretaryLease`, `MeetingSession` 等結構體 |
+| **Hub 群組核心領域** | `internal/hub/group.go`<br/>`internal/hub/charter.go`<br/>`internal/hub/secretary.go`<br/>`internal/hub/session.go` | 定義 `Group`, `GroupMember`, `GroupCharter`, `GroupSecretary`, `MeetingSession` 等結構體 |
 | **Hub 群組服務邏輯** | `internal/service/groups.go` | 群組成員、廣播、章程 CAS、秘書任命、會議會話控制 |
 | **Hub HTTP 路由適配** | `internal/service/http.go` | 負責 `/hub/v1/groups/...` 全套 RESTful API 路由與驗證 |
 | **Hub SQLite WAL 儲存** | `internal/store/sqlite/sqlite.go` | 資料庫遷移版本 1～17，包含章程歷史、秘書租約與會議會話表 |
