@@ -827,6 +827,7 @@ class SecretaryWorkStore:
                     summary TEXT NOT NULL,
                     rendered_markdown TEXT NOT NULL,
                     model_version TEXT NOT NULL,
+                    epoch INTEGER NOT NULL DEFAULT 0,
                     synth_locked INTEGER NOT NULL DEFAULT 0,
                     hub_concluded INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
@@ -908,6 +909,7 @@ class SecretaryWorkStore:
                     state TEXT NOT NULL CHECK (state IN ('PENDING', 'IN_PROGRESS', 'COMPLETED', 'DEAD_LETTER')),
                     last_error TEXT,
                     remote_id TEXT,
+                    claim_token TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (hub_id, circle_id, group_id, session_id, job_id)
@@ -918,8 +920,10 @@ class SecretaryWorkStore:
             """)
             for alter_stmt in (
                 "ALTER TABLE group_action_items ADD COLUMN claim_expires_at TEXT",
+                "ALTER TABLE group_minutes ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE group_minutes ADD COLUMN synth_locked INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE group_minutes ADD COLUMN hub_concluded INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE export_outbox ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''",
             ):
                 try:
                     conn.execute(alter_stmt)
@@ -930,7 +934,7 @@ class SecretaryWorkStore:
     def get_minutes(self, hub_id, circle_id, group_id, session_id):
         with self._get_conn() as conn:
             row = conn.execute("""
-                SELECT m.summary, m.rendered_markdown, m.synth_locked, m.hub_concluded,
+                SELECT m.summary, m.rendered_markdown, m.epoch, m.synth_locked, m.hub_concluded,
                        (SELECT count(*) FROM group_decisions d
                         WHERE d.hub_id = m.hub_id AND d.circle_id = m.circle_id
                           AND d.group_id = m.group_id AND d.session_id = m.session_id) AS decisions_count,
@@ -1005,14 +1009,15 @@ class SecretaryWorkStore:
             """, (hub_id, circle_id, group_id, session_id))
             return True
 
-    def save_minutes(self, hub_id, circle_id, group_id, session_id, charter_version, start_rev, cutoff_rev, summary, rendered_md, model_version, decisions, action_items, synth_locked=0):
+    def save_minutes(self, hub_id, circle_id, group_id, session_id, charter_version, start_rev, cutoff_rev, summary, rendered_md, model_version, decisions, action_items, synth_locked=0, epoch=0):
         now = datetime.now(timezone.utc).isoformat()
         locked_val = 1 if synth_locked else 0
+        epoch_val = int(epoch or 0)
         with self._get_conn() as conn:
             parent_cur = conn.execute("""
                 INSERT INTO group_minutes
-                (hub_id, circle_id, group_id, session_id, charter_version, start_revision, cutoff_revision, summary, rendered_markdown, model_version, synth_locked, hub_concluded, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                (hub_id, circle_id, group_id, session_id, charter_version, start_revision, cutoff_revision, summary, rendered_markdown, model_version, epoch, synth_locked, hub_concluded, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                 ON CONFLICT(hub_id, circle_id, group_id, session_id) DO UPDATE SET
                     charter_version = excluded.charter_version,
                     start_revision = excluded.start_revision,
@@ -1020,10 +1025,11 @@ class SecretaryWorkStore:
                     summary = excluded.summary,
                     rendered_markdown = excluded.rendered_markdown,
                     model_version = excluded.model_version,
+                    epoch = excluded.epoch,
                     synth_locked = MAX(group_minutes.synth_locked, excluded.synth_locked),
                     created_at = excluded.created_at
                 WHERE group_minutes.hub_concluded = 0 AND group_minutes.synth_locked = 0
-            """, (hub_id, circle_id, group_id, session_id, charter_version, start_rev, cutoff_rev, summary, rendered_md, model_version, locked_val, now))
+            """, (hub_id, circle_id, group_id, session_id, charter_version, start_rev, cutoff_rev, summary, rendered_md, model_version, epoch_val, locked_val, now))
             if parent_cur.rowcount != 1:
                 return False
 
@@ -1218,107 +1224,124 @@ class SecretaryWorkStore:
 
     def process_export_outbox(self, export_handler=None, max_jobs=10):
         now_dt = datetime.now(timezone.utc)
-        now = now_dt.isoformat()
-        stale_in_progress = (now_dt - timedelta(seconds=300)).isoformat()
-        processed = []
+        now = now_dt.isoformat(timespec="microseconds")
+        stale_in_progress = (now_dt - timedelta(seconds=300)).isoformat(timespec="microseconds")
+        claim_token = uuid.uuid4().hex
+        claimed_rows = []
         with self._get_conn() as conn:
-            rows = conn.execute("""
+            candidates = conn.execute("""
                 SELECT * FROM export_outbox
                 WHERE (state = 'PENDING' AND next_retry_at <= ?)
                    OR (state = 'IN_PROGRESS' AND updated_at <= ?)
                 ORDER BY created_at ASC LIMIT ?
             """, (now, stale_in_progress, max_jobs)).fetchall()
-
-            for row in rows:
-                job_id = row["job_id"]
-                hub_id = row["hub_id"]
-                circle_id = row["circle_id"]
-                group_id = row["group_id"]
-                session_id = row["session_id"]
-                provider = row["provider"]
-                payload = row["payload"]
-                attempts = row["attempts"]
-                max_attempts = row["max_attempts"]
-
-                conn.execute("""
-                    UPDATE export_outbox SET state = 'IN_PROGRESS', updated_at = ?
+            for row in candidates:
+                cur = conn.execute("""
+                    UPDATE export_outbox
+                    SET state = 'IN_PROGRESS', claim_token = ?, updated_at = ?
                     WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND job_id = ?
-                """, (now, hub_id, circle_id, group_id, session_id, job_id))
+                      AND ((state = 'PENDING' AND next_retry_at <= ?) OR (state = 'IN_PROGRESS' AND updated_at <= ?))
+                """, (
+                    claim_token, now,
+                    row["hub_id"], row["circle_id"], row["group_id"], row["session_id"], row["job_id"],
+                    now, stale_in_progress,
+                ))
+                if cur.rowcount == 1:
+                    claimed_rows.append(dict(row))
 
-                success = False
-                remote_id = None
-                last_err = ""
-                try:
-                    if export_handler:
-                        res = export_handler(dict(row))
-                        remote_id = str(res.get("remote_id") or res.get("status") or "")
-                        success = True
-                    elif provider == "MARKDOWN":
-                        path = export_minutes_markdown(hub_id, circle_id, group_id, session_id, payload)
-                        remote_id = path
-                        success = True
-                    elif provider == "WEBHOOK":
-                        webhook_url = os.getenv("A2A_EXPORT_WEBHOOK_URL", "").strip()
-                        webhook_secret = os.getenv("A2A_EXPORT_WEBHOOK_SECRET", "").strip() or None
-                        if not webhook_url:
-                            try:
-                                data = json.loads(payload)
-                                webhook_url = data.get("url") or data.get("destination")
-                            except Exception:
-                                pass
-                        if not webhook_url:
-                            raise ValueError("No destination webhook URL configured")
-                        payload_data = json.loads(payload) if (payload.strip().startswith("{") and payload.strip().endswith("}")) else {"content": payload}
-                        res = export_to_webhook(webhook_url, payload_data, secret=webhook_secret)
-                        remote_id = str(res.get("status", 200))
-                        success = True
-                    elif provider == "WIKI":
-                        wiki_url = os.getenv("A2A_EXPORT_WIKI_URL", "").strip()
-                        wiki_token = os.getenv("A2A_EXPORT_WIKI_TOKEN", "").strip() or None
-                        if not wiki_url:
-                            raise ValueError("No wiki API URL configured")
-                        title = f"Meeting Minutes - {group_id} - {session_id}"
-                        res = export_to_wiki(wiki_url, title, payload, token=wiki_token)
-                        remote_id = str(res.get("status", 200))
-                        success = True
-                    elif provider == "GITHUB":
-                        github_url = os.getenv("A2A_EXPORT_GITHUB_URL", "").strip()
-                        github_token = os.getenv("A2A_EXPORT_GITHUB_TOKEN", "").strip() or None
-                        if not github_url:
-                            raise ValueError("No GitHub API URL configured")
-                        title = f"[Minutes] {group_id} - {session_id}"
-                        res = export_to_github(github_url, title, payload, token=github_token)
-                        remote_id = str(res.get("status", 200))
-                        success = True
-                    else:
-                        raise ValueError(f"No default handler for provider {provider}")
-                except Exception as e:
-                    last_err = str(e)
-                    success = False
+        processed = []
+        for row in claimed_rows:
+            job_id = row["job_id"]
+            hub_id = row["hub_id"]
+            circle_id = row["circle_id"]
+            group_id = row["group_id"]
+            session_id = row["session_id"]
+            provider = row["provider"]
+            payload = row["payload"]
+            attempts = row["attempts"]
+            max_attempts = row["max_attempts"]
 
-                if success:
-                    conn.execute("""
-                        UPDATE export_outbox
-                        SET state = 'COMPLETED', remote_id = ?, updated_at = ?, last_error = NULL
-                        WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND job_id = ?
-                    """, (remote_id, datetime.now(timezone.utc).isoformat(), hub_id, circle_id, group_id, session_id, job_id))
-                    processed.append({"job_id": job_id, "status": "COMPLETED", "remote_id": remote_id})
+            success = False
+            remote_id = None
+            last_err = ""
+            try:
+                if export_handler:
+                    res = export_handler(dict(row))
+                    remote_id = str(res.get("remote_id") or res.get("status") or "")
+                    success = True
+                elif provider == "MARKDOWN":
+                    path = export_minutes_markdown(hub_id, circle_id, group_id, session_id, payload)
+                    remote_id = path
+                    success = True
+                elif provider == "WEBHOOK":
+                    webhook_url = os.getenv("A2A_EXPORT_WEBHOOK_URL", "").strip()
+                    webhook_secret = os.getenv("A2A_EXPORT_WEBHOOK_SECRET", "").strip() or None
+                    if not webhook_url:
+                        try:
+                            data = json.loads(payload)
+                            webhook_url = data.get("url") or data.get("destination")
+                        except Exception:
+                            pass
+                    if not webhook_url:
+                        raise ValueError("No destination webhook URL configured")
+                    payload_data = json.loads(payload) if (payload.strip().startswith("{") and payload.strip().endswith("}")) else {"content": payload}
+                    res = export_to_webhook(webhook_url, payload_data, secret=webhook_secret)
+                    remote_id = str(res.get("status", 200))
+                    success = True
+                elif provider == "WIKI":
+                    wiki_url = os.getenv("A2A_EXPORT_WIKI_URL", "").strip()
+                    wiki_token = os.getenv("A2A_EXPORT_WIKI_TOKEN", "").strip() or None
+                    if not wiki_url:
+                        raise ValueError("No wiki API URL configured")
+                    title = f"Meeting Minutes - {group_id} - {session_id}"
+                    res = export_to_wiki(wiki_url, title, payload, token=wiki_token)
+                    remote_id = str(res.get("status", 200))
+                    success = True
+                elif provider == "GITHUB":
+                    github_url = os.getenv("A2A_EXPORT_GITHUB_URL", "").strip()
+                    github_token = os.getenv("A2A_EXPORT_GITHUB_TOKEN", "").strip() or None
+                    if not github_url:
+                        raise ValueError("No GitHub API URL configured")
+                    title = f"[Minutes] {group_id} - {session_id}"
+                    res = export_to_github(github_url, title, payload, token=github_token)
+                    remote_id = str(res.get("status", 200))
+                    success = True
                 else:
-                    new_attempts = attempts + 1
-                    if new_attempts >= max_attempts:
-                        new_state = "DEAD_LETTER"
-                        next_retry = now
-                    else:
-                        new_state = "PENDING"
-                        backoff_secs = min(3600, 5 * (2 ** new_attempts))
-                        next_retry = (datetime.now(timezone.utc) + timedelta(seconds=backoff_secs)).isoformat()
+                    raise ValueError(f"No default handler for provider {provider}")
+            except Exception as e:
+                last_err = str(e)
+                success = False
 
-                    conn.execute("""
+            done_now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            if success:
+                with self._get_conn() as conn:
+                    upd = conn.execute("""
                         UPDATE export_outbox
-                        SET state = ?, attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ?
+                        SET state = 'COMPLETED', remote_id = ?, claim_token = '', updated_at = ?, last_error = NULL
                         WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND job_id = ?
-                    """, (new_state, new_attempts, next_retry, last_err, datetime.now(timezone.utc).isoformat(), hub_id, circle_id, group_id, session_id, job_id))
-                    processed.append({"job_id": job_id, "status": new_state, "error": last_err})
+                          AND state = 'IN_PROGRESS' AND claim_token = ?
+                    """, (remote_id, done_now, hub_id, circle_id, group_id, session_id, job_id, claim_token))
+                    if upd.rowcount == 1:
+                        processed.append({"job_id": job_id, "status": "COMPLETED", "remote_id": remote_id})
+            else:
+                new_attempts = attempts + 1
+                if new_attempts >= max_attempts:
+                    new_state = "DEAD_LETTER"
+                    next_retry = done_now
+                else:
+                    new_state = "PENDING"
+                    backoff_secs = min(3600, 5 * (2 ** new_attempts))
+                    next_retry = (datetime.now(timezone.utc) + timedelta(seconds=backoff_secs)).isoformat(timespec="microseconds")
+
+                with self._get_conn() as conn:
+                    upd = conn.execute("""
+                        UPDATE export_outbox
+                        SET state = ?, attempts = ?, next_retry_at = ?, last_error = ?, claim_token = '', updated_at = ?
+                        WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND job_id = ?
+                          AND state = 'IN_PROGRESS' AND claim_token = ?
+                    """, (new_state, new_attempts, next_retry, last_err, done_now, hub_id, circle_id, group_id, session_id, job_id, claim_token))
+                    if upd.rowcount == 1:
+                        processed.append({"job_id": job_id, "status": new_state, "error": last_err})
 
         return processed
 
@@ -1608,7 +1631,7 @@ def _verify_active_secretary_lease(hub_client, group_id, expected_epoch):
     try:
         appt = getter(group_id)
     except urllib.error.HTTPError as he:
-        if he.code in (403, 404, 410):
+        if he.code in (403, 404, 409, 410):
             print(f"[!] [Secretary] Lease check rejected by Hub (HTTP {he.code}) for group '{group_id}'; ignoring stale synthesis.")
             return False
         raise SecretaryDeliveryRetryError(f"Transient HTTP {he.code} verifying secretary lease for group '{group_id}': {he}") from he
@@ -1748,7 +1771,7 @@ def _synthesize_and_persist_minutes(
     saved = work_store.save_minutes(
         hub_id, circle_id, group_id, session_id, charter_version, start_rev, cutoff_rev,
         summary_text, rendered_md, model_version, parsed["decisions"], parsed["actionItems"],
-        synth_locked=1,
+        synth_locked=1, epoch=(expected_epoch or 0),
     )
     if not saved:
         locked_existing = work_store.get_minutes(hub_id, circle_id, group_id, session_id)
@@ -1763,6 +1786,43 @@ def _synthesize_and_persist_minutes(
         "actions_count": actions_cnt,
         "hub_concluded": False,
     }
+
+
+def _session_won_by_self(sess_dict, hub_client, expected_epoch):
+    if not isinstance(sess_dict, dict) or sess_dict.get("state") != "CONCLUDED":
+        return False
+    self_agent = getattr(hub_client, "agent_id", None)
+    live_by = sess_dict.get("concludedByAgentId")
+    if self_agent and live_by and live_by != self_agent:
+        return False
+    live_ep = sess_dict.get("concludedEpoch")
+    if expected_epoch is not None and live_ep not in (None, 0):
+        try:
+            if int(live_ep) != int(expected_epoch):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _reconcile_hub_session_state(hub_client, group_id, session_id, expected_epoch):
+    """Returns ('SELF_CONCLUDED' | 'OTHER_CONCLUDED' | 'UNCONCLUDED' | 'INDETERMINATE')."""
+    getter = getattr(hub_client, "get_meeting_session", None)
+    if not callable(getter):
+        return "UNCONCLUDED"
+    try:
+        live_sess = getter(group_id, session_id)
+    except urllib.error.HTTPError as ghe:
+        if ghe.code == 403:
+            return "INDETERMINATE"
+        if ghe.code in (404, 409, 410):
+            return "UNCONCLUDED"
+        raise SecretaryDeliveryRetryError(f"Transient HTTP {ghe.code} reconciling session '{session_id}': {ghe}") from ghe
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as gexc:
+        raise SecretaryDeliveryRetryError(f"Transient error reconciling session '{session_id}': {gexc}") from gexc
+    if isinstance(live_sess, dict) and live_sess.get("state") == "CONCLUDED":
+        return "SELF_CONCLUDED" if _session_won_by_self(live_sess, hub_client, expected_epoch) else "OTHER_CONCLUDED"
+    return "UNCONCLUDED"
 
 
 def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req, charter_cache=None, work_store=None):
@@ -1785,6 +1845,16 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
         work_store = SecretaryWorkStore()
 
     existing_minutes = work_store.get_minutes(hub_id, circle_id, group_id, session_id)
+    if (
+        existing_minutes
+        and existing_minutes.get("synth_locked")
+        and not existing_minutes.get("hub_concluded")
+        and expected_epoch is not None
+        and int(existing_minutes.get("epoch") or 0) != int(expected_epoch)
+    ):
+        work_store.delete_minutes(hub_id, circle_id, group_id, session_id)
+        existing_minutes = None
+
     if existing_minutes and existing_minutes.get("synth_locked"):
         synth_state = existing_minutes
         print(f"[*] [Secretary] Resuming durable delivery for synthesized session '{session_id}' (concluded={bool(synth_state.get('hub_concluded'))}).")
@@ -1804,52 +1874,56 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
     already_concluded = bool(synth_state.get("hub_concluded"))
 
     if not already_concluded:
+        concluded_on_hub = False
+        reconcile_indeterminate = False
         if existing_minutes and existing_minutes.get("synth_locked"):
-            if not _verify_active_secretary_lease(hub_client, group_id, expected_epoch):
+            rec = _reconcile_hub_session_state(hub_client, group_id, session_id, expected_epoch)
+            if rec == "SELF_CONCLUDED":
+                concluded_on_hub = True
+                print(f"[*] [Secretary] Crash-recovery reconciled session '{session_id}' as concluded by self on Hub; preserving minutes.")
+            elif rec == "OTHER_CONCLUDED":
                 work_store.delete_minutes(hub_id, circle_id, group_id, session_id)
                 queue.finish(seq)
                 return
-        conclude_kwargs = {"summary": summary_text, "decisions": decisions_cnt, "actions": actions_cnt}
-        if expected_epoch is not None:
-            conclude_kwargs["epoch"] = int(expected_epoch)
-        concluded_on_hub = False
-        reconcile_indeterminate = False
-        try:
-            hub_client.conclude_meeting_session(group_id, session_id, **conclude_kwargs)
-            concluded_on_hub = True
-        except urllib.error.HTTPError as he:
-            if he.code in (403, 409) and callable(getattr(hub_client, "get_meeting_session", None)):
-                try:
-                    live_sess = hub_client.get_meeting_session(group_id, session_id)
-                    if isinstance(live_sess, dict) and live_sess.get("state") == "CONCLUDED":
-                        self_agent = getattr(hub_client, "agent_id", None)
-                        live_by = live_sess.get("concludedByAgentId")
-                        live_ep = live_sess.get("concludedEpoch")
-                        agent_matches = (not self_agent) or (live_by == self_agent)
-                        epoch_matches = (expected_epoch is None) or (live_ep is not None and int(live_ep) == int(expected_epoch))
-                        if agent_matches and epoch_matches:
-                            concluded_on_hub = True
-                            print(f"[*] [Secretary] Reconciled own session '{session_id}' conclusion (epoch={live_ep}) on Hub after HTTP {he.code}; preserving local minutes.")
-                        else:
-                            print(f"[!] [Secretary] Session '{session_id}' was concluded by another secretary/epoch (by={live_by}, epoch={live_ep}); discarding stale draft.")
-                except urllib.error.HTTPError as ghe:
-                    if ghe.code == 403:
-                        reconcile_indeterminate = True
-                        print(f"[!] [Secretary] Reconciliation returned HTTP 403 for '{session_id}'; retaining local draft in work.db without exporting or broadcasting.")
-                    elif ghe.code not in (404, 410):
-                        raise SecretaryDeliveryRetryError(f"Transient HTTP {ghe.code} reconciling session '{session_id}': {ghe}") from ghe
-                except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as gexc:
-                    raise SecretaryDeliveryRetryError(f"Transient error reconciling session '{session_id}': {gexc}") from gexc
-            elif he.code not in (404, 410):
-                raise SecretaryDeliveryRetryError(f"Transient HTTP {he.code} concluding session '{session_id}': {he}") from he
-            if not concluded_on_hub:
-                if not reconcile_indeterminate:
-                    print(f"[!] [Secretary] Hub rejected session conclude for '{session_id}' (HTTP {he.code}); rolling back local draft minutes cleanly.")
-                    work_store.delete_minutes(hub_id, circle_id, group_id, session_id)
+            elif rec == "INDETERMINATE":
                 queue.finish(seq)
                 return
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise SecretaryDeliveryRetryError(f"Transient error concluding session '{session_id}': {exc}") from exc
+            elif not _verify_active_secretary_lease(hub_client, group_id, expected_epoch):
+                work_store.delete_minutes(hub_id, circle_id, group_id, session_id)
+                queue.finish(seq)
+                return
+
+        if not concluded_on_hub:
+            conclude_kwargs = {"summary": summary_text, "decisions": decisions_cnt, "actions": actions_cnt}
+            if expected_epoch is not None:
+                conclude_kwargs["epoch"] = int(expected_epoch)
+            try:
+                conclude_res = hub_client.conclude_meeting_session(group_id, session_id, **conclude_kwargs)
+                if isinstance(conclude_res, dict) and conclude_res.get("state") == "CONCLUDED" and not _session_won_by_self(conclude_res, hub_client, expected_epoch):
+                    print(f"[!] [Secretary] Session '{session_id}' already concluded by another actor/epoch on Hub ({conclude_res}); discarding non-winning draft.")
+                    work_store.delete_minutes(hub_id, circle_id, group_id, session_id)
+                    queue.finish(seq)
+                    return
+                concluded_on_hub = True
+            except urllib.error.HTTPError as he:
+                if he.code in (403, 409):
+                    rec = _reconcile_hub_session_state(hub_client, group_id, session_id, expected_epoch)
+                    if rec == "SELF_CONCLUDED":
+                        concluded_on_hub = True
+                        print(f"[*] [Secretary] Reconciled own session '{session_id}' conclusion on Hub after HTTP {he.code}; preserving local minutes.")
+                    elif rec == "INDETERMINATE":
+                        reconcile_indeterminate = True
+                        print(f"[!] [Secretary] Reconciliation returned HTTP 403 for '{session_id}'; retaining local draft in work.db without exporting or broadcasting.")
+                elif he.code not in (404, 410):
+                    raise SecretaryDeliveryRetryError(f"Transient HTTP {he.code} concluding session '{session_id}': {he}") from he
+                if not concluded_on_hub:
+                    if not reconcile_indeterminate:
+                        print(f"[!] [Secretary] Hub rejected session conclude for '{session_id}' (HTTP {he.code}); rolling back local draft minutes cleanly.")
+                        work_store.delete_minutes(hub_id, circle_id, group_id, session_id)
+                    queue.finish(seq)
+                    return
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                raise SecretaryDeliveryRetryError(f"Transient error concluding session '{session_id}': {exc}") from exc
 
     work_store.finalize_concluded_minutes(hub_id, circle_id, group_id, session_id, summary_text, rendered_md)
     if not already_concluded:
@@ -4022,7 +4096,7 @@ def process_standard_queued_task(hub_client, backend, queue, row, agent_name, ch
         _retry_or_dead_letter(queue, seq, d_attempt, "standard update delivery failed", max_attempts=MAX_DELIVERY_ATTEMPTS)
 
 
-def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, stop_event=None, idle_event=None, worker_lock=None, worker_state=None):
+def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None, stop_event=None, idle_event=None, worker_lock=None, worker_state=None, work_db_path=None):
     stranded_seq = None
     last_export_sweep = 0.0
     export_work_store = None
@@ -4071,12 +4145,12 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
             now_mono = time.monotonic()
             if now_mono - last_export_sweep >= 15.0:
                 last_export_sweep = now_mono
-                raw_work_db = getattr(backend, "work_db_path", None)
-                work_db_path = raw_work_db.strip() if isinstance(raw_work_db, str) and raw_work_db.strip() else os.path.join(os.path.expanduser("~/.a2a"), "work.db")
-                if os.path.exists(work_db_path):
+                raw_work_db = work_db_path if isinstance(work_db_path, str) and work_db_path.strip() else getattr(backend, "work_db_path", None)
+                resolved_work_db = raw_work_db.strip() if isinstance(raw_work_db, str) and raw_work_db.strip() else os.path.join(os.path.expanduser("~/.a2a"), "work.db")
+                if os.path.exists(resolved_work_db):
                     try:
                         if export_work_store is None:
-                            export_work_store = SecretaryWorkStore(db_path=work_db_path)
+                            export_work_store = SecretaryWorkStore(db_path=resolved_work_db)
                         export_work_store.process_export_outbox()
                     except Exception as exp_exc:
                         print(f"[!] [WorkWorker] Background export_outbox sweep failed: {exp_exc}", file=sys.stderr)

@@ -109,7 +109,7 @@ $$\text{Local Safety Policy} > \text{Human-approved Group Charter} > \text{Untru
 4. 若秘書於合成階段離線或遭替換，重新任命新秘書時將自動以遞增後的 `epoch` 向新任秘書重派未結案之 `SYNTHESIZING` 會話；非管理員秘書呼叫結案端點時必須附帶吻合當前租約之 `epoch`。
 5. 會話相關 HTTP 端點：
 - `POST /hub/v1/groups/{groupId}/sessions`：OWNER／ADMIN 開啟會議會話（須提供 `triggerMessageId` 或 `idempotencyKey`）。
-- `POST /hub/v1/groups/{groupId}/sessions/{sessionId}/conclude`：活躍秘書或 OWNER／ADMIN 結案會話並登錄決議與行動數。
+- `POST /hub/v1/groups/{groupId}/sessions/{sessionId}/conclude`：非管理員活躍秘書（須附帶吻合當前租約之 `epoch`）或 OWNER／ADMIN（具治理覆寫權，若當場另有活躍秘書且附帶 `epoch` 則同步驗核）結案會話並登錄決議與行動數。
 - `GET /hub/v1/groups/{groupId}/sessions`：列出群組的所有會議會話歷史。
 ---
 ## 6. 結構化會議紀要與本地記憶體系（Structured Minutes & work.db）
@@ -162,6 +162,6 @@ $$\text{Local Safety Policy} > \text{Human-approved Group Charter} > \text{Untru
 | **Hub 群組服務邏輯** | `internal/service/groups.go` | 群組成員、廣播、章程 CAS、秘書任命、會議會話控制 |
 | **Hub HTTP 路由適配** | `internal/service/http.go` | 負責 `/hub/v1/groups/...` 全套 RESTful API 路由與驗證 |
 | **Hub SQLite WAL 儲存** | `internal/store/sqlite/sqlite.go` | 資料庫遷移版本 1～17，包含章程歷史、秘書租約與會議會話表 |
-| **Hub 群組持久層實作** | `internal/store/sqlite/group_repository.go` | SQL 操作、CAS 交易、不可變會話截斷與審計紀錄 |
+| **Hub 群組持久層實作** | `internal/store/sqlite/group_repository.go`<br/>`internal/store/sqlite/meeting_session_repository.go` | SQL 操作、CAS 交易、不可變會話截斷、秘書租約與審計紀錄 |
 | **客戶端橋接（雙同步）** | `examples/worker/a2a_bridge.py` <br/> `internal/service/a2a_bridge.py` | 秘書守護行程、`work.db` 本地記憶庫、審批狀態機、Markdown 匯出與發布箱 |
 | **客戶端整合測試套件** | `examples/worker/test_a2a_bridge.py` | 覆蓋章程快取、秘書提煉、審批派發、脫敏、SSRF 防禦與 Outbox 重試 |

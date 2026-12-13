@@ -12,15 +12,15 @@ const (
 )
 
 type MeetingSession struct {
-	HubID            string              `json:"hubId"`
-	CircleID         string              `json:"circleId"`
-	GroupID          string              `json:"groupId"`
-	SessionID        string              `json:"sessionId"`
-	StartRevision    int64               `json:"startRevision"`
-	CutoffRevision   int64               `json:"cutoffRevision"`
-	TriggerMessageID string              `json:"triggerMessageId"`
-	TriggeredBy      string              `json:"triggeredBy"`
-	CharterVersion   int64               `json:"charterVersion"`
+	HubID              string              `json:"hubId"`
+	CircleID           string              `json:"circleId"`
+	GroupID            string              `json:"groupId"`
+	SessionID          string              `json:"sessionId"`
+	StartRevision      int64               `json:"startRevision"`
+	CutoffRevision     int64               `json:"cutoffRevision"`
+	TriggerMessageID   string              `json:"triggerMessageId"`
+	TriggeredBy        string              `json:"triggeredBy"`
+	CharterVersion     int64               `json:"charterVersion"`
 	State              MeetingSessionState `json:"state"`
 	SynthesisJobID     string              `json:"synthesisJobId"`
 	CreatedAt          time.Time           `json:"createdAt"`

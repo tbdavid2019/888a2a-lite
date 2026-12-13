@@ -2547,7 +2547,7 @@
     return await withNamedLock(`a2a_history_lock_${k}`, (usedLock) => {
       const meta = loadHistoryWithMeta(targetSession, false);
       const store = meta.data;
-      const list = store[threadKey] || [];
+      let list = store[threadKey] || [];
       const hasInList = (src, dk) => Boolean(dk && Array.isArray(src?.[threadKey]) && src[threadKey].some((m) => m && m.dedupKey === dk));
       const alreadyInStore = Boolean(entry.dedupKey && list.some((m) => m.dedupKey === entry.dedupKey));
       if (alreadyInStore) {

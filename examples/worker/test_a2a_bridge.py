@@ -3074,11 +3074,12 @@ class CircleSharedSkillsTests(unittest.TestCase):
             # and process_export_outbox reclaims stale IN_PROGRESS exports (>300s).
             self.assertTrue(wstore.save_minutes(
                 "hub-1", "pub", "grp-1", "s-resume-revoked", 1, 1, 1, "Old Draft", "# Old", "mock",
-                [], [], synth_locked=1,
+                [], [], synth_locked=1, epoch=1,
             ))
             hub_res_rev = mock.Mock()
             hub_res_rev.hub_id = "hub-1"
             hub_res_rev.agent_id = "agent-sec"
+            hub_res_rev.get_meeting_session.return_value = {"sessionId": "s-resume-revoked", "state": "SYNTHESIZING"}
             hub_res_rev.get_group_secretary.return_value = {"state": "REVOKED", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
             q_res_rev = _Q()
             with mock.patch("sys.stdout", io.StringIO()):
@@ -3090,11 +3091,103 @@ class CircleSharedSkillsTests(unittest.TestCase):
             hub_res_rev.conclude_meeting_session.assert_not_called()
             self.assertIsNone(wstore.get_minutes("hub-1", "pub", "grp-1", "s-resume-revoked"))
 
+            # Crash-recovery resume AFTER Hub concluded by self (even after lease revoked) preserves minutes instead of deleting!
+            self.assertTrue(wstore.save_minutes(
+                "hub-1", "pub", "grp-1", "s-resume-self-won", 1, 1, 1, "Self Won Draft", "# Self Won", "mock",
+                [], [], synth_locked=1, epoch=1,
+            ))
+            hub_self_won = mock.Mock()
+            hub_self_won.hub_id = "hub-1"
+            hub_self_won.agent_id = "agent-sec"
+            hub_self_won.get_group_secretary.return_value = {"state": "REVOKED", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_self_won.get_meeting_session.return_value = {"sessionId": "s-resume-self-won", "state": "CONCLUDED", "concludedByAgentId": "agent-sec", "concludedEpoch": 1}
+            q_self_won = _Q()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_self_won, backend_never, q_self_won, 4095,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-resume-self-won", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(q_self_won.finished, [4095])
+            sw_row = wstore.get_minutes("hub-1", "pub", "grp-1", "s-resume-self-won")
+            self.assertIsNotNone(sw_row)
+            self.assertEqual(sw_row["hub_concluded"], 1)
+
+            # Owner-won HTTP 200 conclude returns concludedByAgentId != self -> discards non-winning secretary draft cleanly!
+            hub_owner_200 = mock.Mock()
+            hub_owner_200.hub_id = "hub-1"
+            hub_owner_200.agent_id = "agent-sec"
+            hub_owner_200.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 1, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_owner_200.conclude_meeting_session.return_value = {"sessionId": "s-owner-200", "state": "CONCLUDED", "concludedByAgentId": "agent-owner", "concludedEpoch": 1}
+            q_o200 = _Q()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_owner_200, backend_rec, q_o200, 4096,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-owner-200", "epoch": 1, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(q_o200.finished, [4096])
+            self.assertIsNone(wstore.get_minutes("hub-1", "pub", "grp-1", "s-owner-200"))
+            hub_owner_200.send_group_message.assert_not_called()
+
+            # Stale-epoch unconcluded draft is discarded & re-synthesized fresh when resumed with new epoch=2.
+            self.assertTrue(wstore.save_minutes(
+                "hub-1", "pub", "grp-1", "s-reepoch", 1, 1, 1, "Old Epoch Draft", "# Old Epoch", "mock",
+                [], [], synth_locked=1, epoch=1,
+            ))
+            hub_reep = mock.Mock()
+            hub_reep.hub_id = "hub-1"
+            hub_reep.agent_id = "agent-sec"
+            hub_reep.get_group_secretary.return_value = {"state": "ACTIVE", "agentId": "agent-sec", "epoch": 2, "leaseExpiresAt": "2099-01-01T00:00:00Z"}
+            hub_reep.conclude_meeting_session.return_value = {"sessionId": "s-reepoch", "state": "CONCLUDED", "concludedByAgentId": "agent-sec", "concludedEpoch": 2}
+            backend_reep = mock.Mock()
+            backend_reep.agent_name = "mock"
+            backend_reep.execute.return_value = json.dumps({"summary": "Fresh Epoch 2", "decisions": [], "actionItems": []})
+            q_reep = _Q()
+            with mock.patch("sys.stdout", io.StringIO()):
+                bridge.process_secretary_synthesis_task(
+                    hub_reep, backend_reep, q_reep, 4097,
+                    {"hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-reepoch", "epoch": 2, "startRevision": 1, "cutoffRevision": 0},
+                    charter_cache=None, work_store=wstore,
+                )
+            self.assertEqual(backend_reep.execute.call_count, 1)
+            self.assertEqual(wstore.get_minutes("hub-1", "pub", "grp-1", "s-reepoch")["summary"], "Fresh Epoch 2")
+
+            # Concurrent export_outbox claim exclusivity (second worker inside handler sees IN_PROGRESS & fresh updated_at -> skips!).
             stale_job = wstore.enqueue_export("hub-1", "pub", "grp-1", "s-stale-exp", "MARKDOWN", "# Retry Me")
             with wstore._get_conn() as conn:
                 conn.execute("UPDATE export_outbox SET state='IN_PROGRESS', updated_at='2000-01-01T00:00:00+00:00' WHERE job_id=?", (stale_job["job_id"],))
-            rec_exports = wstore.process_export_outbox(export_handler=lambda job: {"remote_id": "ok-1"})
+            second_seen = []
+            def exclusive_handler(job):
+                # Re-running process_export_outbox while job is actively claimed must NOT double-deliver!
+                second_seen.extend(wstore.process_export_outbox(export_handler=lambda j: {"remote_id": "dup"}))
+                return {"remote_id": "ok-1"}
+            rec_exports = wstore.process_export_outbox(export_handler=exclusive_handler)
             self.assertTrue(any(r["job_id"] == stale_job["job_id"] and r["status"] == "COMPLETED" for r in rec_exports))
+            self.assertEqual([r for r in second_seen if r["job_id"] == stale_job["job_id"]], [])
+
+            # run_work_worker routes SecretaryDeliveryRetryError to delivery retries (>5 without dead-lettering) and runs idle export sweep.
+            q_worker = bridge.DurableWorkQueue(os.path.join(directory, "worker_q.db"))
+            q_worker.enqueue({"sequence": 801, "trust": "GOVERNANCE_COMMAND", "groupId": "grp-1", "message": json.dumps({"type": "MEETING_SYNTHESIS", "hubId": "hub-1", "circleId": "pub", "groupId": "grp-1", "sessionId": "s-wretry", "epoch": 1})})
+            q_worker.set_acked(801)
+            hub_wretry = mock.Mock()
+            hub_wretry.agent_id = "agent-sec"
+            hub_wretry.get_group_secretary.side_effect = bridge.urllib.error.URLError("transient")
+            stop_w = threading.Event()
+            idle_w = threading.Event()
+            sleep_calls = []
+            def fake_sleep(_s):
+                sleep_calls.append(1)
+                if len(sleep_calls) >= 2:
+                    stop_w.set()
+            t_w = threading.Thread(target=bridge.run_work_worker, args=(hub_wretry, backend_never, q_worker, "SecBot"), kwargs={"stop_event": stop_w, "idle_event": idle_w, "work_db_path": wstore.db_path}, daemon=True)
+            with mock.patch("time.sleep", fake_sleep), mock.patch("sys.stderr", io.StringIO()):
+                t_w.start()
+                t_w.join(timeout=5)
+            self.assertEqual(q_worker.get_backend_attempts(801), 0)
+            with q_worker._db() as db:
+                row_d = db.execute("SELECT delivery_attempts FROM work WHERE sequence=801").fetchone()
+            self.assertGreaterEqual(int(row_d["delivery_attempts"]), 1)
 
             # Malformed lease dict raises retryable error instead of dropping task, and retry after conclude skips LLM even if lease later revokes.
             hub_bad_dict = mock.Mock()

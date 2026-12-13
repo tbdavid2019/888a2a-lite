@@ -177,9 +177,9 @@ func (service *Service) AppointGroupSecretary(ctx context.Context, agentID, toke
 		return hub.GroupSecretary{}, ErrAgentUnavailable
 	}
 	var (
-		secretary      hub.GroupSecretary
-		resumedItems   []hub.InboxItem
-		now            time.Time
+		secretary    hub.GroupSecretary
+		resumedItems []hub.InboxItem
+		now          time.Time
 	)
 	txErr := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
 		now = service.now().UTC()
@@ -337,12 +337,33 @@ func (service *Service) InviteMember(ctx context.Context, agentID, token, groupI
 	)
 	txErr := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
 		now := service.now().UTC()
+		curActor, actorErr := tx.Groups().FindMember(ctx, groupID, agentID)
+		if actorErr != nil {
+			if errors.Is(actorErr, store.ErrNotFound) {
+				return ErrForbidden
+			}
+			return actorErr
+		}
+		curActorAgent, aErr := tx.Agents().FindAgent(ctx, agentID)
+		if aErr != nil {
+			if errors.Is(aErr, store.ErrNotFound) {
+				return ErrForbidden
+			}
+			return aErr
+		}
+		if !curActor.IsActive() || !curActor.CanManageMembers() || curActorAgent.RevokedAt != nil || !curActorAgent.ExpiresAt.After(now) {
+			return ErrForbidden
+		}
 		curGroup, grpErr := tx.Groups().FindGroup(ctx, groupID)
 		if grpErr != nil {
 			return grpErr
 		}
 		if !curGroup.IsActive() {
 			return ErrGroupArchived
+		}
+		curInvitee, invErr := tx.Agents().FindAgent(ctx, invitee.AgentID)
+		if invErr != nil || curInvitee.CircleID != curActor.CircleID || curInvitee.StateAt(now) == hub.AgentStateExpired || curInvitee.StateAt(now) == hub.AgentStateRevoked {
+			return ErrAgentUnavailable
 		}
 		if existing, fErr := tx.Groups().FindMember(ctx, groupID, invitee.AgentID); fErr == nil && existing.IsActive() {
 			return ErrGroupUnavailable
@@ -804,7 +825,7 @@ func buildMeetingSynthesisInboxItem(hubID, circleID, groupID, secAgentID, trigge
 		HubID:            hubID,
 		CircleID:         circleID,
 		TargetAgentID:    secAgentID,
-		RequesterAgentID: groupID,
+		RequesterAgentID: secAgentID,
 		TaskID:           fmt.Sprintf("synthesis-%s-ep%d", session.SessionID, epoch),
 		ContextID:        fmt.Sprintf("group-%s", groupID),
 		IdempotencyKey:   fmt.Sprintf("synthesis-%s-ep%d", session.SessionID, epoch),

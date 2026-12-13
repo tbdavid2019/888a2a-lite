@@ -107,13 +107,13 @@ type GroupDeliverySummary struct {
 }
 
 type GroupMessage struct {
-	ID             uint64                 `json:"groupMessageId"`
-	HubID          string                 `json:"hubId"`
-	CircleID       string                 `json:"circleId,omitempty"`
-	GroupID        string                 `json:"groupId"`
-	SenderAgentID  string                 `json:"senderAgentId"`
-	ContextID      string                 `json:"contextId"`
-	IdempotencyKey string                 `json:"idempotencyKey"`
+	ID                uint64                 `json:"groupMessageId"`
+	HubID             string                 `json:"hubId"`
+	CircleID          string                 `json:"circleId,omitempty"`
+	GroupID           string                 `json:"groupId"`
+	SenderAgentID     string                 `json:"senderAgentId"`
+	ContextID         string                 `json:"contextId"`
+	IdempotencyKey    string                 `json:"idempotencyKey"`
 	Message           string                 `json:"message"`
 	Trust             string                 `json:"trust"`
 	TriggerAuthorized bool                   `json:"-"`
