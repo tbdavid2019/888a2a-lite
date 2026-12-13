@@ -1950,11 +1950,7 @@
     } catch (err) {
       const name = String(err?.name || "");
       const isQuota = name === "QuotaExceededError" || name === "NS_ERROR_DOM_QUOTA_REACHED" || err?.code === 22 || err?.code === 1014;
-      let hasData = true;
-      if (isQuota) {
-        try { hasData = store.length > 0; } catch { hasData = false; }
-      }
-      return { ok: false, blocked: !isQuota || !hasData };
+      return { ok: false, blocked: !isQuota };
     }
   }
 
@@ -2053,6 +2049,7 @@
   let mentionItems = [];
   let mentionIndex = 0;
   let pendingSend = null; // { threadKey, text, idempotencyKey, taskId }
+  let sendInFlight = false;
   let circleSkills = [];
   let circleSkillProposals = [];
   let circleSkillCollectionVersion = 0;
@@ -2216,8 +2213,8 @@
     const memCand = memoryFallbackUpdatedAt > 0
       ? { raw: memoryFallbackProfiles, activePid: memoryFallbackActivePid, ts: memoryFallbackUpdatedAt, source: "mem" }
       : null;
-    let winner = memCand;
-    for (const c of [lsCand, ssCand]) {
+    let winner = null;
+    for (const c of [lsCand, ssCand, memCand]) {
       if (!c) continue;
       if (!winner || c.ts > winner.ts) winner = c;
     }
@@ -2227,12 +2224,13 @@
   function loadProfiles(allowLS = canUseSharedLS()) {
     const state = readAuthoritativeProfileState(allowLS);
     const cleaned = {};
+    const persisted = state.source === "ls" || state.source === "ss";
     const durablyShared = allowLS && state.source === "ls";
     Object.entries(state.raw || {}).forEach(([k, v]) => {
       if (v && v.agentId && v.token) {
         const pid = profileIdFor(v.circleId, v.agentId);
         const { _persisted, _durablyShared, _allowLS, ...cleanVal } = v;
-        cleaned[pid] = { ...cleanVal, profileId: pid, _durablyShared: durablyShared, _allowLS: allowLS };
+        cleaned[pid] = { ...cleanVal, profileId: pid, _persisted: persisted, _durablyShared: durablyShared, _allowLS: allowLS };
       }
     });
     return cleaned;
@@ -2275,6 +2273,11 @@
     const shouldWriteSS = !allowLS || lsRes.blocked || okLs;
     const ssRes = shouldWriteSS ? persistTo(ss) : { ok: false };
     const okSs = ssRes.ok;
+    if (okLs && !okSs && ss) {
+      safeRemoveItem(ss, PROFILE_KEY);
+      safeRemoveItem(ss, PROFILE_TS_KEY);
+      safeRemoveItem(ss, ACTIVE_PROFILE_KEY);
+    }
     const persisted = allowLS ? (okLs || (lsRes.blocked && okSs)) : okSs;
     if (persisted) {
       memoryFallbackProfiles = cleanAll;
@@ -2339,7 +2342,7 @@
     try { return JSON.parse(JSON.stringify(obj || {})); } catch { return {}; }
   }
 
-  function loadHistoryWithMeta(targetSession = session) {
+  function loadHistoryWithMeta(targetSession = session, includeMem = true) {
     const k = historyKey(targetSession);
     if (!k) return { data: {}, ts: 0 };
     const allowLS = canUseSharedLS() && targetSession?._allowLS !== false;
@@ -2362,18 +2365,18 @@
     };
     const lsCand = parseHist(ls, 2);
     const ssCand = parseHist(ss, 1);
-    const memTs = memoryFallbackHistoryTs[k] || 0;
+    const memTs = includeMem ? (memoryFallbackHistoryTs[k] || 0) : 0;
     const memCand = memTs > 0 && memoryFallbackHistory[k] ? { data: memoryFallbackHistory[k], ts: memTs } : null;
-    let winner = memCand;
-    for (const c of [lsCand, ssCand]) {
+    let winner = null;
+    for (const c of [lsCand, ssCand, memCand]) {
       if (!c) continue;
       if (!winner || c.ts > winner.ts) winner = c;
     }
     return winner ? { data: cloneHistoryObj(winner.data), ts: winner.ts } : { data: {}, ts: 0 };
   }
 
-  function loadHistory(targetSession = session) {
-    return loadHistoryWithMeta(targetSession).data;
+  function loadHistory(targetSession = session, includeMem = true) {
+    return loadHistoryWithMeta(targetSession, includeMem).data;
   }
 
   function saveHistoryUnlocked(store, targetSession = session, usedLock = canUseSharedLS()) {
@@ -2398,6 +2401,10 @@
     const shouldWriteSS = !allowLS || lsRes.blocked || okLs;
     const ssRes = shouldWriteSS ? persistHist(ss) : { ok: false };
     const okSs = ssRes.ok;
+    if (okLs && !okSs && ss) {
+      safeRemoveItem(ss, k);
+      safeRemoveItem(ss, `${k}:ts`);
+    }
     const persisted = allowLS ? (okLs || (lsRes.blocked && okSs)) : okSs;
     if (persisted) {
       memoryFallbackHistory[k] = cloneHistoryObj(store);
@@ -2411,7 +2418,7 @@
     const k = historyKey(targetSession);
     if (!k) return { persisted: false, inserted: false };
     return await withNamedLock(`a2a_history_lock_${k}`, (usedLock) => {
-      const store = loadHistory(targetSession);
+      const store = loadHistory(targetSession, false);
       const list = store[threadKey] || [];
       if (entry.dedupKey && list.some((m) => m.dedupKey === entry.dedupKey)) return { persisted: true, inserted: false };
       list.push(entry);
@@ -2496,6 +2503,7 @@
     if (catchupAbort) { catchupAbort.abort(); catchupAbort = null; }
     catchupInFlight = false;
     catchupQueue = Promise.resolve();
+    sendInFlight = false;
     if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
@@ -3373,19 +3381,25 @@
         const merged = new Map(existing.map((m) => [m.dedupKey, m]));
         fetchedById.forEach((v, dk) => merged.set(dk, v));
         const sortChrono = (a, b) => {
-          const tA = Date.parse(a.createdAt || "") || 0;
-          const tB = Date.parse(b.createdAt || "") || 0;
-          if (tA !== tB) return tA - tB;
-          const parseGmNum = (m) => {
-            const dk = String(m.dedupKey || "");
-            if (!dk.startsWith("gm:") || dk.length <= 3) return NaN;
-            const n = Number(dk.slice(3));
-            return Number.isFinite(n) ? n : NaN;
-          };
-          const idA = parseGmNum(a);
-          const idB = parseGmNum(b);
-          if (Number.isFinite(idA) && Number.isFinite(idB) && idA !== idB) return idA - idB;
-          return String(a.dedupKey || "").localeCompare(String(b.dedupKey || ""));
+          const dkA = String(a.dedupKey || "");
+          const dkB = String(b.dedupKey || "");
+          const matchA = /^gm:(\d+)$/.exec(dkA);
+          const matchB = /^gm:(\d+)$/.exec(dkB);
+          const bucketA = matchA ? 0 : 1;
+          const bucketB = matchB ? 0 : 1;
+          if (bucketA !== bucketB) return bucketA - bucketB;
+          if (bucketA === 0) {
+            const idA = Number(matchA[1]);
+            const idB = Number(matchB[1]);
+            if (idA !== idB) return idA - idB;
+          } else {
+            const tA = Date.parse(a.createdAt || "") || 0;
+            const tB = Date.parse(b.createdAt || "") || 0;
+            if (tA !== tB) return tA - tB;
+          }
+          if (dkA < dkB) return -1;
+          if (dkA > dkB) return 1;
+          return 0;
         };
         const retained = Array.from(merged.values()).sort(sortChrono).slice(-200);
         const retainedClean = retained.map(({ _gmId, ...entry }) => entry);
@@ -3448,8 +3462,8 @@
       return;
     }
 
-    $("composer-input").disabled = false;
-    $("btn-send").disabled = false;
+    $("composer-input").disabled = sendInFlight;
+    $("btn-send").disabled = sendInFlight;
     $("composer-input").placeholder = t("composerPlaceholderActive");
 
     if (activeChat.type === "peer") {
@@ -3525,8 +3539,8 @@
     scroll.scrollTop = scroll.scrollHeight;
   }
 
-  async function handleIncomingItem(item, expectedEpoch = sessionEpoch) {
-    if (!session || expectedEpoch !== sessionEpoch || !item || typeof item.sequence !== "number") return;
+  async function handleIncomingItem(item, expectedEpoch = sessionEpoch, abortSignal = null) {
+    if (!session || expectedEpoch !== sessionEpoch || abortSignal?.aborted || !item || typeof item.sequence !== "number") return;
     const current = session;
     const seq = item.sequence;
 
@@ -3567,7 +3581,7 @@
       shouldNotify = appRes.inserted;
     }
 
-    if (expectedEpoch !== sessionEpoch || session !== current) return;
+    if (expectedEpoch !== sessionEpoch || session !== current || abortSignal?.aborted) return;
 
     if (!persisted) {
       failedSeqs.add(seq);
@@ -3601,12 +3615,13 @@
     // 2. ACK only after durable local persistence succeeded
     if (!ackedSeqs.has(seq)) {
       try {
-        await hubFetch(`/hub/v1/agents/${encodeURIComponent(current.agentId)}/inbox/${seq}/ack`, { method: "POST", body: "{}" }, current);
-        if (expectedEpoch === sessionEpoch && session === current) {
+        await hubFetch(`/hub/v1/agents/${encodeURIComponent(current.agentId)}/inbox/${seq}/ack`, { method: "POST", body: "{}", signal: abortSignal || undefined }, current);
+        if (expectedEpoch === sessionEpoch && session === current && !abortSignal?.aborted) {
           trackBounded(ackedSeqs, seq);
           advanceContiguousSeq(seq);
         }
       } catch {
+        if (abortSignal?.aborted) return;
         if (expectedEpoch === sessionEpoch && session === current) {
           failedSeqs.add(seq);
           failedAckSeqs.add(seq);
@@ -3641,7 +3656,8 @@
               returnedSeqs.add(item.sequence);
               if (item.sequence > maxBatchSeq) maxBatchSeq = item.sequence;
             }
-            await handleIncomingItem(item, expectedEpoch);
+            await handleIncomingItem(item, expectedEpoch, myCatchupCtrl.signal);
+            if (myCatchupCtrl.signal.aborted || expectedEpoch !== sessionEpoch || session !== current) return;
           }
           if (maxBatchSeq <= cursor) break;
           cursor = maxBatchSeq;
@@ -3686,7 +3702,7 @@
 
     const dispatchBufferedEvent = async (evtType, evtData) => {
       if (evtData.length > 0 && evtType === "task") {
-        try { await handleIncomingItem(JSON.parse(evtData.join("\n")), expectedEpoch); } catch {}
+        try { await handleIncomingItem(JSON.parse(evtData.join("\n")), expectedEpoch, signal); } catch {}
       } else if (evtData.length > 0 && evtType === "circle_skill") {
         void handleCircleSkillSSE(JSON.parse(evtData.join("\n")), expectedEpoch).catch(() => {});
       } else if (evtData.length > 0 && evtType === "circle_resource") {
@@ -3782,7 +3798,7 @@
   }
 
   async function sendMessage() {
-    if (!session || !activeChat) return;
+    if (!session || !activeChat || sendInFlight) return;
     const current = session;
     const myEpoch = sessionEpoch;
     const targetChat = activeChat;
@@ -3797,6 +3813,7 @@
     }
     const reqMeta = pendingSend;
 
+    sendInFlight = true;
     const btn = $("btn-send");
     btn.disabled = true;
     input.disabled = true;
@@ -3861,6 +3878,7 @@
         setStatus("composer-status", `${err.message || "傳送失敗"}（再按一次送出將沿用相同冪等鍵重試）`, "error");
       }
     } finally {
+      if (myEpoch === sessionEpoch) sendInFlight = false;
       if (myEpoch === sessionEpoch && session === current) {
         btn.disabled = !activeChat;
         input.disabled = !activeChat;
@@ -4061,7 +4079,12 @@
     if (!session) return;
     const old = session;
     resetChatURL();
-    resetDisconnectedUI("已離線（已保留本機憑證以便稍後接續，或按上方移除）。", "ok");
+    const disconnectMsg = old._persisted === false
+      ? "已離線（無法保存本機憑證，離開頁面後需重新加入或貼上憑證）。"
+      : (old._durablyShared === false
+        ? "已離線（本機憑證僅暫存於目前瀏覽器分頁，跨分頁或關閉後將失效）。"
+        : "已離線（已保留本機憑證以便稍後接續，或按上方移除）。");
+    resetDisconnectedUI(disconnectMsg, old._persisted === false ? "warn" : "ok");
     hubFetch(`/hub/v1/agents/${encodeURIComponent(old.agentId)}/disconnect`, { method: "POST" }, old).catch(() => {});
   });
 
@@ -5623,9 +5646,12 @@
       detectPasskeyCapabilities().then(() => {
         if ($("btn-manage-passkeys") && session) $("btn-manage-passkeys").classList.toggle("hidden", !passkeySupported);
       });
+      const bootEpoch = sessionEpoch + 1;
       connectWithSession(profiles[activePid]).catch(async (err) => {
+        if (sessionEpoch !== bootEpoch || session) return;
         if (err && (err.status === 401 || err.status === 403)) {
           const removedOk = await removeProfile(activePid);
+          if (sessionEpoch !== bootEpoch || session) return;
           resetDisconnectedUI(removedOk ? "既有瀏覽器憑證已失效或被吊銷，請重新加入。" : "既有瀏覽器憑證已失效，但無法從儲存空間移除，請重新加入。", removedOk ? "error" : "warn");
           initializePasskeyConditionalUI();
         } else {
