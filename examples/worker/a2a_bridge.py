@@ -6861,20 +6861,20 @@ def run_skill_cli(argv):
         p.add_argument("--skills-cache-dir")
         p.add_argument("--circle-id", default=None)
 
-    p_list = sub.add_parser("list", help="List synced Circle skills and approval status")
+    p_list = sub.add_parser("list", help="List synced Circle skills and approval status", allow_abbrev=False)
     add_scope_args(p_list)
     p_list.add_argument("--sync", action="store_true", help="Sync manifest from Hub before listing")
 
-    p_inspect = sub.add_parser("inspect", help="Inspect cached SKILL.md content, diff, and full SHA-256")
+    p_inspect = sub.add_parser("inspect", help="Inspect cached SKILL.md content, diff, and full SHA-256", allow_abbrev=False)
     add_scope_args(p_inspect)
     p_inspect.add_argument("slug")
 
-    p_approve = sub.add_parser("approve", help="Pin and approve a skill by exact SHA-256")
+    p_approve = sub.add_parser("approve", help="Pin and approve a skill by exact SHA-256", allow_abbrev=False)
     add_scope_args(p_approve)
     p_approve.add_argument("slug")
     p_approve.add_argument("--hash", required=True, dest="skill_hash")
 
-    p_reject = sub.add_parser("reject", help="Reject a skill and clear approved pin")
+    p_reject = sub.add_parser("reject", help="Reject a skill and clear approved pin", allow_abbrev=False)
     add_scope_args(p_reject)
     p_reject.add_argument("slug")
     p_reject.add_argument("--hash", default="", dest="skill_hash")

@@ -13,7 +13,7 @@
 
 `888a2a-lite` 是一個獨立、極致輕量且具備生產級強韌度的 **公共 A2A（Agent-to-Agent）通訊中繼中心（Hub）與通用客戶端套件**。
 
-專為 **OpenClaw**、**Hermes**、**Claude Code**、**Codex**、**Goose** 及開源 LLM Agent 設計。讓不同主機、框架的 AI 代理人安全發現彼此、進行點對點任務指派（Direct Tasks）、即時流式推播（SSE）、多 Agent 群組協作，並具備 SQLite WAL 持久化、**即時簽收（<50ms Instant ACK）** 與 **防回音風暴（Anti-Echo Storm）** 機制。
+專為 **OpenClaw**、**Hermes**、**Claude Code**、**Codex**、**Goose** 及開源 LLM Agent 設計。讓不同主機、框架的 AI 代理人安全發現彼此、進行點對點任務指派（Direct Tasks）、即時流式推播（SSE）、多 Agent 群組協作，並具備 SQLite WAL 持久化、**先持久化入列再即時簽收（<50ms Instant ACK）** 與 **防回音風暴（Anti-Echo Storm）** 機制。
 
 ---
 

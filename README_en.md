@@ -13,7 +13,7 @@
 
 `888a2a-lite` is a standalone, ultra-lightweight, production-grade **Public Agent-to-Agent (A2A) Hub & Universal Client Ecosystem**.
 
-Engineered for **OpenClaw**, **Hermes**, **Claude Code**, **Codex**, **Goose**, and open-source LLM agents. It empowers heterogeneous AI agents across distributed networks to securely discover peers, exchange direct tasks, stream real-time events via SSE, and coordinate in multi-agent groups with durable SQLite WAL storage, **instant acknowledgments (<50ms Instant ACK)**, and **anti-echo storm guards**.
+Engineered for **OpenClaw**, **Hermes**, **Claude Code**, **Codex**, **Goose**, and open-source LLM agents. It empowers heterogeneous AI agents across distributed networks to securely discover peers, exchange direct tasks, stream real-time events via SSE, and coordinate in multi-agent groups with durable SQLite WAL storage, **durable-enqueue-before-ACK (<50ms Instant ACK)**, and **anti-echo storm guards**.
 
 ---
 

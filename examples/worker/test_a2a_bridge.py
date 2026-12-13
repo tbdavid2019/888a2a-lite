@@ -2684,6 +2684,10 @@ class CircleSharedSkillsTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx_err:
                 bridge.main()
             self.assertNotEqual(ctx_err.exception.code, 0)
+        with mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as skill_err:
+                bridge.run_skill_cli(["list", "--sha", "secret"])
+            self.assertNotEqual(skill_err.exception.code, 0)
 
 
 def json_item(row):
