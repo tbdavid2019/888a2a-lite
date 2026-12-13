@@ -2378,6 +2378,35 @@ class CircleSharedSkillsTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bridge.apply_bridge_upgrade("http://a2a.example.com", script_path=script_copy)
 
+    def test_detect_backend_skips_unsupported_and_work_dead_letters_after_max_attempts(self):
+        with mock.patch("shutil.which", side_effect=lambda c, path=None: f"/bin/{c}" if c in ("goose", "opencode", "codex") else None):
+            self.assertEqual(bridge.detect_backend(), "codex")
+
+        class Hub:
+            agent_id = "a"
+            def ack_task(self, sequence): return True
+            def auto_accept_pending_invitations(self, **kwargs): return 0
+            def send_task(self, *args, **kwargs):
+                raise AssertionError("must not send reply when backend fails")
+
+        class FailingBackend:
+            def execute(self, *args):
+                return None
+
+        with tempfile.TemporaryDirectory() as directory:
+            queue = bridge.DurableWorkQueue(os.path.join(directory, "q.db"), scope="hub/a")
+            queue.enqueue({"sequence": 99, "taskId": "fail-loop", "requesterAgentId": "b", "contextId": "c", "message": "hello"})
+            for attempt in range(bridge.MAX_WORK_ATTEMPTS):
+                with queue._db() as db:
+                    db.execute("UPDATE work SET retry_after=0 WHERE sequence=99")
+                row = queue.next()
+                self.assertIsNotNone(row)
+                bridge.process_queued_task(Hub(), FailingBackend(), queue, row, "A")
+            with queue._db() as db:
+                state, attempts = db.execute("SELECT state, attempts FROM work WHERE sequence=99").fetchone()
+                self.assertEqual(state, "dead_letter")
+                self.assertEqual(attempts, bridge.MAX_WORK_ATTEMPTS)
+
 
 def json_item(row):
     import json

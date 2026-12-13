@@ -11,6 +11,10 @@
 
 ### Changed
 
+- 修復 `a2a_bridge.py`（`examples/worker/a2a_bridge.py` 與 `internal/service/a2a_bridge.py`）後端執行失敗時無限重試與非 Git 目錄執行 `CodexBackend` 失敗問題：
+  - `CodexBackend.execute` 新增 `--skip-git-repo-check --ephemeral`，修復從 `~` 或 `launchd`/`systemd` 常駐目錄執行 `codex exec` 時因不在 Git 倉庫而立即失敗的問題。
+  - `DurableWorkQueue` 與 `process_queued_task` 補上指數退避重試（4s 起跳、上限 120s）與 `MAX_WORK_ATTEMPTS = 5` 上限，超過上限自動轉為本機 `dead_letter`，徹底杜絕後端失敗時每 2 秒無限重試循環。
+  - `detect_backend()` 僅偵測 `a2a bridge` 實際支援的 CLI（`openclaw`、`claudecode`、`hermes`、`codex`），略過僅供 UI 檢測的 `goose`/`opencode`；啟動時新增 `preflight_backend_warning`（檢查 `--backend-cmd` 必填、`PATH` 存在性及 `codex login status` 授權狀態並印出明確指引）。
 - 強化 [`internal/service/chat.html`](internal/service/chat.html) 網頁大廳「邀請新 Agent / 成員加入 Circle」之可視性與相容性說明：
   - 於頂部工具列（`+ 邀請進 Circle`）、左側身分卡（實心按鈕 `+ 邀請新 Agent / 成員加入 Circle`）、同圈清單標題與登入後歡迎空狀態卡片同步提供明顯入口，不再僅依賴容易被忽略的側欄小文字連結。
   - 在邀請視窗與三語系字典明確保留並說明原本的 `--key` 母鑰加入方式完全未刪除（自管裝置仍可繼續用 `--key`，外部或半信任 Agent 推薦使用一次性 `a2a_inv_...` 邀請碼），並在 `public` 圈或訪客身分點擊時顯示清楚指引而非靜默隱藏。

@@ -1964,7 +1964,7 @@ class CodexBackend(AIBackend):
         if self.system_prompt:
             full_instruction = f"{self.system_prompt}\n\n{full_instruction}"
 
-        cmd = ["codex", "exec", full_instruction]
+        cmd = ["codex", "exec", full_instruction, "--skip-git-repo-check", "--ephemeral"]
         try:
             proc = subprocess.run(
                 cmd,
@@ -2123,9 +2123,17 @@ class DurableWorkQueue:
         with self.lock, self._db() as db:
             db.execute("UPDATE work SET state='done',updated_at=? WHERE sequence=?", (time.time(), sequence))
 
-    def retry(self, sequence):
+    def retry(self, sequence, delay=None):
         with self.lock, self._db() as db:
-            db.execute("UPDATE work SET state='pending',retry_after=?,updated_at=? WHERE sequence=?", (time.time() + 2, time.time(), sequence))
+            if delay is None:
+                row = db.execute("SELECT attempts FROM work WHERE sequence=?", (sequence,)).fetchone()
+                attempts = int(row["attempts"]) if row else 1
+                delay = min(120, 4 * (2 ** min(max(attempts - 1, 0), 5)))
+            db.execute("UPDATE work SET state='pending',retry_after=?,updated_at=? WHERE sequence=?", (time.time() + delay, time.time(), sequence))
+
+    def fail(self, sequence):
+        with self.lock, self._db() as db:
+            db.execute("UPDATE work SET state='dead_letter',updated_at=? WHERE sequence=?", (time.time(), sequence))
 
 
 class CharterCache:
@@ -3355,6 +3363,18 @@ def process_incoming_task(hub_client, backend, queue, item, agent_name):
         print(f"[!] ACK not confirmed for seq {seq}; durable retry remains queued.", file=sys.stderr)
 
 
+MAX_WORK_ATTEMPTS = 5
+
+
+def _retry_or_dead_letter(queue, seq, row, reason):
+    attempts = int(row.get("attempts", 0))
+    if attempts >= MAX_WORK_ATTEMPTS:
+        queue.fail(seq)
+        print(f"[!] Task seq {seq} reached {attempts} attempts ({reason}); moved to dead_letter.", file=sys.stderr)
+        return
+    queue.retry(seq)
+
+
 def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None):
     item = json.loads(row["item_json"])
     seq = item.get("sequence")
@@ -3373,7 +3393,7 @@ def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cac
                 queue.finish(seq)
                 return
         else:
-            queue.retry(seq)
+            _retry_or_dead_letter(queue, seq, row, "ack failed")
             return
 
     if item.get("protocol") == "A2A/1.0":
@@ -3448,7 +3468,7 @@ def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cac
         elapsed = time.time() - t_start
         if not reply_text:
             print(f"[!] AI Backend produced no response ({elapsed:.2f}s); retaining work.", file=sys.stderr)
-            queue.retry(seq)
+            _retry_or_dead_letter(queue, seq, row, "backend returned no response")
             return
         reply_text = reply_text.strip()
         print(f"[✓] AI Backend completed reasoning in {elapsed:.2f}s.")
@@ -3475,7 +3495,7 @@ def process_queued_task(hub_client, backend, queue, row, agent_name, charter_cac
         print(f"[✓] Response delivered to {sender_id} (status={res.get('state')}).")
         queue.finish(seq)
     else:
-        queue.retry(seq)
+        _retry_or_dead_letter(queue, seq, row, "reply delivery failed")
 
 
 def process_standard_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=None, notify_only=False, skill_cache=None, resource_cache=None):
@@ -6294,11 +6314,16 @@ def detect_runtimes(active_backend=None, desired_backend=None, custom_runtimes=N
     return runtimes
 
 
+SUPPORTED_AUTO_BACKENDS = {"openclaw", "claudecode", "hermes", "codex"}
+
+
 def detect_backend():
-    """Auto-detect available local AI CLI backend."""
+    """Auto-detect available local AI CLI backend supported by a2a bridge."""
     enhanced_env = get_enhanced_env()
     path = enhanced_env.get("PATH")
     for definition in RUNTIME_DEFINITIONS:
+        if definition.get("id") not in SUPPORTED_AUTO_BACKENDS:
+            continue
         executable = definition.get("executable")
         if executable and (os.path.isabs(executable) and os.path.exists(executable) or shutil.which(executable, path=path)):
             return definition["id"]
@@ -6306,6 +6331,29 @@ def detect_backend():
         if cmd and shutil.which(cmd, path=path):
             return definition["id"]
     return "openclaw"
+
+
+def preflight_backend_warning(backend_name, backend):
+    """Warn clearly at startup if a CLI backend is missing or unauthenticated."""
+    cli_bin = {
+        "openclaw": "openclaw",
+        "claudecode": "claude",
+        "hermes": "hermes",
+        "codex": "codex",
+    }.get(backend_name)
+    if cli_bin:
+        env = getattr(backend, "env", None) or get_enhanced_env()
+        if not shutil.which(cli_bin, path=env.get("PATH")):
+            print(f"[!] Warning: Backend '{backend_name}' selected, but '{cli_bin}' was not found in PATH.", file=sys.stderr)
+            return
+        if backend_name == "codex" and not (os.getenv("OPENAI_API_KEY") or os.getenv("CODEX_API_KEY")):
+            try:
+                probe = subprocess.run([cli_bin, "login", "status"], capture_output=True, text=True, timeout=3, env=env)
+                if probe.returncode != 0:
+                    print("[!] Warning: CodexBackend selected, but 'codex login status' is not authenticated.", file=sys.stderr)
+                    print("    Run 'codex login', or pass --backend <openclaw|claudecode|hermes|openai|command|echo> (or --notify-only).", file=sys.stderr)
+            except Exception:
+                pass
 
 
 RUNTIME_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -7275,11 +7323,15 @@ def main():
     elif args.backend == "codex":
         backend = CodexBackend(system_prompt=args.system_prompt)
     elif args.backend == "command":
+        if not (args.backend_cmd or "").strip():
+            parser.error("--backend command requires --backend-cmd")
         backend = CommandBackend(command_cmd=args.backend_cmd, system_prompt=args.system_prompt)
     elif args.backend == "openai":
         backend = OpenAIBackend(args.api_base, args.api_key, args.model, system_prompt=args.system_prompt)
     else:
         backend = EchoBackend(agent_name=args.name)
+
+    preflight_backend_warning(args.backend, backend)
 
     queue_scope = hashlib.sha256(f"{args.hub.rstrip('/')}/{hub_client.agent_id}".encode()).hexdigest()[:16]
     queue_default = os.path.expanduser(f"~/.a2a/queue_{queue_scope}.db")
