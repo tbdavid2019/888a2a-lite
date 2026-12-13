@@ -71,7 +71,7 @@ func (service *Service) RegisterWithInviteToken(ctx context.Context, declaration
 		return hub.AgentIdentity{}, false, ErrCircleDisabled
 	}
 
-	if invite.EffectiveState(now) == hub.CircleInviteUsed && invite.UsedByAgentID != "" {
+	if invite.EffectiveState(now) == hub.CircleInviteUsed && invite.UsedByAgentID != "" && now.Before(invite.ExpiresAt) {
 		existing, findErr := service.store.Agents().FindAgentByRegistrationKey(ctx, invite.CircleID, declaration.RegistrationIdempotency)
 		if findErr == nil &&
 			existing.AgentID == invite.UsedByAgentID &&
@@ -250,11 +250,16 @@ func (service *Service) createCircleInviteForCircle(ctx context.Context, hubID, 
 		return CircleInviteCreateResult{}, fmt.Errorf("%w: label exceeds %d bytes", ErrValidation, hub.MaxInviteLabelLength)
 	}
 	ttl := hub.DefaultInviteTTL
+	if input.TTLSeconds < 0 {
+		return CircleInviteCreateResult{}, fmt.Errorf("%w: ttlSeconds must be between %d and %d", ErrValidation, int(hub.MinInviteTTL.Seconds()), int(hub.MaxInviteTTL.Seconds()))
+	}
 	if input.TTLSeconds > 0 {
-		ttl = time.Duration(input.TTLSeconds) * time.Second
-		if ttl < hub.MinInviteTTL || ttl > hub.MaxInviteTTL {
-			return CircleInviteCreateResult{}, fmt.Errorf("%w: ttlSeconds must be between %d and %d", ErrValidation, int(hub.MinInviteTTL.Seconds()), int(hub.MaxInviteTTL.Seconds()))
+		minSec := int(hub.MinInviteTTL.Seconds())
+		maxSec := int(hub.MaxInviteTTL.Seconds())
+		if input.TTLSeconds < minSec || input.TTLSeconds > maxSec {
+			return CircleInviteCreateResult{}, fmt.Errorf("%w: ttlSeconds must be between %d and %d", ErrValidation, minSec, maxSec)
 		}
+		ttl = time.Duration(input.TTLSeconds) * time.Second
 	}
 	now := service.now().UTC()
 	inviteID, err := hub.GenerateInviteID()

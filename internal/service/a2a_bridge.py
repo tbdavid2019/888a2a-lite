@@ -3672,20 +3672,27 @@ def run_work_worker(hub_client, backend, queue, agent_name, charter_cache=None, 
             continue
         if idle_event is not None:
             idle_event.clear()
-        b_before = queue.get_backend_attempts(row["sequence"])
+        b_before = 0
         try:
+            b_before = queue.get_backend_attempts(row["sequence"])
             process_queued_task(hub_client, backend, queue, row, agent_name, charter_cache=charter_cache, notify_only=notify_only, skill_cache=skill_cache, resource_cache=resource_cache)
         except Exception as exc:
             print(f"[!] Work seq {row['sequence']} failed; retrying: {exc}", file=sys.stderr)
-            if queue.has_reply(row["sequence"]):
-                d_attempt = queue.increment_delivery_attempt(row["sequence"])
-                _retry_or_dead_letter(queue, row["sequence"], d_attempt, f"delivery exception: {exc}", max_attempts=MAX_DELIVERY_ATTEMPTS)
-                backoff_n = d_attempt
-            else:
-                b_after = queue.get_backend_attempts(row["sequence"])
-                b_attempt = b_after if b_after > b_before else queue.increment_backend_attempt(row["sequence"])
-                _retry_or_dead_letter(queue, row["sequence"], b_attempt, f"worker exception: {exc}")
-                backoff_n = b_attempt
+            backoff_n = 1
+            try:
+                if queue.has_reply(row["sequence"]):
+                    d_attempt = queue.increment_delivery_attempt(row["sequence"])
+                    _retry_or_dead_letter(queue, row["sequence"], d_attempt, f"delivery exception: {exc}", max_attempts=MAX_DELIVERY_ATTEMPTS)
+                    backoff_n = d_attempt
+                else:
+                    b_after = queue.get_backend_attempts(row["sequence"])
+                    b_attempt = b_after if b_after > b_before else queue.increment_backend_attempt(row["sequence"])
+                    _retry_or_dead_letter(queue, row["sequence"], b_attempt, f"worker exception: {exc}")
+                    backoff_n = b_attempt
+            except Exception as q_exc:
+                print(f"[!] Failed updating work retry state for seq {row['sequence']}: {q_exc}", file=sys.stderr)
+                time.sleep(2)
+                continue
             time.sleep(min(30, 2 ** min(backoff_n, 4)))
         finally:
             if idle_event is not None and (stop_event is None or stop_event.is_set()):
@@ -6650,7 +6657,7 @@ def get_default_service_type():
 def filter_service_args(args, strip_secrets=False):
     """Cleanly strip --install-service (and optionally one-time/master secret flags) from args."""
     clean = []
-    secret_value_flags = {"--invite", "--invite-file", "--key", "-k", "--shared-key", "--token", "--agent-id", "--api-key", "--resend-api-key"}
+    secret_value_flags = {"--invite", "--invite-file", "--key", "-k", "--shared-key", "--token", "--agent-id", "--api-key", "--resend-api-key", "--openclaw-hook-token"}
     secret_bool_flags = {"--private", "--new-key"}
     i = 0
     while i < len(args):
@@ -7314,11 +7321,97 @@ def run_upgrade_cli(argv):
         return 1
 
 
+def run_queue_cli(argv):
+    """Inspect or requeue dead-lettered items from local DurableWorkQueue SQLite DB(s)."""
+    p = argparse.ArgumentParser(prog="a2a queue", description="Inspect or requeue local dead-lettered bridge tasks")
+    p.add_argument("--queue-db", default="", help="Specific queue SQLite path (default: scan ~/.a2a/queue_*.db)")
+    p.add_argument("--requeue", action="store_true", help="Requeue dead-lettered tasks back to pending")
+    p.add_argument("--seq", type=int, default=None, help="Optional single sequence number to requeue")
+    p.add_argument("--json", action="store_true", help="Output raw JSON")
+    qargs = p.parse_args(argv)
+    if qargs.queue_db:
+        db_paths = [os.path.abspath(os.path.expanduser(qargs.queue_db))]
+    else:
+        a2a_dir = os.path.expanduser("~/.a2a")
+        db_paths = []
+        if os.path.isdir(a2a_dir):
+            for fname in sorted(os.listdir(a2a_dir)):
+                if fname.startswith("queue_") and fname.endswith(".db"):
+                    db_paths.append(os.path.join(a2a_dir, fname))
+    results = []
+    total_requeued = 0
+    for db_path in db_paths:
+        if not os.path.isfile(db_path):
+            continue
+        conn = sqlite3.connect(db_path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(work)")}
+            if not cols:
+                continue
+            rows = conn.execute("SELECT sequence, item_json, acked, reply_json, attempts, updated_at FROM work WHERE state='dead_letter' ORDER BY sequence").fetchall()
+            dead_items = []
+            for r in rows:
+                try:
+                    item = json.loads(r["item_json"])
+                except Exception:
+                    item = {}
+                dead_items.append({
+                    "sequence": int(r["sequence"]),
+                    "taskId": item.get("taskId"),
+                    "sender": item.get("requesterAgentId"),
+                    "hasReply": bool(r["reply_json"]),
+                    "attempts": int(r["attempts"] or 0),
+                    "updatedAt": r["updated_at"],
+                })
+            requeued = 0
+            if qargs.requeue and dead_items:
+                now_ts = time.time()
+                if qargs.seq is not None:
+                    cur = conn.execute(
+                        "UPDATE work SET state='pending',backend_attempts=0,delivery_attempts=0,attempts=0,retry_after=0,updated_at=? WHERE state='dead_letter' AND sequence=?",
+                        (now_ts, int(qargs.seq)),
+                    )
+                else:
+                    cur = conn.execute(
+                        "UPDATE work SET state='pending',backend_attempts=0,delivery_attempts=0,attempts=0,retry_after=0,updated_at=? WHERE state='dead_letter'",
+                        (now_ts,),
+                    )
+                conn.commit()
+                requeued = int(cur.rowcount or 0)
+                total_requeued += requeued
+            results.append({"queueDb": db_path, "deadLetters": dead_items, "requeued": requeued})
+        finally:
+            conn.close()
+    if qargs.json:
+        print(json.dumps({"queues": results, "totalRequeued": total_requeued}, ensure_ascii=False, indent=2))
+        return 0
+    if not results:
+        print("No local bridge queue databases found.")
+        return 0
+    if qargs.requeue:
+        print(f"[✓] Requeued {total_requeued} dead-letter task(s) across {len(results)} queue(s).")
+        return 0
+    total_dead = sum(len(q["deadLetters"]) for q in results)
+    if total_dead == 0:
+        print("[✓] No dead-letter tasks found.")
+        return 0
+    for q in results:
+        if not q["deadLetters"]:
+            continue
+        print(f"Queue: {q['queueDb']}")
+        for d in q["deadLetters"]:
+            print(f"  seq={d['sequence']} taskId={d['taskId']} sender={d['sender']} hasReply={d['hasReply']} attempts={d['attempts']}")
+    return 0
+
+
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "skill":
         sys.exit(run_skill_cli(sys.argv[2:]))
     if len(sys.argv) >= 2 and sys.argv[1] == "invite":
         sys.exit(run_invite_cli(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "queue":
+        sys.exit(run_queue_cli(sys.argv[2:]))
     if len(sys.argv) >= 2 and sys.argv[1] == "upgrade":
         sys.exit(run_upgrade_cli(sys.argv[2:]))
 
@@ -7398,6 +7491,7 @@ def main():
     # OpenAI / Ollama compatible settings
     parser.add_argument("--api-base", default="http://localhost:11434/v1", help="API Base for OpenAI backend")
     parser.add_argument("--api-key", default=os.getenv("OPENAI_API_KEY") or "sk-dummy", help="API Key for OpenAI backend")
+    parser.add_argument("--api-key-file", default=os.getenv("OPENAI_API_KEY_FILE", ""), help="File containing API key for OpenAI backend (recommended for --install-service)")
     parser.add_argument("--model", default="llama3", help="Model name for OpenAI backend")
 
     # Model Context Protocol (MCP) mode
@@ -7422,9 +7516,11 @@ def main():
         cli_api_key = any(a == "--api-key" or a.startswith("--api-key=") for a in sys.argv[1:])
         cli_resend_key = any(a == "--resend-api-key" or a.startswith("--resend-api-key=") for a in sys.argv[1:])
         if cli_api_key and args.api_key and args.api_key != "sk-dummy":
-            parser.error("--api-key cannot be persisted into --install-service units; set OPENAI_API_KEY in service environment instead")
+            parser.error("--api-key cannot be persisted into --install-service units; use --api-key-file or EnvironmentFile with OPENAI_API_KEY instead")
         if cli_resend_key and args.resend_api_key:
             parser.error("--resend-api-key cannot be persisted into --install-service units; use --resend-api-key-file or RESEND_API_KEY instead")
+        if (args.backend or "").strip() == "openai" and os.getenv("OPENAI_API_KEY") and not (args.api_key_file or "").strip():
+            print("[!] Warning: OPENAI_API_KEY env var is not written into launchd/systemd unit files; pass --api-key-file <path> or configure EnvironmentFile.", file=sys.stderr)
     if args.auto_update and not (args.upgrade_sha256 or "").strip():
         print("[!] [--auto-update] No --upgrade-sha256 / A2A_UPGRADE_SHA256 pin provided; unattended code overwrite is disabled (specs will still sync daily and updates will be logged).", file=sys.stderr)
 
@@ -7500,8 +7596,9 @@ def main():
         sys.stdout = sys.stderr
 
     # Resolve or auto-register credentials
+    explicit_credentials_arg = bool(args.credentials)
     if args.ui and not args.credentials:
-        args.credentials = default_credential_path(args.hub, args.name, args.shared_key, ui=True)
+        args.credentials = default_credential_path(args.hub, args.name, args.shared_key, ui=True, invite_token=invite_token)
 
     cred_file = args.credentials or default_credential_path(args.hub, args.name, args.shared_key, invite_token=invite_token)
     agent_id = args.agent_id
@@ -7524,11 +7621,11 @@ def main():
                 ident = data.get("identity", data)
                 saved_agent_id = ident.get("agentId") if isinstance(ident, dict) else None
                 saved_token = ident.get("agentToken") if isinstance(ident, dict) else None
-                if cli_invite_supplied and args.credentials and saved_agent_id and saved_token:
+                if cli_invite_supplied and explicit_credentials_arg and saved_agent_id and saved_token:
                     parser.error(f"explicit --credentials file already contains an agent identity ({saved_agent_id}); omit --credentials or choose a new path for --invite")
                 if not invite_token or not cli_invite_supplied or not (saved_agent_id and saved_token):
                     registration_key = data.get("registrationIdempotencyKey") or (ident.get("registrationIdempotencyKey") if isinstance(ident, dict) else None)
-                if (not invite_token or not cli_invite_supplied) and not args.agent_id and not args.token:
+                if (not invite_token or not cli_invite_supplied or not explicit_credentials_arg) and not args.agent_id and not args.token and saved_agent_id and saved_token:
                     agent_id = saved_agent_id
                     token = saved_token
                     circle_id = ident.get("circleId") if isinstance(ident, dict) else None
@@ -7668,7 +7765,9 @@ def main():
             parser.error("--backend command requires --backend-cmd")
         backend = CommandBackend(command_cmd=args.backend_cmd, system_prompt=args.system_prompt, notify_only=args.notify_only)
     elif args.backend == "openai":
-        backend = OpenAIBackend(args.api_base, args.api_key, args.model, system_prompt=args.system_prompt)
+        raw_api_key = "" if ((args.api_key_file or "").strip() and args.api_key == "sk-dummy") else args.api_key
+        resolved_openai_key = resolve_secret_value(raw_api_key, args.api_key_file) or "sk-dummy"
+        backend = OpenAIBackend(args.api_base, resolved_openai_key, args.model, system_prompt=args.system_prompt)
     else:
         backend = EchoBackend(agent_name=args.name)
 

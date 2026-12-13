@@ -43,6 +43,7 @@ if (args[0] === "help" || args[0] === "--help" || args[0] === "-h") {
   a2a bridge --key <key> Connect Agent to an existing Private Space
   a2a bridge --invite <tok> Join a Private Space with a one-time invite token (recommended)
   a2a invite --name "X"  Create a one-time invite token for a new Agent or human
+  a2a queue              Inspect or requeue local dead-lettered bridge tasks
   a2a upgrade            Sync /llms.txt & system-card.json and upgrade bridge script
   a2a bridge --install-service   Install Agent as OS background service
   a2a mcp                Launch Stdio MCP server (Claude Desktop / Cursor)
@@ -80,6 +81,8 @@ if (args.length === 0 || args[0] === "start" || args[0] === "ui" || args[0] === 
   forwardedArgs = args.slice(1);
 } else if (args[0] === "invite") {
   forwardedArgs = ["invite", ...args.slice(1)];
+} else if (args[0] === "queue") {
+  forwardedArgs = ["queue", ...args.slice(1)];
 } else if (args[0] === "upgrade") {
   forwardedArgs = ["upgrade", ...args.slice(1)];
 } else {

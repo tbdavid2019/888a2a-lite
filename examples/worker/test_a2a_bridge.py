@@ -2343,6 +2343,7 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 "--token=tok-secret",
                 "--api-key", "sk-real",
                 "--resend-api-key=re_secret",
+                "--openclaw-hook-token=hook_secret",
                 "--private",
                 "--install-service", "launchd",
             ],
@@ -2584,6 +2585,37 @@ class CircleSharedSkillsTests(unittest.TestCase):
                 mock_execve.assert_called_once()
                 self.assertNotIn("--invite", mock_execve.call_args.args[1])
                 self.assertIn("--credentials", mock_execve.call_args.args[1])
+
+        # 9. --ui + --invite isolates user_credentials_inv_<hash>.json from public user_credentials.json
+        ui_pub = bridge.default_credential_path("https://a2a.example.com", "User", ui=True)
+        ui_inv = bridge.default_credential_path("https://a2a.example.com", "User", ui=True, invite_token="a2a_inv_ui1")
+        self.assertNotEqual(ui_pub, ui_inv)
+        self.assertIn("user_credentials_inv_", os.path.basename(ui_inv))
+
+        # 10. run_queue_cli inspects and requeues dead-letter rows
+        with tempfile.TemporaryDirectory() as directory:
+            q_path = os.path.join(directory, "queue_test.db")
+            queue = bridge.DurableWorkQueue(q_path, scope="hub/a")
+            queue.enqueue({"sequence": 201, "taskId": "dead-1", "requesterAgentId": "peer-x", "contextId": "c", "message": "hi"})
+            queue.fail(201)
+            out_buf = io.StringIO()
+            with mock.patch("sys.stdout", out_buf):
+                rc = bridge.run_queue_cli(["--queue-db", q_path, "--json"])
+            self.assertEqual(rc, 0)
+            listed = json.loads(out_buf.getvalue())
+            self.assertEqual(listed["queues"][0]["deadLetters"][0]["sequence"], 201)
+            with mock.patch("sys.stdout", io.StringIO()):
+                rc2 = bridge.run_queue_cli(["--queue-db", q_path, "--requeue", "--seq", "201"])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(queue.list_dead_letters(), [])
+            self.assertEqual(queue.next()["sequence"], 201)
+
+        # 11. --api-key-file overrides sk-dummy default safely
+        with tempfile.TemporaryDirectory() as directory:
+            key_file = os.path.join(directory, "openai.key")
+            with open(key_file, "w", encoding="utf-8") as f:
+                f.write("sk-from-file\n")
+            self.assertEqual(bridge.resolve_secret_value("", key_file), "sk-from-file")
 
 
 def json_item(row):

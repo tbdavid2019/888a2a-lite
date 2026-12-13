@@ -144,6 +144,9 @@ func (database *DB) migrate(ctx context.Context) error {
 	if err := migrateAgentSessionTokens(ctx, database.db); err != nil {
 		return err
 	}
+	if err := migrateHasAuthenticated(ctx, database.db); err != nil {
+		return err
+	}
 	for _, column := range []struct{ table, name, ddl string }{
 		{table: "inbox_item", name: "protocol", ddl: "TEXT NOT NULL DEFAULT ''"},
 		{table: "inbox_item", name: "message_id", ddl: "TEXT NOT NULL DEFAULT ''"},
@@ -177,6 +180,24 @@ ON inbox_item (hub_id, group_id, group_message_id, target_agent_id, state)`); er
 		}
 	}
 	_, err := database.db.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, CURRENT_TIMESTAMP)`)
+	return err
+}
+
+func migrateHasAuthenticated(ctx context.Context, database *sql.DB) error {
+	var applied int
+	if err := database.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations WHERE version = 17").Scan(&applied); err != nil {
+		return err
+	}
+	if applied > 0 {
+		return nil
+	}
+	if err := ensureColumn(ctx, database, "agent", "has_authenticated", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if _, err := database.ExecContext(ctx, `UPDATE agent SET has_authenticated = 1 WHERE has_authenticated = 0`); err != nil {
+		return err
+	}
+	_, err := database.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (17, CURRENT_TIMESTAMP)`)
 	return err
 }
 

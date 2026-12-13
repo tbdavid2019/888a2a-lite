@@ -211,6 +211,52 @@ func TestOneTimeCircleInvitesLifecycle(t *testing.T) {
 	if retryAfterAuth.Code != http.StatusConflict {
 		t.Fatalf("expected 409 on replay after agent authenticated, got %d body=%s", retryAfterAuth.Code, retryAfterAuth.Body.String())
 	}
+
+	// 4c. Standard /a2a/v1 bearer auth also locks out invite recovery.
+	invStd := doJSONReq(t, handler, http.MethodPost, "/hub/v1/circle/invites", ownerHeaders, map[string]any{
+		"label": "StandardHoneydew",
+	})
+	if invStd.Code != http.StatusCreated {
+		t.Fatalf("create invStd status=%d", invStd.Code)
+	}
+	var invStdResp struct {
+		InviteToken string `json:"inviteToken"`
+	}
+	_ = json.Unmarshal(invStd.Body.Bytes(), &invStdResp)
+	regStd := doJSONReq(t, handler, http.MethodPost, "/hub/v1/agents/register", map[string]string{
+		"X-Invite-Token": invStdResp.InviteToken,
+	}, map[string]any{
+		"displayName":                "Honeydew",
+		"providerFamily":             "generic",
+		"transportId":                "http-json",
+		"capabilities":               []string{"text/plain"},
+		"registrationIdempotencyKey": "honeydew-key-1",
+	})
+	if regStd.Code != http.StatusCreated {
+		t.Fatalf("regStd status=%d body=%s", regStd.Code, regStd.Body.String())
+	}
+	var stdAgentResp struct {
+		Identity hub.AgentIdentity `json:"identity"`
+	}
+	_ = json.Unmarshal(regStd.Body.Bytes(), &stdAgentResp)
+	stdCard := doJSONReq(t, handler, http.MethodGet, "/a2a/v1/agents/"+stdAgentResp.Identity.AgentID+"/.well-known/agent-card.json", map[string]string{
+		"Authorization": "Bearer " + stdAgentResp.Identity.AgentToken,
+	}, nil)
+	if stdCard.Code != http.StatusOK {
+		t.Fatalf("expected 200 on standard /a2a/v1 card auth, got %d body=%s", stdCard.Code, stdCard.Body.String())
+	}
+	stdReplay := doJSONReq(t, handler, http.MethodPost, "/hub/v1/agents/register", map[string]string{
+		"X-Invite-Token": invStdResp.InviteToken,
+	}, map[string]any{
+		"displayName":                "Honeydew",
+		"providerFamily":             "generic",
+		"transportId":                "http-json",
+		"capabilities":               []string{"text/plain"},
+		"registrationIdempotencyKey": "honeydew-key-1",
+	})
+	if stdReplay.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on replay after /a2a/v1 standard auth, got %d body=%s", stdReplay.Code, stdReplay.Body.String())
+	}
 	reuse := doJSONReq(t, handler, http.MethodPost, "/hub/v1/agents/register", map[string]string{
 		"X-Invite-Token": invResp.InviteToken,
 	}, map[string]any{

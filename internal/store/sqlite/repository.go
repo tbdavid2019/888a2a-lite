@@ -17,6 +17,7 @@ var (
 	ErrNotFound        = store.ErrNotFound
 	ErrUnauthenticated = errors.New("sqlite authentication failed")
 	ErrCanceled        = store.ErrCanceled
+	ErrInvalidState    = store.ErrInvalidState
 )
 
 type Repository struct {
@@ -250,6 +251,16 @@ func (repository *Repository) AuthenticateAgent(ctx context.Context, agentID, to
 		return hub.RegisteredAgent{}, ErrUnauthenticated
 	}
 	if hub.VerifyToken(agent.TokenHash, token) {
+		res, markErr := repository.executor().ExecContext(ctx, `
+UPDATE agent SET has_authenticated = 1
+WHERE agent_id = ? AND token_hash = ? AND revoked_at IS NULL`,
+			agent.AgentID, hub.HashToken(token))
+		if markErr != nil {
+			return hub.RegisteredAgent{}, markErr
+		}
+		if affected, _ := res.RowsAffected(); affected != 1 {
+			return hub.RegisteredAgent{}, ErrUnauthenticated
+		}
 		return agent, nil
 	}
 	if repository.hasValidSessionToken(ctx, agentID, token, time.Now().UTC()) {
@@ -262,13 +273,24 @@ func (repository *Repository) AuthenticateAgentByToken(ctx context.Context, toke
 	if strings.TrimSpace(token) == "" {
 		return hub.RegisteredAgent{}, ErrUnauthenticated
 	}
+	tokenHash := hub.HashToken(token)
 	agent, err := repository.findAgent(ctx, `
 	SELECT hub_id, agent_id, circle_id, registration_key_hash, token_hash, display_name,
        provider_family, transport_id, capabilities_json, agent_card_json,
        automatic_execution, can_invite, invited_by, state, last_seen_at, expires_at, lease_expires_at,
        created_at, revoked_at, revoke_reason
-FROM agent WHERE token_hash = ?`, hub.HashToken(token))
+FROM agent WHERE token_hash = ?`, tokenHash)
 	if err == nil {
+		res, markErr := repository.executor().ExecContext(ctx, `
+UPDATE agent SET has_authenticated = 1
+WHERE agent_id = ? AND token_hash = ? AND revoked_at IS NULL`,
+			agent.AgentID, tokenHash)
+		if markErr != nil {
+			return hub.RegisteredAgent{}, markErr
+		}
+		if affected, _ := res.RowsAffected(); affected != 1 {
+			return hub.RegisteredAgent{}, ErrUnauthenticated
+		}
 		return agent, nil
 	}
 	if !errors.Is(err, ErrNotFound) {

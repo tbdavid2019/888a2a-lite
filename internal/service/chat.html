@@ -2472,18 +2472,34 @@
         }
         const pendingScope = `${displayName}\0${sharedKey}`;
         const pendingStoreKey = "a2a_pending_reg_v1";
+        window.__a2aPendingReg = window.__a2aPendingReg || {};
+        let scopeHash = "";
+        if (window.crypto && window.crypto.subtle && window.TextEncoder) {
+          try {
+            const digest = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(pendingScope));
+            scopeHash = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, "0")).join("");
+          } catch {}
+        }
         let idem = "";
-        try {
-          const saved = JSON.parse(localStorage.getItem(pendingStoreKey) || "null");
-          if (saved && saved.scope === pendingScope && typeof saved.idem === "string" && saved.idem) {
-            idem = saved.idem;
-          }
-        } catch {}
+        if (scopeHash) {
+          try {
+            const saved = JSON.parse(localStorage.getItem(pendingStoreKey) || "null");
+            if (saved && saved.scopeHash === scopeHash && typeof saved.idem === "string" && saved.idem) {
+              idem = saved.idem;
+            }
+          } catch {}
+        } else if (window.__a2aPendingReg[pendingScope]) {
+          idem = window.__a2aPendingReg[pendingScope];
+        }
         if (!idem) {
           idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
-          try {
-            localStorage.setItem(pendingStoreKey, JSON.stringify({ scope: pendingScope, idem }));
-          } catch {}
+          if (scopeHash) {
+            try {
+              localStorage.setItem(pendingStoreKey, JSON.stringify({ scopeHash, idem }));
+            } catch {}
+          } else {
+            window.__a2aPendingReg[pendingScope] = idem;
+          }
         }
         setStatus("connect-status", "正在向 Hub 註冊瀏覽器工作台身分...");
         const data = await hubFetch("/hub/v1/agents/register", {
@@ -2499,7 +2515,6 @@
         }, null);
         const ident = data.identity || {};
         if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整憑證");
-        try { localStorage.removeItem(pendingStoreKey); } catch {}
         const prof = saveProfile({
           agentId: ident.agentId,
           token: ident.agentToken,
@@ -2508,6 +2523,10 @@
           canInvite: Boolean(ident.canInvite),
           note: sharedKey ? (sharedKey.startsWith("a2a_inv_") ? "受邀私密圈" : "私密圈") : "",
         });
+        try {
+          if (scopeHash) localStorage.removeItem(pendingStoreKey);
+          delete window.__a2aPendingReg[pendingScope];
+        } catch {}
         resetChatURL();
         setStatus("connect-status", "已成功連線！", "ok");
         await connectWithSession(prof);
@@ -4931,8 +4950,12 @@
 
   function openCircleInviteModal() {
     if (!session) return;
-    $("circle-invite-status").textContent = "";
-    $("circle-invite-result").classList.add("hidden");
+    const dialog = $("circle-invite-modal");
+    const wasOpen = Boolean(dialog && dialog.open);
+    if (!wasOpen) {
+      $("circle-invite-status").textContent = "";
+      $("circle-invite-result").classList.add("hidden");
+    }
     const isPublic = !session.circleId || session.circleId === "public";
     const canMint = Boolean(session.canInvite) && (hubMode === "SEMI_OPEN" || !isPublic);
     const noteEl = $("invite-unavailable-note");
@@ -4959,7 +4982,7 @@
         noteEl.classList.add("hidden");
       }
     }
-    $("circle-invite-modal").showModal();
+    if (dialog && !dialog.open) dialog.showModal();
     if (canMint) {
       refreshCircleInvitesList();
     } else {
