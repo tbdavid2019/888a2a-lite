@@ -1925,12 +1925,34 @@
     },
   };
 
+  let memoryFallbackProfiles = {};
+  let memoryFallbackActivePid = "";
+
+  function getStorage(kind) {
+    try { return window[kind] || null; } catch { return null; }
+  }
+
+  function safeGetItem(store, key) {
+    if (!store) return null;
+    try { return store.getItem(key); } catch { return null; }
+  }
+
+  function safeSetItem(store, key, val) {
+    if (!store) return false;
+    try { store.setItem(key, val); return true; } catch { return false; }
+  }
+
+  function safeRemoveItem(store, key) {
+    if (!store) return;
+    try { store.removeItem(key); } catch {}
+  }
+
   function safeGetLS(key) {
-    try { return localStorage.getItem(key); } catch { return null; }
+    return safeGetItem(getStorage("localStorage"), key);
   }
 
   function safeSetLS(key, val) {
-    try { localStorage.setItem(key, val); } catch {}
+    return safeSetItem(getStorage("localStorage"), key, val);
   }
 
   let currentLang = (() => {
@@ -2098,16 +2120,18 @@
 
   function loadProfiles() {
     try {
-      const raw = JSON.parse(localStorage.getItem(PROFILE_KEY) || "{}") || {};
+      const lsRaw = safeGetItem(getStorage("localStorage"), PROFILE_KEY);
+      const ssRaw = safeGetItem(getStorage("sessionStorage"), PROFILE_KEY);
+      const raw = lsRaw ? JSON.parse(lsRaw) : (ssRaw ? JSON.parse(ssRaw) : memoryFallbackProfiles);
       const cleaned = {};
-      Object.entries(raw).forEach(([k, v]) => {
+      Object.entries(raw || {}).forEach(([k, v]) => {
         if (v && v.agentId && v.token) {
           const pid = profileIdFor(v.circleId, v.agentId);
           cleaned[pid] = { ...v, profileId: pid };
         }
       });
       return cleaned;
-    } catch { return {}; }
+    } catch { return { ...memoryFallbackProfiles }; }
   }
 
   function renderSavedProfilesPicker() {
@@ -2133,8 +2157,17 @@
     const pid = profileIdFor(prof.circleId, prof.agentId);
     const stored = { ...prof, profileId: pid };
     all[pid] = stored;
-    localStorage.setItem(PROFILE_KEY, JSON.stringify(all));
-    localStorage.setItem(ACTIVE_PROFILE_KEY, pid);
+    memoryFallbackProfiles = all;
+    memoryFallbackActivePid = pid;
+    const serialized = JSON.stringify(all);
+    const ls = getStorage("localStorage");
+    const ss = getStorage("sessionStorage");
+    if (!safeSetItem(ls, PROFILE_KEY, serialized)) {
+      safeSetItem(ss, PROFILE_KEY, serialized);
+    }
+    if (!safeSetItem(ls, ACTIVE_PROFILE_KEY, pid)) {
+      safeSetItem(ss, ACTIVE_PROFILE_KEY, pid);
+    }
     renderSavedProfilesPicker();
     return stored;
   }
@@ -2142,10 +2175,15 @@
   function removeProfile(pid) {
     const all = loadProfiles();
     delete all[pid];
-    localStorage.setItem(PROFILE_KEY, JSON.stringify(all));
-    if (localStorage.getItem(ACTIVE_PROFILE_KEY) === pid) {
-      localStorage.removeItem(ACTIVE_PROFILE_KEY);
-    }
+    memoryFallbackProfiles = all;
+    if (memoryFallbackActivePid === pid) memoryFallbackActivePid = "";
+    const serialized = JSON.stringify(all);
+    const ls = getStorage("localStorage");
+    const ss = getStorage("sessionStorage");
+    safeSetItem(ls, PROFILE_KEY, serialized);
+    safeSetItem(ss, PROFILE_KEY, serialized);
+    if (safeGetItem(ls, ACTIVE_PROFILE_KEY) === pid) safeRemoveItem(ls, ACTIVE_PROFILE_KEY);
+    if (safeGetItem(ss, ACTIVE_PROFILE_KEY) === pid) safeRemoveItem(ss, ACTIVE_PROFILE_KEY);
     renderSavedProfilesPicker();
   }
 
@@ -2495,28 +2533,13 @@
           }
           return "";
         };
-        const getStorage = (kind) => {
-          try { return window[kind] || null; } catch { return null; }
-        };
         const lsStore = getStorage("localStorage");
         const ssStore = getStorage("sessionStorage");
-        const safeGetItem = (store, key) => {
-          if (!store) return null;
-          try { return store.getItem(key); } catch { return null; }
-        };
-        const safeSetItem = (store, key, val) => {
-          if (!store) return false;
-          try { store.setItem(key, val); return true; } catch { return false; }
-        };
-        const safeRemoveItem = (store, key) => {
-          if (!store) return;
-          try { store.removeItem(key); } catch {}
-        };
         const withNamedLock = async (lockName, fn) => {
-          const runInTabMutex = async () => {
+          const runInTabMutex = async (usedWebLock) => {
             window.__a2aLockQueues = window.__a2aLockQueues || {};
             const prev = window.__a2aLockQueues[lockName] || Promise.resolve();
-            const run = prev.catch(() => {}).then(fn);
+            const run = prev.catch(() => {}).then(() => fn(usedWebLock));
             window.__a2aLockQueues[lockName] = run.catch(() => {});
             return await run;
           };
@@ -2534,34 +2557,59 @@
             try {
               return await lockReqFn(lockName, async () => {
                 fnStarted = true;
-                return await runInTabMutex();
+                return await runInTabMutex(true);
               });
             } catch (err) {
-              if (!fnStarted) return await runInTabMutex();
+              if (!fnStarted) return await runInTabMutex(false);
               throw err;
             }
           }
-          return await runInTabMutex();
+          return await runInTabMutex(false);
         };
         const pendingScope = `${displayName}\0${sharedKey}`;
         let persistentStore = ssStore;
         let entryKey = "";
-        const scrubLegacyScope = (store) => {
+        const scrubLegacyScope = (store, sHash = "", uHash = "") => {
           const rawLegacy = safeGetItem(store, legacyStoreKey);
           if (!rawLegacy) return;
           try {
             const parsed = JSON.parse(rawLegacy);
-            if (parsed && typeof parsed.scope === "string" && parsed.scope === pendingScope) {
+            if (!parsed || typeof parsed !== "object") return;
+            let changed = false;
+            if (typeof parsed.scope === "string" && parsed.scope === pendingScope) {
               safeRemoveItem(store, legacyStoreKey);
-            } else if (parsed && typeof parsed[pendingScope] === "string") {
+              return;
+            }
+            if (typeof parsed.scopeHash === "string" && ((sHash && parsed.scopeHash === sHash) || (uHash && parsed.scopeHash === uHash))) {
+              safeRemoveItem(store, legacyStoreKey);
+              return;
+            }
+            if (typeof parsed[pendingScope] === "string") {
               delete parsed[pendingScope];
+              changed = true;
+            }
+            if (parsed.byScopeHash && typeof parsed.byScopeHash === "object") {
+              if (sHash && Object.prototype.hasOwnProperty.call(parsed.byScopeHash, sHash)) {
+                delete parsed.byScopeHash[sHash];
+                changed = true;
+              }
+              if (uHash && Object.prototype.hasOwnProperty.call(parsed.byScopeHash, uHash)) {
+                delete parsed.byScopeHash[uHash];
+                changed = true;
+              }
+              if (Object.keys(parsed.byScopeHash).length === 0) {
+                delete parsed.byScopeHash;
+                changed = true;
+              }
+            }
+            if (changed) {
               if (Object.keys(parsed).length === 0) safeRemoveItem(store, legacyStoreKey);
               else safeSetItem(store, legacyStoreKey, JSON.stringify(parsed));
             }
           } catch {}
         };
         if (isInvite) {
-          await withNamedLock("a2a_pending_reg_lock_v1", async () => {
+          await withNamedLock("a2a_pending_reg_lock_v1", async (usedWebLock) => {
             window.__a2aPendingReg = window.__a2aPendingReg || {};
             let saltInLS = false;
             let salt = safeGetItem(lsStore, pendingPepperKey) || "";
@@ -2574,7 +2622,7 @@
               const buf = new Uint8Array(16);
               window.crypto.getRandomValues(buf);
               const candidateSalt = Array.from(buf).map(b => b.toString(16).padStart(2, "0")).join("");
-              if (safeSetItem(lsStore, pendingPepperKey, candidateSalt)) {
+              if (usedWebLock && safeSetItem(lsStore, pendingPepperKey, candidateSalt)) {
                 salt = candidateSalt;
                 saltInLS = true;
               } else {
@@ -2587,7 +2635,7 @@
             if (saltedHex) {
               scopeHash = saltedHex;
               unsaltedHash = await digestHex(pendingScope);
-              persistentStore = saltInLS ? lsStore : ssStore;
+              persistentStore = (saltInLS && usedWebLock) ? lsStore : ssStore;
             } else {
               scopeHash = `fnv_${fnv64Hex(`${salt}\0${pendingScope}`)}`;
               persistentStore = ssStore;
@@ -2642,21 +2690,13 @@
                     const sp = JSON.parse(ssLegacy);
                     if (sp && sp.byScopeHash && typeof sp.byScopeHash[scopeHash] === "string") {
                       idem = sp.byScopeHash[scopeHash];
-                      cleanupLegacy = () => {
-                        delete sp.byScopeHash[scopeHash];
-                        if (Object.keys(sp.byScopeHash).length === 0) {
-                          delete sp.byScopeHash;
-                        }
-                        if (Object.keys(sp).length === 0) safeRemoveItem(ssStore, legacyStoreKey);
-                        else safeSetItem(ssStore, legacyStoreKey, JSON.stringify(sp));
-                      };
+                      cleanupLegacy = () => scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
+                    } else if (sp && sp.byScopeHash && unsaltedHash && typeof sp.byScopeHash[unsaltedHash] === "string") {
+                      idem = sp.byScopeHash[unsaltedHash];
+                      cleanupLegacy = () => scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
                     } else if (sp && typeof sp[pendingScope] === "string") {
                       idem = sp[pendingScope];
-                      cleanupLegacy = () => {
-                        delete sp[pendingScope];
-                        if (Object.keys(sp).length === 0) safeRemoveItem(ssStore, legacyStoreKey);
-                        else safeSetItem(ssStore, legacyStoreKey, JSON.stringify(sp));
-                      };
+                      cleanupLegacy = () => scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
                     }
                   } catch {}
                 }
@@ -2673,8 +2713,11 @@
                 persisted = safeSetItem(ssStore, entryKey, idem);
                 if (persisted) persistentStore = ssStore;
               }
-              if (persisted && cleanupLegacy) cleanupLegacy();
-              if (persisted) scrubLegacyScope(ssStore);
+              if (persisted) {
+                if (cleanupLegacy) cleanupLegacy();
+                scrubLegacyScope(lsStore, scopeHash, unsaltedHash);
+                scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
+              }
             });
             setStatus("connect-status", "正在向 Hub 註冊瀏覽器工作台身分...");
             const data = await hubFetch("/hub/v1/agents/register", {
@@ -2698,17 +2741,21 @@
               canInvite: Boolean(ident.canInvite),
               note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
             });
-            resetChatURL();
-            setStatus("connect-status", "已成功連線！", "ok");
-            await connectWithSession(prof);
+            // Verify authenticated session with Hub before clearing recovery key so Hub locks has_authenticated = 1
+            await hubFetch(`/hub/v1/agents/${encodeURIComponent(ident.agentId)}`, {}, prof);
             try {
               await withNamedLock("a2a_pending_reg_lock_v1", async () => {
                 if (safeGetItem(persistentStore, entryKey) === idem) safeRemoveItem(persistentStore, entryKey);
                 if (safeGetItem(ssStore, entryKey) === idem) safeRemoveItem(ssStore, entryKey);
                 if (unsaltedHash) safeRemoveItem(lsStore, `${keyPrefix}${unsaltedHash}`);
+                scrubLegacyScope(lsStore, scopeHash, unsaltedHash);
+                scrubLegacyScope(ssStore, scopeHash, unsaltedHash);
               });
             } catch {}
             if (window.__a2aPendingReg && scopeHash) delete window.__a2aPendingReg[scopeHash];
+            await connectWithSession(prof);
+            resetChatURL();
+            setStatus("connect-status", "已成功連線！", "ok");
           });
         } else {
           await withNamedLock("a2a_pending_reg_lock_v1", async () => {
@@ -2738,9 +2785,9 @@
             canInvite: Boolean(ident.canInvite),
             note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
           });
+          await connectWithSession(prof);
           resetChatURL();
           setStatus("connect-status", "已成功連線！", "ok");
-          await connectWithSession(prof);
         }
       } else {
         const agentId = $("resume-agent-id").value.trim();
@@ -5234,7 +5281,7 @@
   renderSavedProfilesPicker();
   renderChatArea();
   const hasHashInvite = consumeHashInviteToken();
-  const activePid = localStorage.getItem(ACTIVE_PROFILE_KEY);
+  const activePid = safeGetLS(ACTIVE_PROFILE_KEY) || safeGetItem(getStorage("sessionStorage"), ACTIVE_PROFILE_KEY) || memoryFallbackActivePid;
   const profiles = loadProfiles();
   if (!hasHashInvite && activePid && profiles[activePid]) {
     detectPasskeyCapabilities().then(() => {
