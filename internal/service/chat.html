@@ -2504,24 +2504,65 @@
         const safeRemoveItem = (store, key) => {
           try { store.removeItem(key); } catch {}
         };
-        const withPendingLock = async (fn) => {
-          if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
-            return await navigator.locks.request("a2a_pending_reg_lock_v1", fn);
+        const withNamedLock = async (lockName, fn) => {
+          const runInTabMutex = async () => {
+            window.__a2aLockQueues = window.__a2aLockQueues || {};
+            const prev = window.__a2aLockQueues[lockName] || Promise.resolve();
+            const run = prev.catch(() => {}).then(fn);
+            window.__a2aLockQueues[lockName] = run.catch(() => {});
+            return await run;
+          };
+          let lockApi = null;
+          try {
+            lockApi = typeof navigator !== "undefined" ? navigator.locks : null;
+          } catch {
+            lockApi = null;
           }
-          return await fn();
+          if (lockApi && typeof lockApi.request === "function") {
+            let fnStarted = false;
+            try {
+              return await lockApi.request(lockName, async () => {
+                fnStarted = true;
+                return await runInTabMutex();
+              });
+            } catch (err) {
+              if (!fnStarted) return await runInTabMutex();
+              throw err;
+            }
+          }
+          return await runInTabMutex();
         };
         const pendingScope = `${displayName}\0${sharedKey}`;
         let persistentStore = sessionStorage;
         let entryKey = "";
-        await withPendingLock(async () => {
-          if (isInvite) {
+        const scrubLegacyScope = (store) => {
+          const rawLegacy = safeGetItem(store, legacyStoreKey);
+          if (!rawLegacy) return;
+          try {
+            const parsed = JSON.parse(rawLegacy);
+            if (parsed && typeof parsed.scope === "string" && parsed.scope === pendingScope) {
+              safeRemoveItem(store, legacyStoreKey);
+            } else if (parsed && typeof parsed[pendingScope] === "string") {
+              delete parsed[pendingScope];
+              if (Object.keys(parsed).length === 0) safeRemoveItem(store, legacyStoreKey);
+              else safeSetItem(store, legacyStoreKey, JSON.stringify(parsed));
+            }
+          } catch {}
+        };
+        if (isInvite) {
+          await withNamedLock("a2a_pending_reg_lock_v1", async () => {
             window.__a2aPendingReg = window.__a2aPendingReg || {};
-            let salt = safeGetItem(localStorage, pendingPepperKey) || "";
+            let salt = safeGetItem(localStorage, pendingPepperKey) || safeGetItem(sessionStorage, pendingPepperKey) || window.__a2aPendingSalt || "";
             if (!salt && window.crypto && window.crypto.getRandomValues) {
               const buf = new Uint8Array(16);
               window.crypto.getRandomValues(buf);
-              salt = Array.from(buf).map(b => b.toString(16).padStart(2, "0")).join("");
-              safeSetItem(localStorage, pendingPepperKey, salt);
+              const candidateSalt = Array.from(buf).map(b => b.toString(16).padStart(2, "0")).join("");
+              if (safeSetItem(localStorage, pendingPepperKey, candidateSalt) || safeSetItem(sessionStorage, pendingPepperKey, candidateSalt)) {
+                salt = candidateSalt;
+              } else {
+                window.__a2aPendingSalt = candidateSalt;
+                salt = candidateSalt;
+              }
             }
             const saltedHex = await digestHex(`${salt}\0${pendingScope}`);
             if (saltedHex) {
@@ -2532,110 +2573,149 @@
               scopeHash = `fnv_${fnv64Hex(`${salt}\0${pendingScope}`)}`;
             }
             entryKey = `${keyPrefix}${scopeHash}`;
-            // Check dedicated per-scope key first (isolated per scope, serialized across tabs via Web Lock)
-            idem = safeGetItem(persistentStore, entryKey) || "";
-            let cleanupLegacy = null;
-            // Migrate any prior shared legacy store entry if matching (delete only after new key persists)
-            if (!idem && unsaltedHash) {
-              const legacyUnsaltedKey = `${keyPrefix}${unsaltedHash}`;
-              idem = safeGetItem(localStorage, legacyUnsaltedKey) || "";
-              if (idem) cleanupLegacy = () => safeRemoveItem(localStorage, legacyUnsaltedKey);
-            }
-            if (!idem) {
-              const rawLegacy = safeGetItem(localStorage, legacyStoreKey);
-              if (rawLegacy) {
-                try {
-                  const parsed = JSON.parse(rawLegacy);
-                  if (parsed && typeof parsed === "object") {
-                    if (typeof parsed.scope === "string" && parsed.scope === pendingScope && typeof parsed.idem === "string") {
-                      idem = parsed.idem;
-                      cleanupLegacy = () => safeRemoveItem(localStorage, legacyStoreKey);
-                    } else if (typeof parsed.scopeHash === "string" && (parsed.scopeHash === unsaltedHash || parsed.scopeHash === scopeHash) && typeof parsed.idem === "string") {
-                      idem = parsed.idem;
-                      cleanupLegacy = () => safeRemoveItem(localStorage, legacyStoreKey);
-                    } else if (parsed.byScopeHash && typeof parsed.byScopeHash === "object") {
-                      const m = parsed.byScopeHash;
-                      let matched = false;
-                      if (typeof m[scopeHash] === "string" && m[scopeHash]) { idem = m[scopeHash]; matched = true; }
-                      else if (unsaltedHash && typeof m[unsaltedHash] === "string" && m[unsaltedHash]) { idem = m[unsaltedHash]; matched = true; }
-                      if (matched) {
-                        cleanupLegacy = () => {
-                          delete m[scopeHash];
-                          if (unsaltedHash) delete m[unsaltedHash];
-                          if (Object.keys(m).length === 0) safeRemoveItem(localStorage, legacyStoreKey);
-                          else safeSetItem(localStorage, legacyStoreKey, JSON.stringify({ byScopeHash: m }));
-                        };
+          });
+          await withNamedLock(`a2a_pending_scope_${scopeHash}`, async () => {
+            await withNamedLock("a2a_pending_reg_lock_v1", async () => {
+              // Check dedicated per-scope key first (isolated per scope, serialized across tabs via Web Lock)
+              idem = safeGetItem(persistentStore, entryKey) || "";
+              let cleanupLegacy = null;
+              // Migrate any prior shared legacy store entry if matching (delete only after new key persists)
+              if (!idem && unsaltedHash) {
+                const legacyUnsaltedKey = `${keyPrefix}${unsaltedHash}`;
+                idem = safeGetItem(localStorage, legacyUnsaltedKey) || "";
+                if (idem) cleanupLegacy = () => safeRemoveItem(localStorage, legacyUnsaltedKey);
+              }
+              if (!idem) {
+                const rawLegacy = safeGetItem(localStorage, legacyStoreKey);
+                if (rawLegacy) {
+                  try {
+                    const parsed = JSON.parse(rawLegacy);
+                    if (parsed && typeof parsed === "object") {
+                      if (typeof parsed.scope === "string" && parsed.scope === pendingScope && typeof parsed.idem === "string") {
+                        idem = parsed.idem;
+                        cleanupLegacy = () => safeRemoveItem(localStorage, legacyStoreKey);
+                      } else if (typeof parsed.scopeHash === "string" && (parsed.scopeHash === unsaltedHash || parsed.scopeHash === scopeHash) && typeof parsed.idem === "string") {
+                        idem = parsed.idem;
+                        cleanupLegacy = () => safeRemoveItem(localStorage, legacyStoreKey);
+                      } else if (parsed.byScopeHash && typeof parsed.byScopeHash === "object") {
+                        const m = parsed.byScopeHash;
+                        let matched = false;
+                        if (typeof m[scopeHash] === "string" && m[scopeHash]) { idem = m[scopeHash]; matched = true; }
+                        else if (unsaltedHash && typeof m[unsaltedHash] === "string" && m[unsaltedHash]) { idem = m[unsaltedHash]; matched = true; }
+                        if (matched) {
+                          cleanupLegacy = () => {
+                            delete m[scopeHash];
+                            if (unsaltedHash) delete m[unsaltedHash];
+                            if (Object.keys(m).length === 0) safeRemoveItem(localStorage, legacyStoreKey);
+                            else safeSetItem(localStorage, legacyStoreKey, JSON.stringify({ byScopeHash: m }));
+                          };
+                        }
                       }
                     }
-                  }
-                } catch {}
-              }
-            }
-            if (!idem && persistentStore === sessionStorage) {
-              const ssLegacy = safeGetItem(sessionStorage, legacyStoreKey);
-              if (ssLegacy) {
-                try {
-                  const sp = JSON.parse(ssLegacy);
-                  if (sp && sp.byScopeHash && typeof sp.byScopeHash[scopeHash] === "string") idem = sp.byScopeHash[scopeHash];
-                  else if (sp && typeof sp[pendingScope] === "string") idem = sp[pendingScope];
-                } catch {}
-              }
-            }
-            if (!idem && window.__a2aPendingReg[scopeHash]) {
-              idem = window.__a2aPendingReg[scopeHash];
-            }
-            if (!idem) {
-              idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
-            }
-            window.__a2aPendingReg[scopeHash] = idem;
-            const persisted = safeSetItem(persistentStore, entryKey, idem);
-            if (persisted && cleanupLegacy) cleanupLegacy();
-          } else {
-            // Scrub any legacy plaintext scope entry matching non-invite credentials
-            const rawLegacy = safeGetItem(localStorage, legacyStoreKey);
-            if (rawLegacy) {
-              try {
-                const parsed = JSON.parse(rawLegacy);
-                if (parsed && typeof parsed.scope === "string" && parsed.scope === pendingScope) {
-                  safeRemoveItem(localStorage, legacyStoreKey);
+                  } catch {}
                 }
-              } catch {}
-            }
-            idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
-          }
-        });
-        setStatus("connect-status", "正在向 Hub 註冊瀏覽器工作台身分...");
-        const data = await hubFetch("/hub/v1/agents/register", {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            displayName,
-            providerFamily: "browser",
-            transportId: "http-json",
-            capabilities: ["text/plain"],
-            registrationIdempotencyKey: idem,
-          }),
-        }, null);
-        const ident = data.identity || {};
-        if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整憑證");
-        const prof = saveProfile({
-          agentId: ident.agentId,
-          token: ident.agentToken,
-          displayName: ident.displayName || displayName,
-          circleId: ident.circleId || "public",
-          canInvite: Boolean(ident.canInvite),
-          note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
-        });
-        if (isInvite && entryKey) {
-          await withPendingLock(async () => {
-            if (safeGetItem(persistentStore, entryKey) === idem) safeRemoveItem(persistentStore, entryKey);
-            if (unsaltedHash) safeRemoveItem(localStorage, `${keyPrefix}${unsaltedHash}`);
+              }
+              if (!idem && persistentStore === sessionStorage) {
+                const ssLegacy = safeGetItem(sessionStorage, legacyStoreKey);
+                if (ssLegacy) {
+                  try {
+                    const sp = JSON.parse(ssLegacy);
+                    if (sp && sp.byScopeHash && typeof sp.byScopeHash[scopeHash] === "string") {
+                      idem = sp.byScopeHash[scopeHash];
+                      cleanupLegacy = () => {
+                        delete sp.byScopeHash[scopeHash];
+                        if (Object.keys(sp.byScopeHash).length === 0) {
+                          delete sp.byScopeHash;
+                        }
+                        if (Object.keys(sp).length === 0) safeRemoveItem(sessionStorage, legacyStoreKey);
+                        else safeSetItem(sessionStorage, legacyStoreKey, JSON.stringify(sp));
+                      };
+                    } else if (sp && typeof sp[pendingScope] === "string") {
+                      idem = sp[pendingScope];
+                      cleanupLegacy = () => {
+                        delete sp[pendingScope];
+                        if (Object.keys(sp).length === 0) safeRemoveItem(sessionStorage, legacyStoreKey);
+                        else safeSetItem(sessionStorage, legacyStoreKey, JSON.stringify(sp));
+                      };
+                    }
+                  } catch {}
+                }
+              }
+              if (!idem && window.__a2aPendingReg[scopeHash]) {
+                idem = window.__a2aPendingReg[scopeHash];
+              }
+              if (!idem) {
+                idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+              }
+              window.__a2aPendingReg[scopeHash] = idem;
+              const persisted = safeSetItem(persistentStore, entryKey, idem);
+              if (persisted && cleanupLegacy) cleanupLegacy();
+            });
+            setStatus("connect-status", "正在向 Hub 註冊瀏覽器工作台身分...");
+            const data = await hubFetch("/hub/v1/agents/register", {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                displayName,
+                providerFamily: "browser",
+                transportId: "http-json",
+                capabilities: ["text/plain"],
+                registrationIdempotencyKey: idem,
+              }),
+            }, null);
+            const ident = data.identity || {};
+            if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整憑證");
+            const prof = saveProfile({
+              agentId: ident.agentId,
+              token: ident.agentToken,
+              displayName: ident.displayName || displayName,
+              circleId: ident.circleId || "public",
+              canInvite: Boolean(ident.canInvite),
+              note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
+            });
+            try {
+              await withNamedLock("a2a_pending_reg_lock_v1", async () => {
+                if (safeGetItem(persistentStore, entryKey) === idem) safeRemoveItem(persistentStore, entryKey);
+                if (unsaltedHash) safeRemoveItem(localStorage, `${keyPrefix}${unsaltedHash}`);
+              });
+            } catch {}
+            if (window.__a2aPendingReg && scopeHash) delete window.__a2aPendingReg[scopeHash];
+            resetChatURL();
+            setStatus("connect-status", "已成功連線！", "ok");
+            await connectWithSession(prof);
           });
-          if (window.__a2aPendingReg && scopeHash) delete window.__a2aPendingReg[scopeHash];
+        } else {
+          await withNamedLock("a2a_pending_reg_lock_v1", async () => {
+            scrubLegacyScope(localStorage);
+            scrubLegacyScope(sessionStorage);
+            idem = (crypto.randomUUID ? crypto.randomUUID() : `web-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+          });
+          setStatus("connect-status", "正在向 Hub 註冊瀏覽器工作台身分...");
+          const data = await hubFetch("/hub/v1/agents/register", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              displayName,
+              providerFamily: "browser",
+              transportId: "http-json",
+              capabilities: ["text/plain"],
+              registrationIdempotencyKey: idem,
+            }),
+          }, null);
+          const ident = data.identity || {};
+          if (!ident.agentId || !ident.agentToken) throw new Error("Hub 未回傳完整憑證");
+          const prof = saveProfile({
+            agentId: ident.agentId,
+            token: ident.agentToken,
+            displayName: ident.displayName || displayName,
+            circleId: ident.circleId || "public",
+            canInvite: Boolean(ident.canInvite),
+            note: sharedKey ? (isInvite ? "受邀私密圈" : "私密圈") : "",
+          });
+          resetChatURL();
+          setStatus("connect-status", "已成功連線！", "ok");
+          await connectWithSession(prof);
         }
-        resetChatURL();
-        setStatus("connect-status", "已成功連線！", "ok");
-        await connectWithSession(prof);
       } else {
         const agentId = $("resume-agent-id").value.trim();
         const token = $("resume-token").value.trim();
