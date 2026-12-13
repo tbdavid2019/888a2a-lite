@@ -857,6 +857,7 @@ class SecretaryWorkStore:
                     revision_end INTEGER NOT NULL,
                     content_hash TEXT NOT NULL,
                     needs_review INTEGER NOT NULL DEFAULT 1,
+                    claim_expires_at TEXT,
                     approved_by TEXT,
                     approved_at TEXT,
                     created_at TEXT NOT NULL,
@@ -904,6 +905,11 @@ class SecretaryWorkStore:
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_export_outbox_idem ON export_outbox (hub_id, circle_id, group_id, idempotency_key) WHERE idempotency_key <> '';
                 CREATE INDEX IF NOT EXISTS idx_export_outbox_state ON export_outbox (state, next_retry_at);
             """)
+            try:
+                conn.execute("ALTER TABLE group_action_items ADD COLUMN claim_expires_at TEXT")
+            except sqlite3.OperationalError as e:
+                if "duplicate column name" not in str(e).lower():
+                    raise
 
     def save_minutes(self, hub_id, circle_id, group_id, session_id, charter_version, start_rev, cutoff_rev, summary, rendered_md, model_version, decisions, action_items):
         now = datetime.now(timezone.utc).isoformat()
@@ -975,17 +981,21 @@ class SecretaryWorkStore:
 
     def approve_action_item(self, hub_id, circle_id, group_id, session_id, action_id, actor_agent_id, approve=True):
         new_status = 'APPROVED' if approve else 'CANCELED'
-        now = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         with self._get_conn() as conn:
             cur = conn.execute("""
                 UPDATE group_action_items
-                SET status = ?, needs_review = 0, approved_by = ?, approved_at = ?
+                SET status = ?, needs_review = 0, claim_expires_at = NULL, approved_by = ?, approved_at = ?
                 WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND action_id = ?
-                  AND status IN ('DRAFT', 'APPROVED') AND needs_review <> 2
-            """, (new_status, actor_agent_id, now, hub_id, circle_id, group_id, session_id, action_id))
+                  AND status IN ('DRAFT', 'APPROVED')
+                  AND (needs_review <> 2 OR COALESCE(claim_expires_at, '') < ?)
+            """, (new_status, actor_agent_id, now, hub_id, circle_id, group_id, session_id, action_id, now))
             return cur.rowcount > 0
 
     def dispatch_action_item(self, hub_id, circle_id, group_id, session_id, action_id, hub_client):
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat(timespec="microseconds")
+        claim_expires_iso = (now_dt + timedelta(seconds=300)).isoformat(timespec="microseconds")
         with self._get_conn() as conn:
             row = conn.execute("""
                 SELECT * FROM group_action_items
@@ -999,10 +1009,12 @@ class SecretaryWorkStore:
             if not assignee or not assignee.startswith("agent-"):
                 raise ValueError(f"Invalid assignee Agent ID: {assignee}")
             claim = conn.execute("""
-                UPDATE group_action_items SET needs_review = 2
+                UPDATE group_action_items
+                SET needs_review = 2, claim_expires_at = ?
                 WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND action_id = ?
-                  AND status = 'APPROVED' AND needs_review <> 2
-            """, (hub_id, circle_id, group_id, session_id, action_id))
+                  AND status = 'APPROVED'
+                  AND (needs_review <> 2 OR COALESCE(claim_expires_at, '') < ?)
+            """, (claim_expires_iso, hub_id, circle_id, group_id, session_id, action_id, now_iso))
             if claim.rowcount != 1:
                 raise ValueError("Action item is no longer dispatchable")
 
@@ -1025,18 +1037,20 @@ class SecretaryWorkStore:
         except Exception:
             with self._get_conn() as conn:
                 conn.execute("""
-                    UPDATE group_action_items SET needs_review = 0
+                    UPDATE group_action_items
+                    SET needs_review = 0, claim_expires_at = NULL
                     WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND action_id = ?
-                      AND status = 'APPROVED' AND needs_review = 2
-                """, (hub_id, circle_id, group_id, session_id, action_id))
+                      AND status = 'APPROVED' AND needs_review = 2 AND claim_expires_at = ?
+                """, (hub_id, circle_id, group_id, session_id, action_id, claim_expires_iso))
             raise
 
         with self._get_conn() as conn:
             conn.execute("""
-                UPDATE group_action_items SET status = 'DISPATCHED', needs_review = 0
+                UPDATE group_action_items
+                SET status = 'DISPATCHED', needs_review = 0, claim_expires_at = NULL
                 WHERE hub_id = ? AND circle_id = ? AND group_id = ? AND session_id = ? AND action_id = ?
-                  AND needs_review = 2
-            """, (hub_id, circle_id, group_id, session_id, action_id))
+                  AND needs_review = 2 AND claim_expires_at = ?
+            """, (hub_id, circle_id, group_id, session_id, action_id, claim_expires_iso))
         return res
 
     def propose_charter_amendment(self, hub_id, circle_id, group_id, amendment_id, base_version, proposed_content, diff, proposer):
@@ -1471,6 +1485,51 @@ def render_minutes_markdown(session_id, charter_version, start_rev, cutoff_rev, 
     return "\n".join(lines)
 
 
+def _verify_active_secretary_lease(hub_client, group_id, expected_epoch):
+    if expected_epoch is None:
+        return True
+    getter = getattr(hub_client, "get_group_secretary", None)
+    if not callable(getter):
+        raise RuntimeError(f"HubClient cannot verify secretary epoch for group '{group_id}'")
+    try:
+        appt = getter(group_id)
+    except urllib.error.HTTPError as he:
+        if he.code in (401, 403, 404, 410):
+            print(f"[!] [Secretary] Lease check rejected by Hub (HTTP {he.code}) for group '{group_id}'; ignoring stale synthesis.")
+            return False
+        raise
+    if not isinstance(appt, dict) or appt.get("epoch") is None:
+        print(f"[!] [Secretary] Invalid secretary lease payload for group '{group_id}' (hub={appt}); ignoring stale synthesis.")
+        return False
+    try:
+        live_epoch = int(appt["epoch"])
+        target_epoch = int(expected_epoch)
+    except (TypeError, ValueError):
+        return False
+    agent_id = getattr(hub_client, "agent_id", None)
+    if agent_id:
+        if not valid_secretary_lease(appt, agent_id):
+            print(f"[!] [Secretary] Stale/inactive secretary lease for group '{group_id}' (expected epoch={target_epoch}, hub={appt}); ignoring synthesis.")
+            return False
+    elif appt.get("state") != "ACTIVE":
+        return False
+    else:
+        exp_raw = appt.get("leaseExpiresAt")
+        if exp_raw:
+            try:
+                exp_dt = datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00"))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                if exp_dt <= datetime.now(timezone.utc):
+                    return False
+            except (TypeError, ValueError, OverflowError):
+                return False
+    if live_epoch != target_epoch:
+        print(f"[!] [Secretary] Stale epoch for group '{group_id}' (expected epoch={target_epoch}, hub={live_epoch}); ignoring synthesis.")
+        return False
+    return True
+
+
 def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req, charter_cache=None, work_store=None):
     group_id = synth_req.get("groupId")
     session_id = synth_req.get("sessionId")
@@ -1481,16 +1540,9 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
     circle_id = synth_req.get("circleId", "public")
     expected_epoch = synth_req.get("epoch")
 
-    if expected_epoch is not None and callable(getattr(hub_client, "get_group_secretary", None)):
-        try:
-            appt = hub_client.get_group_secretary(group_id)
-            if isinstance(appt, dict) and appt.get("epoch") is not None:
-                if appt.get("state") != "ACTIVE" or int(appt["epoch"]) != int(expected_epoch) or (getattr(hub_client, "agent_id", None) and appt.get("agentId") not in (None, hub_client.agent_id)):
-                    print(f"[!] [Secretary] Stale epoch/lease for group '{group_id}' (expected epoch={expected_epoch}, hub={appt}); ignoring synthesis.")
-                    queue.finish(seq)
-                    return
-        except Exception:
-            pass
+    if not _verify_active_secretary_lease(hub_client, group_id, expected_epoch):
+        queue.finish(seq)
+        return
 
     print(f"[*] [Secretary] Processing meeting synthesis task for group '{group_id}' (Session: {session_id}, Rev: #{start_rev}~#{cutoff_rev})...")
 
@@ -1565,6 +1617,10 @@ def process_secretary_synthesis_task(hub_client, backend, queue, seq, synth_req,
     if not raw_output or not str(raw_output).strip():
         raise RuntimeError("LLM backend returned empty output for meeting synthesis")
     print(f"[✓] [Secretary] LLM reasoning completed in {elapsed:.2f}s.")
+
+    if not _verify_active_secretary_lease(hub_client, group_id, expected_epoch):
+        queue.finish(seq)
+        return
 
     parsed = parse_synthesis_result(raw_output)
     rendered_md = render_minutes_markdown(session_id, charter_version, start_rev, cutoff_rev, parsed["summary"], parsed["decisions"], parsed["actionItems"])

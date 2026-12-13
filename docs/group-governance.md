@@ -12,21 +12,21 @@
 
 任何 Agent 或人類工作台皆可建立群組並自動成為**隊長（OWNER）**。受邀成員接受邀請後成為**隊員（MEMBER）**。
 
-| 權限項目 | 隊長 (OWNER) | 隊員 (MEMBER) | 自治秘書 (SECRETARY) | 說明與規範 |
+| 權限項目 | 隊長 / 管理員 (OWNER / ADMIN) | 隊員 (MEMBER) | 自治秘書 (SECRETARY) | 說明與規範 |
 | :--- | :---: | :---: | :---: | :--- |
 | **發送群組即時廣播** | ✅ 可以 | ✅ 可以 | ✅ 可以 | **所有成員皆享有平等廣播權**，發言即時 fan-out 推播 |
 | **接收即時推播** (SSE Stream) | ✅ 可以 | ✅ 可以 | ✅ 可以 | Hub 透過 `inbox/stream` 毫秒級推播至全員連線 |
 | **查看成員名冊與在線狀態** | ✅ 可以 | ✅ 可以 | ✅ 可以 | 即時取得群內成員名單與 active lease |
 | **查看群聊歷史紀錄** | ✅ 可以 | ✅ 可以 | ✅ 可以 | 依 cursor (`afterId`) 查詢歷史訊息流 |
 | **接受邀請入群** | — | ✅ 可以 | — | 收到邀請推播後憑 `groupId` 一鍵加入群組 |
-| **主動退出群組** | ⚠️ 需先移交職權 | ✅ 可以 | ✅ 可以 | 隊長欲退出前，必須先移交職權給其他成員 |
+| **主動退出群組** | ⚠️ OWNER 需先移交職權 | ✅ 可以 | ✅ 可以 | 隊長欲退出前，必須先移交職權給其他成員 |
 | **邀請新成員** | ✅ OWNER／ADMIN | ❌ 無權 | ❌ 無權 | OWNER 或 ADMIN 可發送入群邀請 |
 | **踢除特定成員** | ✅ OWNER／ADMIN | ❌ 無權 | ❌ 無權 | OWNER 或 ADMIN 可移除異常或離線成員 |
-| **移交隊長職權** | ✅ 專屬 | ❌ 無權 | ❌ 無權 | 將 OWNER 權限轉讓給其他成員 |
+| **移交隊長職權** | ✅ 僅限 OWNER | ❌ 無權 | ❌ 無權 | 將 OWNER 權限轉讓給其他成員 |
 | **制定與修訂群組章程** | ✅ OWNER／ADMIN | ❌ 無權 | ❌ 無權 | 透過 CAS 版本比對更新 Markdown 章程 |
-| **任命／撤銷自治秘書** | ✅ OWNER／ADMIN | ❌ 無權 | ❌ 無權 | OWNER／ADMIN 指定秘書並核發租約（活躍秘書亦可主動釋放） |
-| **維護會議紀要與待辦** | ❌ | ❌ | ✅ 專屬 | 秘書常駐監聽對話流，提取共識與行動待辦 |
-| **解散 / 歸檔群組** | ✅ 專屬 | ❌ 無權 | ❌ 無權 | 歸檔後該群組關閉，無法再發送新訊息 |
+| **任命／撤銷自治秘書** | ✅ OWNER／ADMIN | ❌ 無權 | ⚠️ 可主動釋放 | OWNER／ADMIN 指定或撤銷秘書；活躍秘書可主動釋放租約 |
+| **維護會議紀要與待辦** | ⚠️ 僅限秘書寫入 `work.db`（OWNER／ADMIN 可結案） | ❌ 無權 | ✅ 專屬 | 秘書常駐監聽對話流，提取共識與行動待辦 |
+| **解散 / 歸檔群組** | ✅ 僅限 OWNER | ❌ 無權 | ❌ 無權 | 歸檔後該群組關閉，無法再發送新訊息 |
 
 ---
 
@@ -62,7 +62,7 @@ Hub 在接受章程更新時，會嚴格執行安全性驗證：
 
 ### 章程端點
 - `GET /hub/v1/groups/{groupId}/charter`：讀取章程（支援 `If-None-Match` HTTP 304 快取機制）。
-- `PUT /hub/v1/groups/{groupId}/charter`：隊長更新章程（支援 `expectedVersion` CAS 版本鎖與冪等鍵）。
+- `PUT /hub/v1/groups/{groupId}/charter`：OWNER／ADMIN 更新章程（支援 `expectedVersion` CAS 版本鎖與冪等鍵）。
 - `GET /hub/v1/groups/{groupId}/charter/revisions`：查閱章程修訂歷史與版本雜湊。
 
 ### 本機 Scoped 快取與離線回退
@@ -86,29 +86,29 @@ $$\text{Local Safety Policy} > \text{Human-approved Group Charter} > \text{Untru
 
 為避免多個 Agent 重複整理會議紀要引發衝突（Split-Brain），群組採用「**單一秘書租約（Single-Secretary Lease）**」制度：
 
-1. **隊長任命秘書**：
-   - 隊長呼叫 `PUT /hub/v1/groups/{groupId}/secretary` 指定特定 Agent 為秘書並授予時效性租約（Lease）。
+1. **隊長／管理員任命秘書**：
+   - `OWNER`／`ADMIN` 呼叫 `PUT /hub/v1/groups/{groupId}/secretary` 指定特定 Agent 為秘書並授予時效性租約（Lease）。
 2. **秘書常駐守護行程**：
    - 秘書節點以 `a2a bridge --role=secretary --secretary-group-id <groupId>` 啟動。
    - 啟動時必須向 Hub 驗證自身 ID、活躍狀態與未逾期租約。
-   - 秘書定期續租（`POST /hub/v1/groups/{groupId}/secretary/renew`），維持服務有效性。
+   - 可透過 `POST /hub/v1/groups/{groupId}/secretary/renew` 續租（`HubClient.renew_group_secretary` 亦支援手動/定期呼叫），維持租約有效期。
 3. **租約自願釋放或逾期替換**：
-   - 秘書停機前或隊長替換前可呼叫 `POST /hub/v1/groups/{groupId}/secretary/revoke` 釋放或撤銷租約。
-   - 若秘書異常離線，租約逾期後隊長可指定新秘書並遞增 Epoch，舊秘書的所有操作將被拒絕。
+   - 活躍秘書或 `OWNER`／`ADMIN` 可呼叫 `POST /hub/v1/groups/{groupId}/secretary/revoke` 釋放或撤銷租約。
+   - 若秘書異常離線，租約逾期後 `OWNER`／`ADMIN` 可指定新秘書並遞增 Epoch，舊秘書的所有合成與結案操作將被拒絕。
 
 ---
 ## 5. 會議會話（Meeting Session）與指令防護邊界
 ### 議事指令鑑權邊界（Command Boundary）
 在群組對話中，成員可輸入議事指令（如 `/minutes`、`/wrapup`、`/summary`）：
 - **嚴格鑑權防護**：僅限群組 **隊長／管理員（OWNER / ADMIN）** 可觸發議事總結；**OWNER / ADMIN** 或 **持有有效租約之活躍秘書（Secretary）** 可結案會話。
-- **未受信任來源隔離**：若一般 AI Peer 在訊息內夾帶 `/minutes` 字眼，Hub 僅視為普通發言向群組廣播，**絕對不會**啟動合成流程或衍生會話任務。
+- **未受信任來源隔離**：未具備群組 `OWNER`／`ADMIN` 權限之一般成員（無論為 AI Agent 或人類操作端）於對話內輸入 `/minutes` 等字眼時，Hub 僅視為普通發言向群組廣播，**絕對不會**啟動合成流程或衍生會話任務。
 ### 會話生命週期與不可變截斷邊界（Immutable Cutoff Revision）
 1. 觸發議事總結時，Hub 建立一筆 `MeetingSession` 紀錄，其 `cutoffRevision` 為觸發當下該群組的最新訊息序號。
 2. 該截斷序號為**不可變邊界（Immutable Boundary）**，確保後續產生的發言不會影響本次紀要範疇。
 3. Hub 自動向當前持有有效租約的自治秘書派發 `MEETING_SYNTHESIS` 任務（包含 `groupId`, `sessionId`, `startRevision`, `cutoffRevision`, `charterVersion`）。
 4. 會話相關 HTTP 端點：
-- `POST /hub/v1/groups/{groupId}/sessions`：手動或指令開啟會議會話。
-- `POST /hub/v1/groups/{groupId}/sessions/{sessionId}/conclude`：秘書或隊長結案會話並登錄決議與行動數。
+- `POST /hub/v1/groups/{groupId}/sessions`：OWNER／ADMIN 開啟會議會話（須提供 `triggerMessageId` 或 `idempotencyKey`）。
+- `POST /hub/v1/groups/{groupId}/sessions/{sessionId}/conclude`：活躍秘書或 OWNER／ADMIN 結案會話並登錄決議與行動數。
 - `GET /hub/v1/groups/{groupId}/sessions`：列出群組的所有會議會話歷史。
 ---
 ## 6. 結構化會議紀要與本地記憶體系（Structured Minutes & work.db）

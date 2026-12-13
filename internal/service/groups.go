@@ -306,26 +306,49 @@ func (service *Service) AcceptInvitation(ctx context.Context, agentID, token str
 	if _, err := service.AuthenticateAgent(ctx, agentID, token); err != nil {
 		return hub.GroupMember{}, err
 	}
-	now := service.now().UTC()
-	var member hub.GroupMember
+	var (
+		member hub.GroupMember
+		now    time.Time
+	)
 	err := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
-		if pol, polErr := tx.Policy().GetPolicy(ctx); errors.Is(polErr, store.ErrNotFound) {
-			if saveErr := tx.Policy().SavePolicy(ctx, service.policyFromConfig()); saveErr != nil {
-				return saveErr
+		now = service.now().UTC()
+		inv, invFindErr := tx.Groups().FindInvitation(ctx, invitationID)
+		if invFindErr == nil && inv.InviteeAgentID == agentID && inv.State == hub.InvitationPending {
+			if pol, polErr := tx.Policy().GetPolicy(ctx); errors.Is(polErr, store.ErrNotFound) {
+				if saveErr := tx.Policy().SavePolicy(ctx, service.policyFromConfig()); saveErr != nil {
+					return saveErr
+				}
+			} else if polErr != nil {
+				return polErr
+			} else if pol.MaxGroupMembers != service.maxGroupMembers() {
+				pol.MaxGroupMembers = service.maxGroupMembers()
+				if saveErr := tx.Policy().SavePolicy(ctx, pol); saveErr != nil {
+					return saveErr
+				}
 			}
-		} else if polErr != nil {
-			return polErr
-		} else if pol.MaxGroupMembers != service.maxGroupMembers() {
-			pol.MaxGroupMembers = service.maxGroupMembers()
-			if saveErr := tx.Policy().SavePolicy(ctx, pol); saveErr != nil {
-				return saveErr
-			}
+		} else if invFindErr != nil && !errors.Is(invFindErr, store.ErrNotFound) {
+			return invFindErr
 		}
 		var acceptErr error
 		member, acceptErr = tx.Groups().AcceptInvitation(ctx, invitationID, agentID, now)
 		if errors.Is(acceptErr, store.ErrInvalidState) {
-			if inv, findErr := tx.Groups().FindInvitation(ctx, invitationID); findErr == nil && inv.State == hub.InvitationPending && inv.InviteeAgentID == agentID && inv.ExpiresAt.After(now) {
-				if members, listErr := tx.Groups().ListMembers(ctx, inv.GroupID); listErr == nil && len(members) >= service.maxGroupMembers() {
+			inv, findErr := tx.Groups().FindInvitation(ctx, invitationID)
+			if findErr != nil && !errors.Is(findErr, store.ErrNotFound) {
+				return findErr
+			}
+			if findErr == nil && inv.State == hub.InvitationPending && inv.InviteeAgentID == agentID && inv.ExpiresAt.After(now) {
+				grp, gErr := tx.Groups().FindGroup(ctx, inv.GroupID)
+				if gErr != nil && !errors.Is(gErr, store.ErrNotFound) {
+					return gErr
+				}
+				if gErr == nil && !grp.IsActive() {
+					return acceptErr
+				}
+				members, listErr := tx.Groups().ListMembers(ctx, inv.GroupID)
+				if listErr != nil {
+					return listErr
+				}
+				if len(members) >= service.maxGroupMembers() {
 					return ErrGroupLimit
 				}
 			}
@@ -650,6 +673,24 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 	)
 	txErr := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
 		now = service.now().UTC()
+		curActor, actorErr := tx.Groups().FindMember(ctx, groupID, agentID)
+		if actorErr != nil {
+			if errors.Is(actorErr, store.ErrNotFound) {
+				return ErrForbidden
+			}
+			return actorErr
+		}
+		curAgent, agentErr := tx.Agents().FindAgent(ctx, agentID)
+		if agentErr != nil {
+			if errors.Is(agentErr, store.ErrNotFound) {
+				return ErrForbidden
+			}
+			return agentErr
+		}
+		if !curActor.IsActive() || curAgent.RevokedAt != nil || !curAgent.ExpiresAt.After(now) || !isAuthorizedMeetingTrigger(curActor, curAgent) {
+			return ErrForbidden
+		}
+		actor = curActor
 		if triggerMessageID != "" {
 			if existing, findErr := tx.MeetingSessions().FindMeetingSessionByTrigger(ctx, service.config.HubID, actor.CircleID, groupID, triggerMessageID); findErr == nil {
 				createdSession = existing
@@ -794,11 +835,33 @@ func (service *Service) ConcludeMeetingSession(ctx context.Context, agentID, tok
 		return hub.MeetingSession{}, err
 	}
 	var (
-		session hub.MeetingSession
-		now     time.Time
+		session          hub.MeetingSession
+		now              time.Time
+		alreadyConcluded bool
 	)
 	txErr := service.store.WithTransaction(ctx, func(tx store.TxStore) error {
 		now = service.now().UTC()
+		curMember, memErr := tx.Groups().FindMember(ctx, groupID, agentID)
+		if memErr != nil {
+			if errors.Is(memErr, store.ErrNotFound) {
+				return ErrForbidden
+			}
+			return memErr
+		}
+		if !curMember.IsActive() {
+			return ErrForbidden
+		}
+		curAgent, agErr := tx.Agents().FindAgent(ctx, agentID)
+		if agErr != nil {
+			if errors.Is(agErr, store.ErrNotFound) {
+				return ErrForbidden
+			}
+			return agErr
+		}
+		if curAgent.RevokedAt != nil || !curAgent.ExpiresAt.After(now) {
+			return ErrForbidden
+		}
+		member = curMember
 		var getErr error
 		session, getErr = tx.MeetingSessions().GetMeetingSession(ctx, service.config.HubID, member.CircleID, sessionID)
 		if getErr != nil {
@@ -813,10 +876,20 @@ func (service *Service) ConcludeMeetingSession(ctx context.Context, agentID, tok
 				return ErrForbidden
 			}
 		}
+		if session.State == hub.MeetingSessionConcluded {
+			alreadyConcluded = true
+			return nil
+		}
+		if session.State != hub.MeetingSessionOpen && session.State != hub.MeetingSessionSynthesizing {
+			return fmt.Errorf("%w: meeting session in state %s cannot be concluded", store.ErrInvalidState, session.State)
+		}
 		return tx.MeetingSessions().UpdateMeetingSessionState(ctx, service.config.HubID, member.CircleID, sessionID, session.State, hub.MeetingSessionConcluded, &now)
 	})
 	if txErr != nil {
 		return hub.MeetingSession{}, txErr
+	}
+	if alreadyConcluded {
+		return session, nil
 	}
 	session.State = hub.MeetingSessionConcluded
 	session.ConcludedAt = &now

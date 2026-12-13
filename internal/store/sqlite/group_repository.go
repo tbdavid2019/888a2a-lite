@@ -414,22 +414,34 @@ func (repository *Repository) AcceptInvitation(ctx context.Context, id uint64, a
 		}
 		maxMembers := 32
 		var policyMax int
-		if err := tx.executor().QueryRowContext(ctx, `SELECT max_group_members FROM hub_policy WHERE hub_id = ?`, invitation.HubID).Scan(&policyMax); err == nil && policyMax > 0 && policyMax < maxMembers {
+		if err := tx.executor().QueryRowContext(ctx, `SELECT max_group_members FROM hub_policy WHERE hub_id = ?`, invitation.HubID).Scan(&policyMax); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		} else if policyMax > 0 {
 			maxMembers = policyMax
 		}
-		var activeCount int
-		if err := tx.executor().QueryRowContext(ctx, `SELECT count(*) FROM group_member WHERE group_id = ? AND state = 'ACTIVE'`, invitation.GroupID).Scan(&activeCount); err != nil {
-			return err
+		existingMember, existingErr := tx.FindMember(ctx, invitation.GroupID, agentID)
+		if existingErr != nil && !errors.Is(existingErr, store.ErrNotFound) {
+			return existingErr
 		}
-		if activeCount >= maxMembers {
-			return store.ErrInvalidState
+		alreadyActive := existingErr == nil && existingMember.IsActive()
+		if !alreadyActive {
+			var activeCount int
+			if err := tx.executor().QueryRowContext(ctx, `SELECT count(*) FROM group_member WHERE group_id = ? AND state = 'ACTIVE'`, invitation.GroupID).Scan(&activeCount); err != nil {
+				return err
+			}
+			if activeCount >= maxMembers {
+				return store.ErrInvalidState
+			}
 		}
 		_, err = tx.executor().ExecContext(ctx, `
 INSERT INTO group_member (hub_id, group_id, agent_id, circle_id, role, state, joined_at, left_at, removed_at)
 VALUES (?, ?, ?, ?, 'MEMBER', 'ACTIVE', ?, NULL, NULL)
 ON CONFLICT (hub_id, group_id, agent_id) DO UPDATE SET
-    role = 'MEMBER', state = 'ACTIVE', joined_at = excluded.joined_at,
-			left_at = NULL, removed_at = NULL`, invitation.HubID, invitation.GroupID, agentID, invitation.CircleID, formatTime(acceptedAt))
+    role = CASE WHEN group_member.state = 'ACTIVE' THEN group_member.role ELSE 'MEMBER' END,
+    state = 'ACTIVE', joined_at = excluded.joined_at,
+    left_at = NULL, removed_at = NULL`, invitation.HubID, invitation.GroupID, agentID, invitation.CircleID, formatTime(acceptedAt))
 		if err != nil {
 			return err
 		}

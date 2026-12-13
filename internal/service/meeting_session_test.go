@@ -39,7 +39,8 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 		MaxGroupHistoryPage:   10,
 		RegistrationPerMinute: 20,
 	}
-	handler := NewHTTPServer(New(sqlite.NewRepository(database), cfg)).Handler()
+	repo := sqlite.NewRepository(database)
+	handler := NewHTTPServer(New(repo, cfg)).Handler()
 
 	register := func(name, key string) registeredTestAgent {
 		payload := map[string]any{
@@ -259,5 +260,40 @@ func TestMeetingSessionTriggerAuthorizationAndIdempotency(t *testing.T) {
 	ownerConclude := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions/"+session2.SessionID+"/conclude", owner.ID, owner.Token, map[string]any{"decisions": 1, "actions": 1})
 	if ownerConclude.Code != http.StatusOK {
 		t.Fatalf("owner conclude session2 failed: %d/%s", ownerConclude.Code, ownerConclude.Body.String())
+	}
+	var concluded2 hub.MeetingSession
+	decodeResponse(t, ownerConclude, &concluded2)
+
+	// 11. Repeating conclude on an already CONCLUDED session is idempotent and preserves ConcludedAt
+	ownerReConclude := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions/"+session2.SessionID+"/conclude", owner.ID, owner.Token, map[string]any{"decisions": 9, "actions": 9})
+	if ownerReConclude.Code != http.StatusOK {
+		t.Fatalf("repeat conclude should return 200 OK, got %d/%s", ownerReConclude.Code, ownerReConclude.Body.String())
+	}
+	var reConcluded hub.MeetingSession
+	decodeResponse(t, ownerReConclude, &reConcluded)
+	if reConcluded.State != hub.MeetingSessionConcluded || reConcluded.ConcludedAt == nil || !reConcluded.ConcludedAt.Equal(*concluded2.ConcludedAt) {
+		t.Fatalf("expected idempotent CONCLUDED preserving ConcludedAt=%v, got %+v", concluded2.ConcludedAt, reConcluded)
+	}
+
+	// 12. Concluding a CANCELLED session is rejected with 409 Conflict
+	_, isNewCancelled, err := repo.CreateMeetingSession(ctx, hub.MeetingSession{
+		HubID:          cfg.HubID,
+		CircleID:       owner.CircleID,
+		GroupID:        group.GroupID,
+		SessionID:      "sess-cancelled-1",
+		StartRevision:  1,
+		CutoffRevision: 1,
+		TriggeredBy:    owner.ID,
+		CharterVersion: 1,
+		State:          hub.MeetingSessionCancelled,
+		SynthesisJobID: "job-cancelled-1",
+		CreatedAt:      time.Now().UTC(),
+	})
+	if err != nil || !isNewCancelled {
+		t.Fatalf("create cancelled session failed: isNew=%v err=%v", isNewCancelled, err)
+	}
+	cancelConclude := doJSON(t, handler, http.MethodPost, "/hub/v1/groups/"+group.GroupID+"/sessions/sess-cancelled-1/conclude", owner.ID, owner.Token, map[string]any{"decisions": 0, "actions": 0})
+	if cancelConclude.Code != http.StatusConflict {
+		t.Fatalf("concluding CANCELLED session should return 409 Conflict, got %d/%s", cancelConclude.Code, cancelConclude.Body.String())
 	}
 }

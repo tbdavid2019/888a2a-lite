@@ -2565,19 +2565,19 @@
       if (gmSelf) {
         const gmNum = Number(gmSelf[1]);
         const ownTs = Number.isFinite(incomingEntry._sortTs) ? incomingEntry._sortTs : (Date.parse(incomingEntry?.createdAt || "") || 0);
-        let floorTs = ownTs;
-        let ceilTs = Infinity;
+        let maxLowerGmTs = 0;
+        let minHigherGmTs = Infinity;
         list.forEach((m) => {
           const mm = /^gm:(\d+)$/.exec(String(m?.dedupKey || ""));
           if (!mm) return;
           const mNum = Number(mm[1]);
           const mTs = Number.isFinite(m._sortTs) ? m._sortTs : (Date.parse(m?.createdAt || "") || 0);
-          if (mNum < gmNum && mTs > floorTs) floorTs = mTs;
-          if (mNum > gmNum && mTs < ceilTs) ceilTs = mTs;
+          if (mNum < gmNum && mTs > maxLowerGmTs) maxLowerGmTs = mTs;
+          if (mNum > gmNum && mTs < minHigherGmTs) minHigherGmTs = mTs;
         });
-        let targetTs = floorTs;
-        if (Number.isFinite(ceilTs) && targetTs > ceilTs && ceilTs >= floorTs) {
-          targetTs = ceilTs;
+        let targetTs = Math.max(ownTs, maxLowerGmTs);
+        if (Number.isFinite(minHigherGmTs) && targetTs > minHigherGmTs) {
+          targetTs = Math.max(maxLowerGmTs, minHigherGmTs);
         }
         if (targetTs !== ownTs) incomingEntry = { ...incomingEntry, _sortTs: targetTs };
       }
@@ -5902,7 +5902,7 @@
           profileId: prof.profileId,
           note: ident.circleId && ident.circleId !== "public" ? "Passkey 私密圈" : "Passkey",
           _persisted: prof._persisted,
-          _durablyShared: prof._durablyShared,
+          _durablyShared: false,
           _allowLS: false,
         }
       : prof;
