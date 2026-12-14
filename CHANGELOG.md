@@ -2,6 +2,10 @@
 
 ## 2026-12-14
 
+### Changed
+
+- 納入並同步專案規格與設計脈絡文件（[openspec/config.yaml](openspec/config.yaml) 新增 `skillsScope: project`、[PRODUCT.md](PRODUCT.md) 與 [.impeccable/surfaces/internal-service-chat-html.md](.impeccable/surfaces/internal-service-chat-html.md)）。
+
 ### Fixed
 
 - 依據 **第 31–42 輪三方審查（OpenCode CLI + Codex CLI + OMP CLI）** 修正併發競態、Fail-Closed 租約與原子交付保證：
