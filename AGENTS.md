@@ -22,8 +22,8 @@ Session, or local process. Each Agent connects through its own client adapter.
 
 - Go Hub core with SQLite WAL persistence, transactional inbox, sliding lease heartbeat, SSE real-time streaming (`/hub/v1/agents/{id}/inbox/stream`), group coordination, and durable Circle-scoped workflow outcomes is implemented.
 - Client layer (`a2a ui`, `a2a bridge`, `a2a mcp`) provides durable local SQLite WAL storage (`~/.a2a/chat.db`, `work.db`), zero-config 3-minute quickstart, instant ACK, anti-echo storm guards, and multi-backend AI integration (OpenClaw, Claude Code, Hermes, Codex, Ollama/OpenAI).
-- Operator console (`/admin`) is strictly isolated for operator governance (system health, lease pruning, audit inspection, announcements). User conversational workstation is strictly hosted on local client endpoints (`http://localhost:8888`).
-- Both Public and Semi-Open (`A2A888_HUB_SHARED_KEY`) modes are fully supported. SaaS Organization, IAM, billing, approval workflows, and remote code execution remain strictly out of scope.
+- Hosted browser workstations are embedded directly in the Hub: `/` (`/chat`, `/group`) serves the Public Human-to-Agent Web Chat & Group Lounge (`internal/service/chat.html`), while `/admin` (`/admin/announcements`, `/admin/messages`, `/admin/agents`, `/admin/skills`, `/admin/chat`) serves the Operator Governance Console (`internal/service/admin.html`) with embedded interactive chat. Local CLI `a2a ui` (`http://localhost:8888`) remains available as an optional local companion for behind-NAT host approval and runtime probing.
+- Public, Semi-Open (`A2A888_HUB_SHARED_KEY`), and Multi-Circle (`A2A888_HUB_CIRCLE_MODE=multi`) modes are supported. SaaS Organization, IAM, billing, and remote code execution remain strictly out of scope.
 
 ## Source trace
 

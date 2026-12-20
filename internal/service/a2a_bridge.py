@@ -1345,7 +1345,8 @@ class SecretaryWorkStore:
                     remote_id = path
                     success = True
                 elif provider == "WEBHOOK":
-                    webhook_url = os.getenv("A2A_EXPORT_WEBHOOK_URL", "").strip()
+                    env_webhook_url = os.getenv("A2A_EXPORT_WEBHOOK_URL", "").strip()
+                    webhook_url = env_webhook_url
                     webhook_secret = os.getenv("A2A_EXPORT_WEBHOOK_SECRET", "").strip() or None
                     if not webhook_url:
                         try:
@@ -1353,6 +1354,8 @@ class SecretaryWorkStore:
                             webhook_url = data.get("url") or data.get("destination")
                         except Exception:
                             pass
+                        # Never attach the configured HMAC secret to untrusted payload-supplied URLs.
+                        webhook_secret = None
                     if not webhook_url:
                         raise ValueError("No destination webhook URL configured")
                     payload_data = json.loads(payload) if (payload.strip().startswith("{") and payload.strip().endswith("}")) else {"content": payload}
@@ -1422,10 +1425,15 @@ def redact_secrets(text):
     if not isinstance(text, str):
         return ""
     redacted = text
-    redacted = re.sub(r"(Bearer\s+)[A-Za-z0-9_\-\.]{12,}", r"\1[REDACTED_TOKEN]", redacted, flags=re.IGNORECASE)
-    redacted = re.sub(r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|private[_-]?key)\b\s*[:=]\s*['\"]?[A-Za-z0-9_\-\.]{8,}['\"]?", r"\1: [REDACTED]", redacted)
+    redacted = re.sub(r"(Bearer\s+)[A-Za-z0-9_\-\.+/=]{12,}", r"\1[REDACTED_TOKEN]", redacted, flags=re.IGNORECASE)
+    redacted = re.sub(r"(?i)(['\"]?\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|private[_-]?key)\b['\"]?\s*[:=]\s*)['\"]?[A-Za-z0-9_\-\.+/=]{8,}['\"]?", r"\1[REDACTED]", redacted)
+    redacted = re.sub(r"\b(a2a_inv_[A-Za-z0-9_-]{8,})\b", r"[REDACTED_INVITE_TOKEN]", redacted)
     redacted = re.sub(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b", r"[REDACTED_GITHUB_TOKEN]", redacted)
-    redacted = re.sub(r"\b(sk-[A-Za-z0-9]{20,})\b", r"[REDACTED_API_KEY]", redacted)
+    redacted = re.sub(r"\b(sk-[A-Za-z0-9_-]{20,})\b", r"[REDACTED_API_KEY]", redacted)
+    redacted = re.sub(r"\b(AIzaSy[A-Za-z0-9_-]{20,})\b", r"[REDACTED_API_KEY]", redacted)
+    redacted = re.sub(r"\b(gsk_[A-Za-z0-9_-]{20,})\b", r"[REDACTED_API_KEY]", redacted)
+    redacted = re.sub(r"\b(AKIA[0-9A-Z]{16})\b", r"[REDACTED_AWS_KEY]", redacted)
+    redacted = re.sub(r"\b(xox[baprs]-[A-Za-z0-9-]{10,})\b", r"[REDACTED_SLACK_TOKEN]", redacted)
     redacted = re.sub(r"-----BEGIN [A-Z ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----", r"[REDACTED_PRIVATE_KEY]", redacted)
     return redacted
 
@@ -6720,6 +6728,8 @@ class LocalUIHandler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if not self._validate_local_host():
+            return
         parsed = urllib.parse.urlparse(self.path)
         is_spa_route = (
             parsed.path in ("/", "/index.html", "/runtimes", "/chat", "/group", "/groups")
@@ -6732,6 +6742,8 @@ class LocalUIHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Length", str(len(content)))
             self.end_headers()
             self.wfile.write(content)
@@ -6741,21 +6753,10 @@ class LocalUIHandler(http.server.BaseHTTPRequestHandler):
                 "displayName": self.server.user_name,
                 "hubUrl": self.server.hub_client.hub_url,
             }
-            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._write_json(200, data)
         elif parsed.path == "/api/runtimes":
             data = {"runtimes": detect_runtimes(self.server.active_backend, self.server.desired_backend, self.server.runtime_config.custom), "configStatus": "invalid" if self.server.runtime_config.error else "ok"}
-            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._write_json(200, data)
         elif parsed.path == "/api/skills":
             try:
                 self.server.skill_cache.sync_from_hub()
@@ -7148,7 +7149,7 @@ class LocalUIHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
-    def _validate_local_mutation(self):
+    def _validate_local_host(self):
         host = self.headers.get("Host", "")
         try:
             host_url = urllib.parse.urlsplit("//" + host)
@@ -7157,6 +7158,11 @@ class LocalUIHandler(http.server.BaseHTTPRequestHandler):
             valid_host = False
         if not valid_host:
             self._write_local_error(400, "invalid local host")
+            return False
+        return True
+
+    def _validate_local_mutation(self):
+        if not self._validate_local_host():
             return False
         for header_name in ("Origin", "Referer"):
             value = self.headers.get(header_name)

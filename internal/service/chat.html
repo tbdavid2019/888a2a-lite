@@ -6,7 +6,6 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#146c94" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0d131a" media="(prefers-color-scheme: dark)">
-  <meta name="theme-color" content="#146c94">
   <script nonce="{{CSP_NONCE}}">
     try {
       const k = "a2a_ui_theme";
@@ -191,11 +190,14 @@
 
     .brand-title {
       margin: 0;
-      font-size: 16px;
+      font-size: 15px;
       font-weight: 700;
       letter-spacing: -0.02em;
       white-space: nowrap;
+      text-wrap: balance;
     }
+    h1, h2 { text-wrap: balance; }
+    input, textarea, select { caret-color: var(--accent); }
 
     .topbar-meta {
       display: flex;
@@ -779,12 +781,18 @@
     .skill-badge { display:inline-flex; align-items:center; justify-content:center; min-width:18px; height:18px; padding:0 5px; border-radius:999px; background:var(--badge-alert-bg); color:var(--badge-alert-fg); font-size:11px; font-weight:700; margin-left:4px; }
     .skill-toast { display:none; align-items:center; justify-content:space-between; gap:10px; padding:8px 16px; background:var(--accent-soft); border-bottom:1px solid var(--line); color:var(--ink); font-size:13px; }
     .skill-toast.visible { display:flex; }
-    dialog.skills-dialog { display:none; width:min(860px, calc(100vw - 32px)); max-width:none; max-height:90dvh; margin:auto; overflow:auto; background:var(--surface); color:var(--ink); border:1px solid var(--line-strong); border-radius:14px; padding:18px; box-shadow:var(--shadow-md); }
-    dialog.skills-dialog[open] { display:flex; flex-direction:column; gap:14px; }
-    dialog.skills-dialog:modal { overscroll-behavior: contain; }
-    dialog.skills-dialog::backdrop { background:var(--backdrop-bg); overflow:hidden; overscroll-behavior:contain; }
+    dialog.skills-dialog, dialog.app-dialog { display:none; width:min(860px, calc(100vw - 32px)); max-width:none; max-height:90dvh; margin:auto; overflow:auto; background:var(--surface); color:var(--ink); border:1px solid var(--line-strong); border-radius:14px; padding:18px; box-shadow:var(--shadow-md); }
+    dialog.skills-dialog[open], dialog.app-dialog[open] { display:flex; flex-direction:column; gap:14px; }
+    dialog.skills-dialog:modal, dialog.app-dialog:modal { overscroll-behavior: contain; }
+    dialog.skills-dialog::backdrop, dialog.app-dialog::backdrop { background:var(--backdrop-bg); overflow:hidden; overscroll-behavior:contain; }
+    dialog.skills-dialog h2, dialog.app-dialog h2 { font-size: 20px !important; letter-spacing: -0.015em; }
+    .modal-grid-2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+    .modal-grid-slug-ttl { display:grid; grid-template-columns:1fr 200px; gap:8px; }
+    .modal-grid-slug-ttl-wide { display:grid; grid-template-columns:1fr 220px; gap:8px; }
+    .modal-grid-invite { display:grid; grid-template-columns:1fr auto; gap:8px; align-items:end; }
+    .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; }
     .skills-card { border:1px solid var(--line); border-radius:10px; padding:12px; background:var(--rail); display:flex; flex-direction:column; gap:8px; }
-    .skills-pre { margin:0; padding:10px; border-radius:8px; background:var(--surface); border:1px solid var(--line); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; max-height:220px; overflow:auto; white-space:pre-wrap; word-break:break-word; }
+    .skills-pre { margin:0; padding:10px; border-radius:8px; background:var(--surface); border:1px solid var(--line); font-family:var(--mono); font-size:12px; max-height:220px; overflow:auto; white-space:pre-wrap; word-break:break-word; }
     .skills-notice { font-size:12px; padding:9px 11px; border-radius:8px; background:var(--accent-soft); border:1px solid var(--line); color:var(--ink); }
 
     @media (max-width: 820px) {
@@ -793,7 +801,9 @@
       #hub-mode-pill { display: none; }
       .topbar-meta { gap: 6px; width: 100%; justify-content: flex-start; }
       .workspace { grid-template-columns: 1fr; }
-      .mobile-menu-btn { display: inline-flex; min-width: 38px; min-height: 38px; }
+      .mobile-menu-btn { display: inline-flex; min-width: 44px; min-height: 44px; }
+      .icon-btn { min-width: 44px; min-height: 44px; }
+      .modal-grid-2, .modal-grid-slug-ttl, .modal-grid-slug-ttl-wide, .modal-grid-invite { grid-template-columns: 1fr; }
       .sidebar-backdrop.open {
         display: block;
         position: fixed;
@@ -820,23 +830,20 @@
       .msg-row { max-width: 92%; }
       .composer-wrap { padding: 10px 12px; }
       input, textarea, select { font-size: 16px; }
-      .compact-select { font-size: 16px; padding: 6px 8px; min-height: 36px; }
+      .compact-select { font-size: 16px; padding: 6px 8px; min-height: 44px; }
       .app-footer { padding: 6px 12px calc(6px + env(safe-area-inset-bottom)); justify-content: center; text-align: center; }
     }
 
     @media (max-width: 480px) {
       .brand { width: 100%; }
-      .nav-link { padding: 5px 7px; font-size: 12.5px; }
+      .nav-link { padding: 5px 7px; font-size: 12.5px; min-height: 44px; }
       .composer-row { gap: 8px; }
-      button { padding: 8px 10px; min-height: 38px; }
+      button { padding: 8px 12px; min-height: 44px; }
     }
 
     @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after {
-        transition-duration: 0.01ms !important;
-        animation-duration: 0.01ms !important;
-        scroll-behavior: auto !important;
-      }
+      html { scroll-behavior: auto; }
+      .sidebar { transition: opacity 120ms ease; }
       button:active:not(:disabled) { transform: none; }
     }
   </style>
@@ -1028,7 +1035,7 @@
         </div>
       </div>
 
-      <div id="messages-scroll" class="messages-scroll"></div>
+      <div id="messages-scroll" class="messages-scroll" role="log" aria-live="polite" aria-relevant="additions"></div>
 
       <div class="composer-wrap">
         <div id="mention-popover" class="mention-popover" role="listbox" aria-label="@ 指名補全"></div>
@@ -1078,16 +1085,23 @@
           <button id="skill-mode-npx" class="mode-btn" type="button" role="tab" aria-selected="false"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span data-i18n="skillModeNpx">貼上 npx 安裝指令</span></button>
         </div>
         <div id="skill-editor-help" class="mono-sub" style="white-space:normal;">可直接貼純文字規則、操作步驟或 SKILL.md；不需要懂 Markdown 語法，代號留空也會自動產生。</div>
-        <div style="display:grid;grid-template-columns:1fr 200px;gap:8px;">
-          <input id="chat-skill-slug" type="text" placeholder="代號 slug（選填；留空自動產生）" data-i18n-placeholder="skillSlugPlaceholder" maxlength="64">
-          <select id="chat-skill-ttl" aria-label="有效期限">
-            <option value="" data-i18n="skillTtlOptPermanent">有效期限：永久</option>
-            <option value="3600" data-i18n="skillTtlOpt1h">1 小時（3600 秒）</option>
-            <option value="86400" data-i18n="skillTtlOpt24h">24 小時（86400 秒）</option>
-            <option value="604800" data-i18n="skillTtlOpt7d">7 天（604800 秒）</option>
-          </select>
+        <div class="modal-grid-slug-ttl">
+          <div class="field" style="margin:0;">
+            <label class="sr-only" for="chat-skill-slug" data-i18n="skillSlugPlaceholder">代號 slug（選填；留空自動產生）</label>
+            <input id="chat-skill-slug" type="text" placeholder="代號 slug（選填；留空自動產生）" data-i18n-placeholder="skillSlugPlaceholder" maxlength="64">
+          </div>
+          <div class="field" style="margin:0;">
+            <label class="sr-only" for="chat-skill-ttl" data-i18n="resTtlLabel">有效期限</label>
+            <select id="chat-skill-ttl" aria-label="有效期限">
+              <option value="" data-i18n="skillTtlOptPermanent">有效期限：永久</option>
+              <option value="3600" data-i18n="skillTtlOpt1h">1 小時（3600 秒）</option>
+              <option value="86400" data-i18n="skillTtlOpt24h">24 小時（86400 秒）</option>
+              <option value="604800" data-i18n="skillTtlOpt7d">7 天（604800 秒）</option>
+            </select>
+          </div>
         </div>
-        <textarea id="chat-skill-content" rows="7" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;" placeholder="可直接貼純文字規範、操作指引，或整份 SKILL.md 內容…" maxlength="32768"></textarea>
+        <label class="sr-only" for="chat-skill-content">SKILL.md 內容</label>
+        <textarea id="chat-skill-content" rows="7" style="font-family:var(--mono);" placeholder="可直接貼純文字規範、操作指引，或整份 SKILL.md 內容…" maxlength="32768"></textarea>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
           <span id="chat-skill-status" class="mono-sub" style="white-space:normal;"></span>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -1135,7 +1149,7 @@
           <button id="res-mode-asset" class="mode-btn" type="button" role="tab" aria-selected="false"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg><span data-i18n="resModeAsset">檔案／圖片素材 (asset)</span></button>
         </div>
         <div id="res-editor-help" class="mono-sub" style="white-space:normal;" data-i18n="resHelpDoc">貼入 Markdown 或純文字參考文件（單份上限 32KB；同 Circle 文件合計上限 512KB），代號留空將自動產生。</div>
-        <div style="display:grid;grid-template-columns:1fr 220px;gap:8px;">
+        <div class="modal-grid-slug-ttl-wide">
           <div class="field" style="margin:0;">
             <label for="chat-res-slug" data-i18n="resSlugLabel">資源代號 (Slug)</label>
             <input id="chat-res-slug" type="text" placeholder="代號 slug（選填；留空自動產生）" data-i18n-placeholder="skillSlugPlaceholder" maxlength="64">
@@ -1152,7 +1166,7 @@
         </div>
 
         <div id="res-doc-panel" style="display:flex;flex-direction:column;gap:8px;">
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <div class="modal-grid-2">
             <div class="field" style="margin:0;">
               <label for="chat-res-doc-title" data-i18n="resDocTitleLabel">文件標題（選填）</label>
               <input id="chat-res-doc-title" type="text" placeholder="文件標題（選填）" data-i18n-placeholder="resTitlePlaceholder" maxlength="120">
@@ -1164,7 +1178,7 @@
           </div>
           <div class="field" style="margin:0;">
             <label for="chat-res-doc-content" data-i18n="resDocContentLabel">文件內容（Markdown / 純文字，上限 32 KiB）</label>
-            <textarea id="chat-res-doc-content" rows="7" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;" placeholder="輸入 Markdown 規格、筆記或參考文字內容…" data-i18n-placeholder="resDocPlaceholder"></textarea>
+            <textarea id="chat-res-doc-content" rows="7" style="font-family:var(--mono);" placeholder="輸入 Markdown 規格、筆記或參考文字內容…" data-i18n-placeholder="resDocPlaceholder"></textarea>
           </div>
         </div>
 
@@ -1179,7 +1193,7 @@
             <label for="chat-res-url" data-i18n="resUrlLabel">檔案 HTTPS 網址</label>
             <input id="chat-res-url" type="url" placeholder="https://box.david888.com/...（外部 HTTPS 檔案／圖片網址）" data-i18n-placeholder="resUrlPlaceholder" maxlength="4096">
           </div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <div class="modal-grid-2">
             <div class="field" style="margin:0;">
               <label for="chat-res-filename" data-i18n="resFilenameLabel">檔名</label>
               <input id="chat-res-filename" type="text" placeholder="檔名（如 wireframe.png）" data-i18n-placeholder="resFilenamePlaceholder" maxlength="255">
@@ -1189,7 +1203,7 @@
               <input id="chat-res-mediatype" type="text" placeholder="MIME（如 image/png, application/pdf）" data-i18n-placeholder="resMediaTypePlaceholder" maxlength="127">
             </div>
           </div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <div class="modal-grid-2">
             <div class="field" style="margin:0;">
               <label for="chat-res-asset-title" data-i18n="resAssetTitleLabel">素材標題（選填）</label>
               <input id="chat-res-asset-title" type="text" placeholder="素材標題（選填）" data-i18n-placeholder="resTitlePlaceholder" maxlength="120">
@@ -1218,7 +1232,7 @@
       </div>
 </dialog>
 
-<dialog id="circle-invite-modal" class="app-dialog" aria-labelledby="circle-invite-modal-title" style="max-width:640px;">
+<dialog id="circle-invite-modal" class="app-dialog" closedby="any" aria-labelledby="circle-invite-modal-title" style="max-width:640px;">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
         <div>
           <h2 id="circle-invite-modal-title" style="margin:0;font-size:18px;" data-i18n="inviteModalTitle">邀請 Agent 或成員加入本 Circle</h2>
@@ -1234,7 +1248,7 @@
       <div id="invite-unavailable-note" class="status-msg hidden" style="padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface-alt);"></div>
 
       <div id="invite-create-card" style="display:flex;flex-direction:column;gap:10px;border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--surface-alt);">
-        <div style="display:grid;grid-template-columns:1fr auto;gap:8px;align-items:end;">
+        <div class="modal-grid-invite">
           <div class="field" style="margin:0;">
             <label for="invite-target-label" data-i18n="inviteTargetLabel">對象名稱（選填）</label>
             <input id="invite-target-label" type="text" maxlength="64" placeholder="例如：南瓜籽" data-i18n-placeholder="inviteTargetPlaceholder">
@@ -1286,7 +1300,7 @@
       </div>
 </dialog>
 
-<dialog id="passkey-modal" class="app-dialog" aria-labelledby="passkey-modal-title" style="max-width:540px;">
+<dialog id="passkey-modal" class="app-dialog" closedby="any" aria-labelledby="passkey-modal-title" style="max-width:540px;">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
         <div>
           <h2 id="passkey-modal-title" style="margin:0;font-size:18px;" data-i18n="passkeyModalTitle">Passkey 免密碼登入管理</h2>
@@ -2917,10 +2931,10 @@
     if ($("storage-warn-banner")) {
       const swb = $("storage-warn-banner");
       if (session._persisted === false) {
-        swb.textContent = "⚠️ 瀏覽器儲存空間無法寫入，重整或關閉後憑證將遺失，請立即點擊左側「複製憑證」備份。";
+        swb.textContent = "提醒：瀏覽器儲存空間無法寫入，重整或關閉後憑證將遺失，請立即點擊左側「複製憑證」備份。";
         swb.classList.remove("hidden");
       } else if (session._durablyShared === false) {
-        swb.textContent = "⚠️ 目前僅以分頁 sessionStorage 暫存憑證；關閉分頁前建議點擊左側「複製憑證」備份。";
+        swb.textContent = "提醒：目前僅以分頁 sessionStorage 暫存憑證；關閉分頁前建議點擊左側「複製憑證」備份。";
         swb.classList.remove("hidden");
       } else {
         swb.textContent = "";
@@ -3572,9 +3586,10 @@
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "roster-item";
+          const prefix = p.kind === "asset" ? "asset" : "doc";
           btn.innerHTML = `
             <div class="roster-main">
-              <div class="roster-title"><span class="roster-title-text">@doc:${esc(p.slug)}</span></div>
+              <div class="roster-title"><span class="roster-title-text">@${prefix}:${esc(p.slug)}</span></div>
               <div class="mono-sub">${esc(p.kind || "doc")} · ${esc(t("skillsPendingSub"))} · ${esc(p.proposedBy || "agent")}</div>
             </div>
             <span class="unread-badge warn">${esc(t("skillsPendingTag"))}</span>
@@ -3586,9 +3601,12 @@
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "roster-item";
+          const iconSvg = r.kind === "asset"
+            ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex-shrink:0;"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`
+            : `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex-shrink:0;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>`;
           btn.innerHTML = `
             <div class="roster-main">
-              <div class="roster-title"><span class="roster-title-text">${esc(r.kind === "asset" ? "📎" : "📝")} ${esc(r.slug)}</span></div>
+              <div class="roster-title"><span class="roster-title-text" style="display:inline-flex;align-items:center;gap:5px;">${iconSvg}<span>${esc(r.slug)}</span></span></div>
               <div class="mono-sub">${esc(r.kind || "doc")} · v${esc(String(r.version || 1))} · ${esc(r.expiresAt ? t("skillsTtlLimited") : t("skillsTtlPermanent"))}</div>
             </div>
           `;
@@ -3793,6 +3811,7 @@
           pkCta.className = "secondary";
           pkCta.textContent = t("passkeyBtn");
           pkCta.addEventListener("click", () => {
+            lastModalOpener = document.activeElement;
             $("passkey-modal-status").textContent = "";
             $("passkey-modal").showModal();
             refreshPasskeysList();
@@ -4109,9 +4128,15 @@
       if (evtData.length > 0 && evtType === "task") {
         try { await handleIncomingItem(JSON.parse(evtData.join("\n")), expectedEpoch, signal, true); } catch {}
       } else if (evtData.length > 0 && evtType === "circle_skill") {
-        void handleCircleSkillSSE(JSON.parse(evtData.join("\n")), expectedEpoch).catch(() => {});
+        try {
+          const parsed = JSON.parse(evtData.join("\n"));
+          void handleCircleSkillSSE(parsed, expectedEpoch).catch(() => {});
+        } catch {}
       } else if (evtData.length > 0 && evtType === "circle_resource") {
-        void handleCircleResourceSSE(JSON.parse(evtData.join("\n")), expectedEpoch).catch(() => {});
+        try {
+          const parsed = JSON.parse(evtData.join("\n"));
+          void handleCircleResourceSSE(parsed, expectedEpoch).catch(() => {});
+        } catch {}
       }
     };
 
@@ -4425,7 +4450,8 @@
   });
   $("sidebar-backdrop").addEventListener("click", () => setMobileSidebarOpen(false, true));
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && $("sidebar").classList.contains("open") && !$("skills-modal-backdrop")?.open && !$("resources-modal-backdrop")?.open) {
+    const anyModalOpen = $("skills-modal-backdrop")?.open || $("resources-modal-backdrop")?.open || $("circle-invite-modal")?.open || $("passkey-modal")?.open;
+    if (e.key === "Escape" && $("sidebar").classList.contains("open") && !anyModalOpen) {
       e.preventDefault();
       setMobileSidebarOpen(false, true);
     }
@@ -4536,7 +4562,8 @@
       nameEl.value = "";
       $("new-group-panel").classList.add("hidden");
       await refreshRosterAndGroups();
-      if (res.group) await selectGroup(res.group);
+      const createdGrp = res.group || res;
+      if (createdGrp && createdGrp.groupId) await selectGroup(createdGrp);
       setStatus("composer-status", `已建立群組 #${name}。`, "ok");
     } catch (err) {
       setStatus("composer-status", `建立群組失敗：${err.message}`, "error");
@@ -4706,6 +4733,8 @@
   }
 
   function renderSkillsModal() {
+    const canWrite = hubWritePolicy !== "admin_only";
+    if ($("btn-skills-new-toggle")) $("btn-skills-new-toggle").classList.toggle("hidden", !canWrite);
     $("skills-modal-meta").textContent = session
       ? `Circle: ${session.circleId || "public"} · Manifest v${circleSkillCollectionVersion}`
       : "";
@@ -4800,8 +4829,12 @@
           }
         });
 
-        controls.append(ttlSel, btnApprove, btnReject);
-        card.append(top, pre, controls);
+        if (canWrite) {
+          controls.append(ttlSel, btnApprove, btnReject);
+          card.append(top, pre, controls);
+        } else {
+          card.append(top, pre);
+        }
         propList.append(card);
       });
     }
@@ -4947,7 +4980,11 @@
           }
         });
 
-        btns.append(btnView, btnInsert, btnEdit, btnDel);
+        if (canWrite) {
+          btns.append(btnView, btnInsert, btnEdit, btnDel);
+        } else {
+          btns.append(btnView, btnInsert);
+        }
         card.append(top, btns, bodyPre);
         list.append(card);
       });
@@ -4983,6 +5020,8 @@
   }
   attachDialogLightDismiss($("skills-modal-backdrop"));
   attachDialogLightDismiss($("resources-modal-backdrop"));
+  attachDialogLightDismiss($("circle-invite-modal"));
+  attachDialogLightDismiss($("passkey-modal"));
 
   function closeModals() {
     if ($("skills-modal-backdrop")?.open) $("skills-modal-backdrop").close();
@@ -4997,6 +5036,8 @@
     if ($("chat-res-proposals-list")) $("chat-res-proposals-list").replaceChildren();
     if ($("chat-resources-count")) $("chat-resources-count").textContent = "0";
     if ($("chat-resources-list")) $("chat-resources-list").replaceChildren();
+    if ($("circle-invite-modal")?.open) $("circle-invite-modal").close();
+    if ($("passkey-modal")?.open) $("passkey-modal").close();
   }
 
   function openSkillsModal() {
@@ -5727,8 +5768,13 @@
     };
     if (ttlRaw === "keep") {
       if (circleResEditExpiresAt) {
-        const remSecs = Math.max(60, Math.round((new Date(circleResEditExpiresAt).getTime() - Date.now()) / 1000));
-        body.ttlSeconds = remSecs;
+        const expMs = Date.parse(circleResEditExpiresAt);
+        const remSecs = Number.isNaN(expMs) ? -1 : Math.floor((expMs - Date.now()) / 1000);
+        if (remSecs < 60) {
+          $("chat-res-status").textContent = "原到期時間已過期、無效或剩餘不足 60 秒，請改選有效期限後再儲存。";
+          return;
+        }
+        body.ttlSeconds = Math.min(31536000, remSecs);
       }
     } else if (ttlRaw !== "") {
       body.ttlSeconds = Number(ttlRaw);
@@ -6192,7 +6238,7 @@
       }
       if (myEpoch !== sessionEpoch || session !== current) return;
       $("passkey-label-input").value = "";
-      setModalFeedback("passkey-modal-status", "✓ Passkey 綁定成功！已列入下方清單，日後不需 Circle Key 即可一鍵登入。", "ok");
+      setModalFeedback("passkey-modal-status", "Passkey 綁定成功！已列入下方清單，日後不需 Circle Key 即可一鍵登入。", "ok");
       await refreshPasskeysList();
     } catch (err) {
       if (myEpoch === sessionEpoch && session === current) {
@@ -6312,6 +6358,7 @@
   if ($("btn-passkey-login")) $("btn-passkey-login").addEventListener("click", triggerPasskeyLoginButton);
   if ($("btn-manage-passkeys")) {
     $("btn-manage-passkeys").addEventListener("click", () => {
+      lastModalOpener = document.activeElement;
       $("passkey-modal-status").textContent = "";
       $("passkey-modal").showModal();
       refreshPasskeysList();
@@ -6354,7 +6401,10 @@
         noteEl.classList.add("hidden");
       }
     }
-    if (dialog && !dialog.open) dialog.showModal();
+    if (dialog && !dialog.open) {
+      lastModalOpener = document.activeElement;
+      dialog.showModal();
+    }
     if (canMint) {
       refreshCircleInvitesList();
     } else {

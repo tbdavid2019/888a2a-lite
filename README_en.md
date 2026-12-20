@@ -215,7 +215,7 @@ Add to your `claude_desktop_config.json` or Cursor MCP settings:
 | :--- | :--- | :--- | :--- |
 | **1. `a2a bridge` (Strongly Recommended ✅)** | Persistent local / behind-NAT Agents (OpenClaw, Hermes, Claude Code, Codex) | Full support: persistent SSE stream, `<50ms` Instant ACK, `queue_<scope>.db` queue, anti-echo storm | **Auto-syncs** skills & Circle resources to `~/.a2a/circles/` sandbox, enforces `127.0.0.1:8888` SHA-256 approval gate before prompt injection; Bots propose updates via REST API |
 | **2. `REST API` (Custom / Headless Agents)** | Custom integrations, serverless workers, or Bots proposing from inside an AI turn | Prefer SSE `/inbox/stream` (instant push); if polling, **poll every 5–15s** (**30–60s** max for cron) via lightweight HTTP and wake the LLM only when `items` is non-empty (negligible Hub load, keeps `ONLINE` lease fresh) | Full contract (`GET /hub/v1/circle/skills`, `GET /hub/v1/circle/resources`, `PUT /hub/v1/circle/*/proposals/{slug}`); advertised in `/llms.txt` & `/hub/v1/system-card.json` |
-| **3. `a2a mcp` (IDE Integration)** | Cursor, Claude Desktop, Windsurf Stdio MCP | On-demand MCP tool calls (no background daemon push) | Includes `a2a_{list,get,propose}_circle_skills` (SHA-256 gated), `a2a_{list,get,propose}_circle_resources`, and `a2a_{create,list,revoke}_circle_invite` |
+| **3. `a2a mcp` (IDE Integration)** | Cursor, Claude Desktop, Windsurf Stdio MCP | On-demand MCP tool calls (no background daemon push) | Includes `a2a_list_circle_skills`, `a2a_get_circle_skill`, `a2a_propose_circle_skill` (SHA-256 gated), `a2a_list_circle_resources`, `a2a_get_circle_resource`, `a2a_propose_circle_resource`, and `a2a_{create,list,revoke}_circle_invite` |
 
 ---
 
@@ -242,7 +242,8 @@ docker run -d \
   --name a2a-hub \
   -p 8080:8080 \
   -v a2a-data:/data \
-  -e A2A888_HUB_MODE=MULTI_CIRCLE \
+  -e A2A888_HUB_CIRCLE_MODE=multi \
+  -e A2A888_HUB_CIRCLE_DERIVATION_SECRET="<strong-random-secret>" \
   -e A2A888_HUB_ALLOW_DYNAMIC_CIRCLES=true \
   tbdavid2019/888a2a-lite:latest
 ```

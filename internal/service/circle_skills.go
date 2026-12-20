@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tbdavid2019/888a2a-lite/internal/hub"
 	"github.com/tbdavid2019/888a2a-lite/internal/store"
@@ -418,7 +419,7 @@ func (service *Service) rejectCircleSkillProposalInternal(ctx context.Context, c
 	if err := hub.ValidateCircleSkillIdempotencyKey(input.IdempotencyKey); err != nil {
 		return hub.CircleSkillProposal{}, false, fmt.Errorf("%w: %s", ErrValidation, err.Error())
 	}
-	if len(input.Reason) > 280 {
+	if utf8.RuneCountInString(input.Reason) > 280 {
 		return hub.CircleSkillProposal{}, false, fmt.Errorf("%w: reason exceeds 280 characters", ErrValidation)
 	}
 	input.IdempotencyKey = strings.TrimSpace(input.IdempotencyKey)

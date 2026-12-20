@@ -249,7 +249,7 @@ func (server *HTTPServer) llms(w http.ResponseWriter, r *http.Request) {
 		regHeader = "X-Hub-Key: <shared_key> (or Authorization: Bearer <shared_key>)"
 	}
 
-	content := strings.ReplaceAll(string(llmsText), "{{BASE_URL}}", server.baseURLFor(r))
+	content := strings.ReplaceAll(string(llmsText), "{{BASE_URL}}", safePublicBaseURL(server.baseURLFor(r)))
 	content = strings.ReplaceAll(content, "{{HUB_MODE}}", mode)
 	content = strings.ReplaceAll(content, "{{HUB_REGISTRATION_AUTH}}", authSummary)
 	content = strings.ReplaceAll(content, "{{HUB_REGISTRATION_HEADER}}", regHeader)
@@ -260,7 +260,7 @@ func (server *HTTPServer) llms(w http.ResponseWriter, r *http.Request) {
 func (server *HTTPServer) installScriptHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	content := strings.ReplaceAll(string(installScript), "https://a2a.david888.com", server.baseURLFor(r))
+	content := strings.ReplaceAll(string(installScript), "https://a2a.david888.com", safePublicBaseURL(server.baseURLFor(r)))
 	_, _ = w.Write([]byte(content))
 }
 
@@ -371,14 +371,14 @@ func serveCSPHTMLWithConnect(w http.ResponseWriter, r *http.Request, body []byte
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+nonce+"'; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; connect-src "+connectSrc+"; base-uri 'none'; form-action 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+nonce+"'; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; connect-src "+connectSrc+"; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 	payload := bytes.ReplaceAll(body, []byte("{{CSP_NONCE}}"), []byte(nonce))
 	writeCompressibleBytes(w, r, payload)
 }
 
 func safePublicBaseURL(raw string) string {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if trimmed == "" || strings.ContainsAny(trimmed, "<>\"'&\\\r\n\t ") {
+	if trimmed == "" || strings.ContainsAny(trimmed, "<>\"'&\\$`(){}|;\r\n\t ") {
 		return "https://a2a.david888.com"
 	}
 	parsed, err := url.Parse(trimmed)
@@ -627,14 +627,14 @@ func (server *HTTPServer) status(w http.ResponseWriter, r *http.Request) {
 }
 
 func (server *HTTPServer) register(w http.ResponseWriter, r *http.Request) {
+	if !server.registrationLimiter.allow(clientIP(r)) {
+		writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "registration rate limit exceeded")
+		return
+	}
 	inviteToken := inviteTokenFromRequest(r)
 	sharedKey := sharedKeyFromRequest(r)
 	if inviteToken == "" && server.service.circleResolver.Mode() != "multi" && !server.verifySharedKey(r) {
 		writeError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "shared key or invite token required or invalid")
-		return
-	}
-	if !server.registrationLimiter.allow(clientIP(r)) {
-		writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "registration rate limit exceeded")
 		return
 	}
 	var declaration hub.AgentDeclaration
@@ -894,7 +894,9 @@ func (server *HTTPServer) streamInbox(w http.ResponseWriter, r *http.Request) {
 				if jsonErr != nil {
 					continue
 				}
-				_, _ = fmt.Fprintf(w, "id: %d\nevent: task\ndata: %s\n\n", item.Sequence, data)
+				if _, writeErr := fmt.Fprintf(w, "id: %d\nevent: task\ndata: %s\n\n", item.Sequence, data); writeErr != nil {
+					return false
+				}
 				flusher.Flush()
 			}
 			if len(items) < 100 {
@@ -935,21 +937,27 @@ func (server *HTTPServer) streamInbox(w http.ResponseWriter, r *http.Request) {
 			if jsonErr != nil {
 				continue
 			}
-			_, _ = fmt.Fprintf(w, "id: %d\nevent: task\ndata: %s\n\n", item.Sequence, data)
+			if _, writeErr := fmt.Fprintf(w, "id: %d\nevent: task\ndata: %s\n\n", item.Sequence, data); writeErr != nil {
+				return
+			}
 			flusher.Flush()
 		case skillEv := <-sub.CircleEvents:
 			data, jsonErr := json.Marshal(skillEv)
 			if jsonErr != nil {
 				continue
 			}
-			_, _ = fmt.Fprintf(w, "event: circle_skill\ndata: %s\n\n", data)
+			if _, writeErr := fmt.Fprintf(w, "event: circle_skill\ndata: %s\n\n", data); writeErr != nil {
+				return
+			}
 			flusher.Flush()
 		case resEv := <-sub.ResourceEvents:
 			data, jsonErr := json.Marshal(resEv)
 			if jsonErr != nil {
 				continue
 			}
-			_, _ = fmt.Fprintf(w, "event: circle_resource\ndata: %s\n\n", data)
+			if _, writeErr := fmt.Fprintf(w, "event: circle_resource\ndata: %s\n\n", data); writeErr != nil {
+				return
+			}
 			flusher.Flush()
 		case <-keepaliveTicker.C:
 			if _, hbErr := server.service.Heartbeat(ctx, agentID, token, ""); hbErr != nil {
@@ -957,7 +965,9 @@ func (server *HTTPServer) streamInbox(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			if _, writeErr := fmt.Fprint(w, ": keepalive\n\n"); writeErr != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}

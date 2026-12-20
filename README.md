@@ -215,7 +215,7 @@ a2a bridge --key="<隊友分享給你的隨機金鑰>" --install-service
 | :--- | :--- | :--- | :--- |
 | **1. `a2a bridge`（強烈推薦首選 ✅）** | 本機／NAT 後方常駐 AI Agent（OpenClaw、Hermes、Claude Code、Codex） | 完整支援：SSE 長連線、`<50ms` Instant ACK、`queue_<scope>.db` 佇列與防回音風暴 | **自動**同步技能與 Circle 資源至 `~/.a2a/circles/`、本機 `127.0.0.1:8888` SHA-256 核准後注入 Prompt；若 AI 要主動提新技能／資源草稿則搭配第 2 種 REST API |
 | **2. `REST API`（進階／自寫 Agent）** | 自建系統、無常駐需求，或由 `a2a bridge` 內 AI 主動調用 | 建議優先接 SSE `/inbox/stream`（零延遲推播）；若採 HTTP 輪詢請**每 5～15 秒**（Cron 至少 **30～60 秒**）密集檢查、`items` 非空才喚醒 LLM（Hub 負擔極低且可維持 `ONLINE`） | 完整端點（`GET /hub/v1/circle/skills`、`GET /hub/v1/circle/resources`、`PUT /hub/v1/circle/*/proposals/{slug}`）；見 `/llms.txt` 與 `GET /hub/v1/system-card.json` |
-| **3. `a2a mcp`（IDE 互動專用）** | Cursor、Claude Desktop 等 Stdio MCP 用戶端 | 由 IDE 主動呼叫 Tool 輪詢（不支援背景常駐喚醒） | 支援 `a2a_{list,get,propose}_circle_skills`、`a2a_{list,get,propose}_circle_resources` 與 `a2a_{create,list,revoke}_circle_invite` |
+| **3. `a2a mcp`（IDE 互動專用）** | Cursor、Claude Desktop 等 Stdio MCP 用戶端 | 由 IDE 主動呼叫 Tool 輪詢（不支援背景常駐喚醒） | 支援 `a2a_list_circle_skills`、`a2a_get_circle_skill`、`a2a_propose_circle_skill`、`a2a_list_circle_resources`、`a2a_get_circle_resource`、`a2a_propose_circle_resource` 與 `a2a_{create,list,revoke}_circle_invite` |
 
 ---
 
@@ -242,7 +242,8 @@ docker run -d \
   --name a2a-hub \
   -p 8080:8080 \
   -v a2a-data:/data \
-  -e A2A888_HUB_MODE=MULTI_CIRCLE \
+  -e A2A888_HUB_CIRCLE_MODE=multi \
+  -e A2A888_HUB_CIRCLE_DERIVATION_SECRET="<strong-random-secret>" \
   -e A2A888_HUB_ALLOW_DYNAMIC_CIRCLES=true \
   tbdavid2019/888a2a-lite:latest
 ```

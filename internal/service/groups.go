@@ -640,10 +640,23 @@ func (service *Service) AcceptInvitationByGroup(ctx context.Context, agentID, to
 }
 
 func (service *Service) LeaveGroup(ctx context.Context, agentID, token, groupID string) error {
-	if _, err := service.requireActiveGroupMember(ctx, agentID, token, groupID); err != nil {
+	actor, err := service.requireActiveGroupMember(ctx, agentID, token, groupID)
+	if err != nil {
 		return err
 	}
-	err := service.store.Groups().LeaveGroup(ctx, groupID, agentID, service.now().UTC())
+	err = service.store.WithTransaction(ctx, func(tx store.TxStore) error {
+		if aErr := service.verifyTxActiveAgent(ctx, tx, agentID); aErr != nil {
+			return aErr
+		}
+		freshGroup, gErr := tx.Groups().FindGroup(ctx, groupID)
+		if gErr != nil {
+			return gErr
+		}
+		if !freshGroup.IsActive() || freshGroup.CircleID != actor.CircleID {
+			return ErrGroupUnavailable
+		}
+		return tx.Groups().LeaveGroup(ctx, groupID, agentID, service.now().UTC())
+	})
 	if err == nil {
 		service.audit(ctx, hub.Event{Type: hub.EventGroupMemberLeft, ActorAgentID: agentID, Details: map[string]any{"groupId": groupID}})
 	}
@@ -1218,6 +1231,9 @@ func (service *Service) TriggerMeetingSession(ctx context.Context, agentID, toke
 		group, err := tx.Groups().FindGroup(ctx, groupID)
 		if err != nil {
 			return err
+		}
+		if group.CircleID != actor.CircleID {
+			return ErrGroupUnavailable
 		}
 		if !group.IsActive() {
 			return ErrGroupArchived

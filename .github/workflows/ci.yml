@@ -22,7 +22,10 @@ jobs:
       - name: Compile bridge
         run: python3 -m py_compile examples/worker/a2a_bridge.py examples/worker/test_a2a_bridge.py
       - name: Verify embedded and distributed bridge parity
-        run: cmp --silent examples/worker/a2a_bridge.py internal/service/a2a_bridge.py
+        run: |
+          cmp --silent examples/worker/a2a_bridge.py internal/service/a2a_bridge.py
+          cmp --silent llms.txt internal/service/llms.txt
+          cmp --silent scripts/install.sh internal/service/install.sh
       - name: Run bridge unit tests
         run: python3 -m unittest discover -s examples/worker -p 'test_*.py'
       - name: Compile pattern examples

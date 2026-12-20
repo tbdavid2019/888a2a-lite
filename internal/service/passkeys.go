@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -36,8 +37,14 @@ type passkeyLoginVerifyRequest struct {
 func (server *HTTPServer) webauthnRPAndOrigin(r *http.Request) (string, string) {
 	base := server.baseURLFor(r)
 	if server.baseURL == "" {
-		if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto == "https" || proto == "http" {
-			base = proto + "://" + r.Host
+		remoteHost := r.RemoteAddr
+		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			remoteHost = host
+		}
+		if peerAddr, ok := parseHeaderAddr(remoteHost); ok && isTrustedProxyAddr(peerAddr) {
+			if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto == "https" || proto == "http" {
+				base = proto + "://" + r.Host
+			}
 		}
 	}
 	parsed, err := url.Parse(base)

@@ -6,7 +6,7 @@ Embeds an interactive real-time chat and task testing workspace within the Hub O
 ## Requirements
 
 ### Requirement: Interactive Chat Tab in Hub Control Console
-The Hub Web Console (`/admin`) SHALL include a fourth primary navigation tab labeled "線上對話 (Interactive Chat)".
+The Hub Web Console (`/admin`) SHALL include a fifth primary navigation tab labeled "線上對話" (following Announcements, Message Audit, Agents & Leases, and Circle Skills).
 
 #### Scenario: Operator accesses interactive chat view
 - **WHEN** the operator enters a valid Operator Token and selects the "線上對話" tab

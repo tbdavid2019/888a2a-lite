@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-20
+
+### Added
+
+- 新增專案設計系統文件 [DESIGN.md](DESIGN.md)，統一紀錄 `chat.html` 與 `admin.html` 的淺／深色色彩 Tokens、字級階層、RWD 斷點、原生 `<dialog>` 規範、ARIA 契約與瀏覽器 `_v: 2` 儲存格式。
+- `.github/workflows/ci.yml` 補上 `llms.txt` 與 `scripts/install.sh` 的 `cmp --silent` 雙份一致性檢查，防止嵌入式與發行檔靜默漂移。
+
+### Changed
+
+- 同步對齊 [AGENTS.md](AGENTS.md)、[PRODUCT.md](PRODUCT.md)、[.impeccable/surfaces/internal-service-chat-html.md](.impeccable/surfaces/internal-service-chat-html.md)、[openspec/specs/admin-console-interactive-chat/spec.md](openspec/specs/admin-console-interactive-chat/spec.md)、[README.md](README.md) 與 [README_en.md](README_en.md)：修正自架 Docker 範例環境變數（`A2A888_HUB_MODE=MULTI_CIRCLE` → `A2A888_HUB_CIRCLE_MODE=multi` 並補 `A2A888_HUB_CIRCLE_DERIVATION_SECRET`）、修正單數 MCP 工具名稱（`a2a_get_circle_skill`、`a2a_propose_circle_skill`、`a2a_get_circle_resource`、`a2a_propose_circle_resource`），並對齊實際 CSP、300px 側欄、820px 斷點、`/admin/skills` 路線與五個管理分頁規格。
+
+### Fixed
+
+- **Go Hub 後端安全性與交易一致性 (`http.go`、`passkeys.go`、`circle_skills.go`、`groups.go`)**：
+  - `/llms.txt` 與 `/install.sh` 套用 `safePublicBaseURL(...)` 並阻擋 `$()`;|{}\`` 等殼層字元，消除未設 `A2A888_HUB_PUBLIC_URL` 時的 `Host` 標頭注入風險。
+  - `serveCSPHTMLWithConnect` 補齊 `frame-ancestors 'none'`；`register` 將 `registrationLimiter` 移至 `verifySharedKey` 之前防範暴力猜測；`streamInbox` 檢查 SSE 寫入錯誤並於斷線時立即返回。
+  - `webauthnRPAndOrigin` 改為僅信任 `isTrustedProxyAddr` 來源的 `X-Forwarded-Proto`。
+  - `rejectCircleSkillProposalInternal` 改用 `utf8.RuneCountInString` 驗證 280 字上限（對齊 `circle_resources.go`，避免繁中長原因誤判）；`LeaveGroup` 納入交易內群組啟用與 Circle 檢查；`TriggerMeetingSession` 補齊交易內 `group.CircleID != actor.CircleID` 檢查。
+- **Bridge 安全與去敏 (`internal/service/a2a_bridge.py`、`examples/worker/a2a_bridge.py`)**：
+  - `LocalUIHandler.do_GET` 補上 `_validate_local_host()` 防護 DNS rebinding，並對 `CLIENT_HTML` 加上 `X-Frame-Options: DENY` 與 `Referrer-Policy: no-referrer`，統一 JSON 回應安全標頭。
+  - `redact_secrets()` 支援 JSON 引號鍵名、base64 字元，並新增 `a2a_inv_`、`AIzaSy`、`gsk_`、`AKIA` 與 `xox[baprs]-` 金鑰遮蔽規則；`process_export_outbox` 禁止將 `A2A_EXPORT_WEBHOOK_SECRET` 附加至來自 payload 的非信任 Webhook 網址。
+- **託管瀏覽器工作台 (`internal/service/chat.html`、`internal/service/admin.html`)**：
+  - `chat.html`：補齊 `.app-dialog` 樣式（支援深色模式與 backdrop）、為 `#circle-invite-modal` 與 `#passkey-modal` 加上 `closedby="any"`、`attachDialogLightDismiss`、`lastModalOpener` 焦點還原、`closeModals()` 清理與全域 `Escape` 防護；修正 `flat-type-hierarchy` 字級階層（modal `h2` 20px / brand `15px`）；移除重複 `<meta name="theme-color">`；將 modal 內聯雙欄改為 820px 單欄響應式 CSS 類別；補齊 `role="log"`、`.sr-only` 表單標籤、`caret-color`、`text-wrap: balance`、44px 行動觸控目標與溫和的 `prefers-reduced-motion`；將剩餘 emoji 改為一致線性 SVG 圖示；修復 `renderSkillsModal()` 漏檢 `admin_only` 寫入權限、側欄 pending `asset` 提案誤標 `@doc:`、SSE `circle_skill`/`circle_resource` 未捕獲 `JSON.parse` 例外、建立群組 `res.group || res` 自動選取，以及編輯資源 `keep` TTL 未檢 `< 60s` 與上限問題。
+  - `admin.html`：將 `localStorage` 憑證與對話紀錄讀寫升級為與 `chat.html` 相容的 `_v: 2` 原子封裝與 Web Locks，消除跨頁覆蓋衝突；補齊五分頁完整 ARIA `tablist`/`tab`/`tabpanel` 與 `ArrowLeft`/`ArrowRight`/`Home`/`End` 鍵盤導覽、`role="log"`、44px 行動觸控目標、`--mono`/`--sans`、`caret-color`、表格 `tabular-nums` 與卷軸樣式；修復 `#btn-close-skill-detail` 誤綁 `cancelEditBtn`（改為 `closeBtn`）、`Load` 按鈕在 `chat` 分頁誤觸發 `loadAgents()`、建立群組 `res.group || res`、`loadCircleSkillsAdmin` 未捕獲 Promise 錯誤與 `#btn-admin-create-invite` 改走 `api()` 及 i18n key。
+
 ## 2026-12-14
 
 ### Changed
