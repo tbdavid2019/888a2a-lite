@@ -1349,6 +1349,8 @@ class SecretaryWorkStore:
                     webhook_url = env_webhook_url
                     webhook_secret = os.getenv("A2A_EXPORT_WEBHOOK_SECRET", "").strip() or None
                     if not webhook_url:
+                        if not os.getenv("A2A_EXPORT_ALLOWLIST", "").strip():
+                            raise ValueError("A2A_EXPORT_WEBHOOK_URL is not configured; payload webhook URLs require A2A_EXPORT_ALLOWLIST")
                         try:
                             data = json.loads(payload)
                             webhook_url = data.get("url") or data.get("destination")
@@ -1426,7 +1428,11 @@ def redact_secrets(text):
         return ""
     redacted = text
     redacted = re.sub(r"(Bearer\s+)[A-Za-z0-9_\-\.+/=]{12,}", r"\1[REDACTED_TOKEN]", redacted, flags=re.IGNORECASE)
-    redacted = re.sub(r"(?i)(['\"]?\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|private[_-]?key)\b['\"]?\s*[:=]\s*)['\"]?[A-Za-z0-9_\-\.+/=]{8,}['\"]?", r"\1[REDACTED]", redacted)
+    redacted = re.sub(
+        r"(?i)(?P<k>['\"]?\b(?:api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|bearer[_-]?token|webhook[_-]?token|client[_-]?secret(?:[_-]?value)?|secret[_-]?key|secret|password|private[_-]?key|credential)\b['\"]?\s*[:=]\s*)(?:(?P<q>['\"])(?:\\.|(?!(?P=q)).){8,}(?P=q)|[A-Za-z0-9_\-\.+/=%]{8,})",
+        r"\g<k>[REDACTED]",
+        redacted,
+    )
     redacted = re.sub(r"\b(a2a_inv_[A-Za-z0-9_-]{8,})\b", r"[REDACTED_INVITE_TOKEN]", redacted)
     redacted = re.sub(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b", r"[REDACTED_GITHUB_TOKEN]", redacted)
     redacted = re.sub(r"\b(sk-[A-Za-z0-9_-]{20,})\b", r"[REDACTED_API_KEY]", redacted)

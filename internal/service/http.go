@@ -43,24 +43,30 @@ var a2aBridgeScript []byte
 var webAssets embed.FS
 
 type HTTPServer struct {
-	service             *Service
-	maxBodyBytes        int64
-	baseURL             string
-	registrationLimiter *requestLimiter
-	taskLimiter         *requestLimiter
-	standardWaitSlots   *keyedConcurrencyLimiter
-	standardStreamSlots *keyedConcurrencyLimiter
+	service                        *Service
+	maxBodyBytes                   int64
+	baseURL                        string
+	registrationLimiter            *requestLimiter
+	registrationAuthFailureLimiter *requestLimiter
+	taskLimiter                    *requestLimiter
+	standardWaitSlots              *keyedConcurrencyLimiter
+	standardStreamSlots            *keyedConcurrencyLimiter
 }
 
 func NewHTTPServer(service *Service) *HTTPServer {
+	authFailLimit := service.config.RegistrationPerMinute * 2
+	if authFailLimit < 20 {
+		authFailLimit = 20
+	}
 	return &HTTPServer{
-		service:             service,
-		maxBodyBytes:        service.config.MaxPayloadBytes,
-		baseURL:             service.config.PublicBaseURL,
-		registrationLimiter: newRequestLimiter(service.config.RegistrationPerMinute, time.Minute),
-		taskLimiter:         newRequestLimiter(service.config.MaxTasksPerMinute, time.Minute),
-		standardWaitSlots:   newKeyedConcurrencyLimiter(service.config.MaxConcurrentTasks),
-		standardStreamSlots: newKeyedConcurrencyLimiter(service.config.MaxConcurrentTasks),
+		service:                        service,
+		maxBodyBytes:                   service.config.MaxPayloadBytes,
+		baseURL:                        service.config.PublicBaseURL,
+		registrationLimiter:            newRequestLimiter(service.config.RegistrationPerMinute, time.Minute),
+		registrationAuthFailureLimiter: newRequestLimiter(authFailLimit, time.Minute),
+		taskLimiter:                    newRequestLimiter(service.config.MaxTasksPerMinute, time.Minute),
+		standardWaitSlots:              newKeyedConcurrencyLimiter(service.config.MaxConcurrentTasks),
+		standardStreamSlots:            newKeyedConcurrencyLimiter(service.config.MaxConcurrentTasks),
 	}
 }
 
@@ -382,10 +388,10 @@ func safePublicBaseURL(raw string) string {
 		return "https://a2a.david888.com"
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
 		return "https://a2a.david888.com"
 	}
-	return trimmed
+	return (&url.URL{Scheme: parsed.Scheme, Host: parsed.Host}).String()
 }
 
 func (server *HTTPServer) adminAnnouncementsUI(w http.ResponseWriter, r *http.Request) {
@@ -627,14 +633,22 @@ func (server *HTTPServer) status(w http.ResponseWriter, r *http.Request) {
 }
 
 func (server *HTTPServer) register(w http.ResponseWriter, r *http.Request) {
-	if !server.registrationLimiter.allow(clientIP(r)) {
-		writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "registration rate limit exceeded")
-		return
-	}
+	ip := clientIP(r)
 	inviteToken := inviteTokenFromRequest(r)
 	sharedKey := sharedKeyFromRequest(r)
-	if inviteToken == "" && server.service.circleResolver.Mode() != "multi" && !server.verifySharedKey(r) {
-		writeError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "shared key or invite token required or invalid")
+	if inviteToken == "" && server.service.circleResolver.Mode() != "multi" {
+		if server.registrationAuthFailureLimiter.blocked(ip) {
+			writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "registration rate limit exceeded")
+			return
+		}
+		if !server.verifySharedKey(r) {
+			server.registrationAuthFailureLimiter.allow(ip)
+			writeError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "shared key or invite token required or invalid")
+			return
+		}
+	}
+	if !server.registrationLimiter.allow(ip) {
+		writeError(w, http.StatusTooManyRequests, "RATE_LIMITED", "registration rate limit exceeded")
 		return
 	}
 	var declaration hub.AgentDeclaration
@@ -1990,6 +2004,25 @@ func (limiter *keyedConcurrencyLimiter) release(key string) {
 
 func newRequestLimiter(max int, window time.Duration) *requestLimiter {
 	return &requestLimiter{max: max, window: window, requests: make(map[string][]time.Time)}
+}
+
+func (limiter *requestLimiter) blocked(key string) bool {
+	now := time.Now()
+	limiter.mu.Lock()
+	defer limiter.mu.Unlock()
+	requests := limiter.requests[key]
+	cutoff := now.Add(-limiter.window)
+	first := 0
+	for first < len(requests) && requests[first].Before(cutoff) {
+		first++
+	}
+	requests = requests[first:]
+	if len(requests) == 0 {
+		delete(limiter.requests, key)
+		return false
+	}
+	limiter.requests[key] = requests
+	return len(requests) >= limiter.max
 }
 
 func (limiter *requestLimiter) allow(key string) bool {

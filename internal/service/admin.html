@@ -1430,44 +1430,80 @@
 
   const adminChatProfileId = (circleId, agentId) => `${circleId || "public"}:${agentId}`;
   const adminChatHistKey = (sess = chatSession) => sess ? `${CHAT_HISTORY_PREFIX}${sess.circleId || "public"}:${sess.agentId}` : "";
+  const adminMemStorage = new Map();
+  const safeAdminGet = (k) => {
+    const cands = [];
+    try { const v = localStorage.getItem(k); if (v !== null) cands.push(v); } catch {}
+    try { const v = sessionStorage.getItem(k); if (v !== null) cands.push(v); } catch {}
+    if (adminMemStorage.has(k)) cands.push(adminMemStorage.get(k));
+    if (!cands.length) return null;
+    if (cands.length === 1) return cands[0];
+    let best = cands[0];
+    let bestTs = -1;
+    let sawEnvelope = false;
+    for (const raw of cands) {
+      let ts = -1;
+      try {
+        const obj = JSON.parse(raw);
+        if (obj && typeof obj === "object" && obj._v === 2 && Number.isFinite(Number(obj.ts))) {
+          ts = Number(obj.ts);
+          sawEnvelope = true;
+        }
+      } catch {}
+      if (sawEnvelope) {
+        if (ts > bestTs) { bestTs = ts; best = raw; }
+      } else {
+        best = raw;
+      }
+    }
+    return best;
+  };
+  const safeAdminSet = (k, v) => {
+    let ok = false;
+    try { localStorage.setItem(k, v); ok = true; } catch {}
+    try { sessionStorage.setItem(k, v); ok = true; } catch {}
+    adminMemStorage.set(k, v);
+    return ok;
+  };
+  const withAdminLock = async (lockName, fn) => {
+    if (navigator.locks && typeof navigator.locks.request === "function") {
+      return await navigator.locks.request(lockName, fn);
+    }
+    return await fn();
+  };
   const readAdminProfilesEnvelope = () => {
     try {
-      const raw = localStorage.getItem(CHAT_PROFILE_KEY);
-      if (!raw) return { profiles: {}, activePid: localStorage.getItem(CHAT_ACTIVE_KEY) || "", ts: 0 };
+      const raw = safeAdminGet(CHAT_PROFILE_KEY);
+      if (!raw) return { profiles: {}, activePid: safeAdminGet(CHAT_ACTIVE_KEY) || "", ts: 0 };
       const parsed = JSON.parse(raw);
       if (parsed && parsed._v === 2 && parsed.profiles && typeof parsed.profiles === "object") {
         return {
           profiles: parsed.profiles,
-          activePid: typeof parsed.activePid === "string" ? parsed.activePid : (localStorage.getItem(CHAT_ACTIVE_KEY) || ""),
+          activePid: typeof parsed.activePid === "string" ? parsed.activePid : (safeAdminGet(CHAT_ACTIVE_KEY) || ""),
           ts: Number(parsed.ts) || 0,
         };
       }
       if (parsed && typeof parsed === "object") {
-        return { profiles: parsed, activePid: localStorage.getItem(CHAT_ACTIVE_KEY) || "", ts: 0 };
+        return { profiles: parsed, activePid: safeAdminGet(CHAT_ACTIVE_KEY) || "", ts: 0 };
       }
     } catch {}
     return { profiles: {}, activePid: "", ts: 0 };
   };
   const writeAdminProfileV2 = async (sess) => {
-    const run = () => {
+    await withAdminLock("a2a_profile_state_lock_v1", () => {
       const env = readAdminProfilesEnvelope();
       const nextProfiles = { ...env.profiles, [sess.profileId]: sess };
       const ts = Math.max(Date.now(), (env.ts || 0) + 1);
-      localStorage.setItem(CHAT_PROFILE_KEY, JSON.stringify({ _v: 2, ts, activePid: sess.profileId, profiles: nextProfiles }));
-      localStorage.setItem(CHAT_ACTIVE_KEY, sess.profileId);
-      localStorage.setItem("a2a_profiles_ts_v1", String(ts));
-    };
-    if (navigator.locks && typeof navigator.locks.request === "function") {
-      await navigator.locks.request("a2a_profile_state_lock_v1", run);
-    } else {
-      run();
-    }
+      safeAdminSet(CHAT_PROFILE_KEY, JSON.stringify({ _v: 2, ts, activePid: sess.profileId, profiles: nextProfiles }));
+      safeAdminSet(CHAT_ACTIVE_KEY, sess.profileId);
+      safeAdminSet("a2a_profiles_ts_v1", String(ts));
+    });
   };
   const readAdminHistoryEnvelope = (sess = chatSession) => {
     const k = adminChatHistKey(sess);
     if (!k) return { threads: {}, ts: 0 };
     try {
-      const parsed = JSON.parse(localStorage.getItem(k) || "{}") || {};
+      const parsed = JSON.parse(safeAdminGet(k) || "{}") || {};
       if (parsed._v === 2 && parsed.threads && typeof parsed.threads === "object") {
         return { threads: parsed.threads, ts: Number(parsed.ts) || 0 };
       }
@@ -1475,21 +1511,22 @@
     } catch { return { threads: {}, ts: 0 }; }
   };
   const loadAdminHistory = (sess = chatSession) => readAdminHistoryEnvelope(sess).threads;
-  const appendAdminMessage = (threadKey, entry, sess = chatSession) => {
+  const appendAdminMessage = async (threadKey, entry, sess = chatSession) => {
     const k = adminChatHistKey(sess);
     if (!k) return false;
-    try {
-      const env = readAdminHistoryEnvelope(sess);
-      const store = { ...env.threads };
-      const list = Array.isArray(store[threadKey]) ? store[threadKey].slice() : [];
-      if (entry.dedupKey && list.some((m) => m.dedupKey === entry.dedupKey)) return true;
-      list.push(entry);
-      if (list.length > 200) list.splice(0, list.length - 200);
-      store[threadKey] = list;
-      const ts = Math.max(Date.now(), (env.ts || 0) + 1);
-      localStorage.setItem(k, JSON.stringify({ _v: 2, ts, threads: store }));
-      return true;
-    } catch { return false; }
+    return await withAdminLock(`a2a_history_lock_${k}`, () => {
+      try {
+        const env = readAdminHistoryEnvelope(sess);
+        const store = { ...env.threads };
+        const list = Array.isArray(store[threadKey]) ? store[threadKey].slice() : [];
+        if (entry.dedupKey && list.some((m) => m.dedupKey === entry.dedupKey)) return true;
+        list.push(entry);
+        if (list.length > 200) list.splice(0, list.length - 200);
+        store[threadKey] = list;
+        const ts = Math.max(Date.now(), (env.ts || 0) + 1);
+        return safeAdminSet(k, JSON.stringify({ _v: 2, ts, threads: store }));
+      } catch { return false; }
+    });
   };
   const adminPeerLabel = (id) => {
     if (!id) return "Unknown";
@@ -1576,7 +1613,7 @@
     const seq = item.sequence;
     const thread = item.groupId ? `group:${item.groupId}` : `peer:${item.requesterAgentId}`;
     const dk = item.groupMessageId ? `gm:${item.groupMessageId}` : `seq:${seq}`;
-    const persisted = appendAdminMessage(thread, {
+    const persisted = await appendAdminMessage(thread, {
       dedupKey: dk,
       fromSelf: item.requesterAgentId === cur.agentId,
       senderId: item.requesterAgentId,
@@ -1834,7 +1871,7 @@
         const gid = targetVal.slice(6);
         await chatFetch(`/hub/v1/groups/${encodeURIComponent(gid)}/messages`, { method: "POST", body: JSON.stringify({ contextId: `grp-${gid}`, idempotencyKey: reqMeta.idempotencyKey, message: text }) }, cur);
       }
-      appendAdminMessage(targetVal, {
+      await appendAdminMessage(targetVal, {
         dedupKey: `sent:${reqMeta.idempotencyKey}`,
         fromSelf: true,
         senderId: cur.agentId,

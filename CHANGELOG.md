@@ -24,6 +24,10 @@
 - **託管瀏覽器工作台 (`internal/service/chat.html`、`internal/service/admin.html`)**：
   - `chat.html`：補齊 `.app-dialog` 樣式（支援深色模式與 backdrop）、為 `#circle-invite-modal` 與 `#passkey-modal` 加上 `closedby="any"`、`attachDialogLightDismiss`、`lastModalOpener` 焦點還原、`closeModals()` 清理與全域 `Escape` 防護；修正 `flat-type-hierarchy` 字級階層（modal `h2` 20px / brand `15px`）；移除重複 `<meta name="theme-color">`；將 modal 內聯雙欄改為 820px 單欄響應式 CSS 類別；補齊 `role="log"`、`.sr-only` 表單標籤、`caret-color`、`text-wrap: balance`、44px 行動觸控目標與溫和的 `prefers-reduced-motion`；將剩餘 emoji 改為一致線性 SVG 圖示；修復 `renderSkillsModal()` 漏檢 `admin_only` 寫入權限、側欄 pending `asset` 提案誤標 `@doc:`、SSE `circle_skill`/`circle_resource` 未捕獲 `JSON.parse` 例外、建立群組 `res.group || res` 自動選取，以及編輯資源 `keep` TTL 未檢 `< 60s` 與上限問題。
   - `admin.html`：將 `localStorage` 憑證與對話紀錄讀寫升級為與 `chat.html` 相容的 `_v: 2` 原子封裝與 Web Locks，消除跨頁覆蓋衝突；補齊五分頁完整 ARIA `tablist`/`tab`/`tabpanel` 與 `ArrowLeft`/`ArrowRight`/`Home`/`End` 鍵盤導覽、`role="log"`、44px 行動觸控目標、`--mono`/`--sans`、`caret-color`、表格 `tabular-nums` 與卷軸樣式；修復 `#btn-close-skill-detail` 誤綁 `cancelEditBtn`（改為 `closeBtn`）、`Load` 按鈕在 `chat` 分頁誤觸發 `loadAgents()`、建立群組 `res.group || res`、`loadCircleSkillsAdmin` 未捕獲 Promise 錯誤與 `#btn-admin-create-invite` 改走 `api()` 及 i18n key。
+- **依據 Codex + OMP 複審（Round 2，0 P0 / 0 P1）補強 P2／P3 邊界**：
+  - `http.go`：拆分獨立 `registrationAuthFailureLimiter` 與唯讀 `blocked()` 檢查，防止共享 NAT 下未授權請求消耗合法註冊額度；`safePublicBaseURL()` 拒絕 userinfo 並正規化為 `scheme://host[:port]` origin。
+  - `admin.html`：`appendAdminMessage()` 改為非同步並共用 `a2a_history_lock_${k}` Web Lock，並補上 `safeAdminGet`/`safeAdminSet`（`localStorage` → `sessionStorage` → memory）fallback 與 `chat.html` 對齊。
+  - `a2a_bridge.py`（雙份同步）：`process_export_outbox` 於未設定 `A2A_EXPORT_WEBHOOK_URL` 時要求顯式設定 `A2A_EXPORT_ALLOWLIST` 才允許 payload 指定 Webhook 網址；`redact_secrets()` 強化成對引號與跳脫字元匹配並擴充 `api_token` / `bearer_token` / `webhook_token` / `client_secret_value` / `secret_key` / `credential` 等鍵名遮蔽。
 
 ## 2026-12-14
 
